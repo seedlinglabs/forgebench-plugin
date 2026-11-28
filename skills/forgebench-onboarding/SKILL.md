@@ -122,6 +122,29 @@ Result: MCP servers and tools are cataloged, agents are registered **sealed**
 (capped by the workspace policy, no usable key), and their bindings are
 granted. A sealed agent cannot call anything until someone claims a key.
 
+## Connect a Python CrewAI or LangGraph agent
+
+After the owner claims each agent's runtime credential, offer to wire its model
+client and verify a governed call.
+
+1. Check whether the application's installed Python SDK provides
+   `forgebench.frameworks.AgentConnection`. If a source revision is needed,
+   identify that revision before proposing the change.
+2. Create one connection per agent per run. Have the application load that
+   agent's own key from its secret store and pass it to the connection. Keep
+   credentials out of chat, logs and shared OpenAI environment variables.
+3. Set `session_id` to the application's conversation ID and `trace_id` to
+   the run ID. Share those IDs across participating agents. In a LangGraph
+   node, use `connection.langgraph_model(model)`. In CrewAI, supply
+   `connection.crewai_model(model)` as the agent's `llm`.
+4. Inspect manager, function-calling and memory model clients individually.
+   Session and trace IDs group calls. Parent-call links and local Python tool
+   enforcement require separate integration.
+5. Ask the owner to run the application's normal entry point after deployment,
+   or run it with their authorization. Verify calls and usage for each agent.
+   Report which model clients produced evidence, which agents had no observed
+   calls, and which tool paths still need verification.
+
 ## Budgets and limits
 
 - Look: `forgebench_agents` (actions `list` and `get`: caps, month spend,
