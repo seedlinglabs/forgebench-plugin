@@ -73,7 +73,7 @@ import urllib.request  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Any, Optional  # noqa: E402
 
-SCANNER_VERSION = "0.1.0"
+SCANNER_VERSION = "0.1.1"
 SCHEMA_ID = "forgebench.scan/v1"
 TICKET_PREFIX = "fbscan_"
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
@@ -630,6 +630,7 @@ def build_payload(root: Path, args: argparse.Namespace, findings: Findings, tool
         "agents": sorted(agents.values(), key=lambda a: (a["path"], a["declared_name"], a["framework"])),
         "agent_mcp_servers": links,
         "agent_base_tools": base,
+        "workflows": [],
         "unresolved": unresolved[:1000],
         "gaps": gaps[:1000],
     }
