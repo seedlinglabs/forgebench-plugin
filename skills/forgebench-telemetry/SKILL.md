@@ -24,6 +24,8 @@ Helper: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" <command>`
 - **enable** (traces on unless the user says usage only):
   1. Run `plan` (add `--traces off` for usage only). Show the user every
      line it prints: the keys it will write and what Claude Code will send.
+     Check the "Telemetry goes to" URL with the user; if it is not their
+     deployment, re-run `plan` with `--url <their URL>`.
   2. Ask the user to confirm. Stop if they do not.
   3. Run `enable --confirm <code from plan>` (same `--traces`). It opens the
      browser to sign in and choose a workspace; tell the user to finish there.

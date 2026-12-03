@@ -218,7 +218,7 @@ def test_disable_removes_only_ours_and_returns_to_local(home, server, capsys):
     assert enable(server, capsys) == 0
     assert otel.main(["disable"]) == 0
     assert settings(home)["env"] == {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}
-    assert server.mode == "local"
+    assert server.mode == "local"  # was local before enable (enable chose both)
     assert "capture_owned_otel_signatures" not in json.loads((home / "state" / "config.json").read_text())
 
 
@@ -281,3 +281,10 @@ def test_invalid_settings_json_is_left_alone(home, server, capsys):
     (home / "claude" / "settings.json").write_text("{not json")
     assert otel.main(["plan", "--url", server.url]) == 2
     assert (home / "claude" / "settings.json").read_text() == "{not json"
+
+
+def test_disable_turns_otel_only_off(home, server, capsys):
+    server.mode = "otel"
+    assert enable(server, capsys) == 0
+    assert otel.main(["disable"]) == 0
+    assert server.mode == "off"
