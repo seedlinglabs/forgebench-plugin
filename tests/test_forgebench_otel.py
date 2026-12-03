@@ -288,3 +288,16 @@ def test_disable_turns_otel_only_off(home, server, capsys):
     assert enable(server, capsys) == 0
     assert otel.main(["disable"]) == 0
     assert server.mode == "off"
+
+
+def test_url_comes_from_plugin_config_in_settings(home, server, capsys):
+    write_settings(home, {"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": server.url}}}})
+    assert otel.main(["plan"]) == 0
+    assert f"Telemetry goes to {server.url}/v1/telemetry/otlp" in capsys.readouterr().out
+
+
+def test_url_option_env_wins_over_settings(home, server, monkeypatch, capsys):
+    write_settings(home, {"pluginConfigs": {"forgebench@x": {"options": {"forgebench_url": "https://other.example"}}}})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    assert otel.main(["plan"]) == 0
+    assert server.url in capsys.readouterr().out

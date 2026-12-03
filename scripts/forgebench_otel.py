@@ -479,8 +479,31 @@ def check_plan(code: str | None, expected: str) -> None:
 # --------------------------------------------------------------------------- commands
 
 
+def configured_url() -> str | None:
+    """The plugin's ``forgebench_url`` option. Claude Code exports options to hooks
+    (``CLAUDE_PLUGIN_OPTION_*``) but not to a skill's Bash commands, so fall back to
+    ``pluginConfigs`` in the managed, then the user settings (any ``forgebench@<marketplace>``)."""
+    env_value = os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "")
+    if not launcher.is_unset(env_value):
+        return launcher.unquote(env_value)
+    sources = []
+    for path in [*managed_paths(), settings_path()]:
+        try:
+            sources.append(read_json(path))
+        except Refused:
+            continue
+    for settings in sources:
+        configs = settings.get("pluginConfigs")
+        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
+            options = entry.get("options") if isinstance(entry, dict) else None
+            value = options.get("forgebench_url") if isinstance(options, dict) else None
+            if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not launcher.is_unset(value):
+                return launcher.unquote(value)
+    return launcher.manifest_default("forgebench_url")
+
+
 def resolve_url(value: str | None) -> str:
-    url = launcher.sync_url(value or launcher.option("forgebench_url") or "", os.environ.get(launcher.MCP_URL_ENV, ""))
+    url = launcher.sync_url(value or configured_url() or "", os.environ.get(launcher.MCP_URL_ENV, ""))
     if not url:
         raise Refused("the Forgebench URL must be https (http only for localhost); set the plugin's forgebench_url")
     return url
