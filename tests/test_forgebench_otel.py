@@ -47,6 +47,7 @@ class FakeServer:
         self.mode = "local"
         self.revision = 1
         self.override = override
+        self.spans: str | None | bool = False  # False: an older server without the field
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -72,7 +73,10 @@ class FakeServer:
                     return self._send(200, {"revision": fake.revision,
                                             "effective": {"mode": fake.mode, "revision": fake.revision}})
                 if self.path.startswith("/v1/sessions/usage/telemetry/status"):
-                    return self._send(200, {"enabled": True, "last_received_at": "2026-12-03T10:00:00Z"})
+                    report = {"enabled": True, "last_received_at": "2026-12-03T10:00:00Z"}
+                    if fake.spans is not False:
+                        report["traces_last_received_at"] = fake.spans
+                    return self._send(200, report)
                 return self._send(404, {})
 
             def do_PATCH(self):  # noqa: N802
@@ -301,3 +305,16 @@ def test_url_option_env_wins_over_settings(home, server, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
     assert otel.main(["plan"]) == 0
     assert server.url in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("spans, line", [
+    (None, "Received by Forgebench: traces nothing yet"),
+    ("2026-12-03T10:00:01Z", "Received by Forgebench: traces last at 2026-12-03T10:00:01Z"),
+])
+def test_status_reports_span_receipt_separately(home, server, capsys, spans, line):
+    server.spans = spans
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert otel.main(["status", "--url", server.url]) == 0
+    out = capsys.readouterr().out
+    assert line in out and "usage last at 2026-12-03T10:00:00Z" in out
