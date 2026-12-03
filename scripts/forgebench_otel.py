@@ -630,10 +630,16 @@ def cmd_disable(args) -> int:
         new_settings.pop("env")
     write_json(path, new_settings)
     record(None)
-    if key:  # back to local capture, so the server no longer expects OTel from this device
+    if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
-            revision, _ = capture_policy(url, key, "local", device_id())
-            ack(url, key, revision, "local", device_id(), "applied")
+            current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
+                {"source": SOURCE, "device_id": device_id()}), token=key).get("effective") or {}).get("mode")
+        except (OSError, ValueError):
+            current = None
+        target = "local" if current == "both" else "off"
+        try:
+            revision, _ = capture_policy(url, key, target, device_id())
+            ack(url, key, revision, target, device_id(), "applied")
         except Refused as exc:
             print(f"Local settings removed; the server's capture mode was not changed: {exc}")
     print("Disabled: Claude Code no longer exports telemetry to Forgebench. Restart Claude Code to apply.")
