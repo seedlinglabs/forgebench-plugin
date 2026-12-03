@@ -1,0 +1,283 @@
+"""Tests for ``scripts/forgebench_otel.py``: the plugin's opt-in OTel setup (FB-911).
+
+Every test runs against a scratch HOME, CLAUDE_CONFIG_DIR, FORGEBENCH_STATE_DIR and
+managed-settings path, and a fake Forgebench server on loopback. The browser sign-in
+is replaced; everything else (settings merge, capture policy calls, ownership record)
+runs for real.
+
+The frozen digests pin compatibility with the forgebench CLI's
+``_capture_otel_signature``: if either side changes, the other stops recognising
+setups it did not write. Recomputed from the CLI (packages/cli-session-reviewer)
+when this was written.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+
+
+def _load():
+    import sys
+    sys.path.insert(0, str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location("forgebench_otel", SCRIPTS / "forgebench_otel.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+otel = _load()
+BASE_ENV = {"OTEL_RESOURCE_ATTRIBUTES": "team=pay", "FOO": "1"}
+CLI_DIGEST_TRACES_ON = "6ceca9914ce09e58326c43a4ee67cf7d42e85d85e68700b97f105bfba1a064ee"
+CLI_DIGEST_TRACES_OFF = "d4135cc42eff24a7d898d0a5b4e37c7d533df81b95e32d2119409c1c81360532"
+
+
+class FakeServer:
+    """Answers whoami, capture policy (GET/PATCH/ack) and telemetry status."""
+
+    def __init__(self, override: bool = False):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.mode = "local"
+        self.revision = 1
+        self.override = override
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _send(self, code, body):
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(n)) if n else None
+
+            def do_GET(self):  # noqa: N802
+                fake.calls.append(("GET", self.path, None))
+                if self.headers.get("Authorization") != "Bearer sk_good":
+                    return self._send(401, {})
+                if self.path.startswith("/v1/auth/whoami"):
+                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"]})
+                if self.path.startswith("/v1/sessions/capture-policy"):
+                    return self._send(200, {"revision": fake.revision,
+                                            "effective": {"mode": fake.mode, "revision": fake.revision}})
+                if self.path.startswith("/v1/sessions/usage/telemetry/status"):
+                    return self._send(200, {"enabled": True, "last_received_at": "2026-12-03T10:00:00Z"})
+                return self._send(404, {})
+
+            def do_PATCH(self):  # noqa: N802
+                body = self._body()
+                fake.calls.append(("PATCH", self.path, body))
+                fake.revision += 1
+                if not fake.override:
+                    fake.mode = body["mode"]
+                return self._send(200, {"revision": fake.revision,
+                                        "effective": {"mode": fake.mode, "revision": fake.revision}})
+
+            def do_POST(self):  # noqa: N802
+                fake.calls.append(("POST", self.path, self._body()))
+                return self._send(200, {})
+
+            def log_message(self, *_):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def acks(self):
+        return [b for m, p, b in self.calls if m == "POST" and p.endswith("/ack")]
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("FORGEBENCH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(tmp_path / "managed" / "managed-settings.json"))
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", raising=False)
+    monkeypatch.delenv("FORGEBENCH_MCP_URL", raising=False)
+    monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: "sk_good")
+    return tmp_path
+
+
+@pytest.fixture
+def server():
+    fake = FakeServer()
+    yield fake
+    fake.httpd.shutdown()
+
+
+def settings(home) -> dict:
+    return json.loads((home / "claude" / "settings.json").read_text())
+
+
+def write_settings(home, value: dict) -> None:
+    (home / "claude").mkdir(parents=True, exist_ok=True)
+    (home / "claude" / "settings.json").write_text(json.dumps(value))
+
+
+def plan_code(capsys) -> str:
+    out = capsys.readouterr().out
+    return out.split("Confirmation code: ")[1].split()[0]
+
+
+def enable(server, capsys, traces="on"):
+    assert otel.main(["plan", "--url", server.url, "--traces", traces]) == 0
+    code = plan_code(capsys)
+    return otel.main(["enable", "--url", server.url, "--traces", traces, "--confirm", code])
+
+
+# ----------------------------------------------------------------- CLI compatibility
+
+
+@pytest.mark.parametrize("traces, digest", [(True, CLI_DIGEST_TRACES_ON), (False, CLI_DIGEST_TRACES_OFF)])
+def test_env_and_digest_match_the_cli(traces, digest):
+    env = otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", traces)
+    assert otel.signature(env) == digest
+    assert env["OTEL_RESOURCE_ATTRIBUTES"] == "team=pay,enduser.id=a%2Cb@x.com,forgebench.device.id=dev-1"
+    assert env["OTEL_TRACES_EXPORTER"] == ("otlp" if traces else "none")
+    assert ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" in env) is traces
+
+
+def test_remove_keeps_foreign_keys():
+    env = otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "dev@x.com", "dev-1", True)
+    assert otel.remove_env(env) == {"OTEL_RESOURCE_ATTRIBUTES": "team=pay", "FOO": "1"}
+
+
+# ----------------------------------------------------------------- flows
+
+
+def test_enable_requires_the_plan_code(home, server, capsys):
+    assert otel.main(["enable", "--url", server.url, "--confirm", "deadbeef"]) == 2
+    assert "run `plan` first" in capsys.readouterr().err
+    assert not (home / "claude" / "settings.json").exists()
+    assert server.calls == []
+
+
+def test_plan_shows_fields_and_masks_the_key(home, server, capsys):
+    write_settings(home, {"theme": "dark"})
+    assert otel.main(["plan", "--url", server.url]) == 0
+    out = capsys.readouterr().out
+    assert "OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer sk_…" in out
+    assert "tool call's command" in out and "Confirmation code:" in out
+    assert settings(home) == {"theme": "dark"}  # plan writes nothing
+
+
+def test_enable_writes_env_preserves_settings_and_acks(home, server, capsys):
+    write_settings(home, {"theme": "dark", "env": {"FOO": "1"}})
+    assert enable(server, capsys) == 0
+    value = settings(home)
+    env = value["env"]
+    assert value["theme"] == "dark" and env["FOO"] == "1"
+    assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == server.url + "/v1/telemetry/otlp"
+    assert env["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=Bearer sk_good"
+    assert env["OTEL_LOG_TOOL_CONTENT"] == "1" and env["OTEL_TRACES_EXPORTER"] == "otlp"
+    device = (home / "state" / "device_id").read_text().strip()
+    assert f"forgebench.device.id={device}" in env["OTEL_RESOURCE_ATTRIBUTES"]
+    assert "enduser.id=dev@example.com" in env["OTEL_RESOURCE_ATTRIBUTES"]
+    # was local: keep local sync running alongside
+    patch = next(b for m, _, b in server.calls if m == "PATCH")
+    assert patch["mode"] == "both" and patch["device_id"] == device and patch["scope"] == "me"
+    assert server.acks()[-1]["status"] == "applied"
+    recorded = json.loads((home / "state" / "config.json").read_text())
+    assert recorded["capture_owned_otel_signatures"]["claude_code"] == otel.signature(env)
+    assert oct((home / "claude" / "settings.json").stat().st_mode & 0o777) == "0o600"
+    assert "sk_good" not in capsys.readouterr().out
+
+
+def test_traces_off_keeps_usage(home, server, capsys):
+    assert enable(server, capsys) == 0
+    assert otel.main(["traces", "off"]) == 0
+    env = settings(home)["env"]
+    assert env["OTEL_TRACES_EXPORTER"] == "none" and env["OTEL_LOGS_EXPORTER"] == "otlp"
+    assert "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" not in env and "OTEL_LOG_TOOL_CONTENT" not in env
+    assert env["OTEL_LOG_USER_PROMPTS"] == "false"
+    # still ours after the change, so a later disable works
+    assert otel.main(["disable"]) == 0
+
+
+def test_traces_on_needs_a_plan(home, server, capsys):
+    assert enable(server, capsys, traces="off") == 0
+    assert otel.main(["traces", "on"]) == 2
+    assert settings(home)["env"]["OTEL_TRACES_EXPORTER"] == "none"
+
+
+def test_disable_removes_only_ours_and_returns_to_local(home, server, capsys):
+    write_settings(home, {"env": {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}})
+    assert enable(server, capsys) == 0
+    assert otel.main(["disable"]) == 0
+    assert settings(home)["env"] == {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}
+    assert server.mode == "local"
+    assert "capture_owned_otel_signatures" not in json.loads((home / "state" / "config.json").read_text())
+
+
+def test_refuses_another_exporter(home, server, capsys):
+    write_settings(home, {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.corp.example"}})
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert "left untouched" in capsys.readouterr().err
+    assert otel.main(["disable"]) == 2
+    assert settings(home)["env"] == {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.corp.example"}
+
+
+def test_refuses_managed_telemetry(home, server, capsys):
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir()
+    managed.write_text(json.dumps({"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1"}}))
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert "managed settings" in capsys.readouterr().err
+
+
+def test_refuses_a_hand_edited_forgebench_exporter(home, server, capsys):
+    assert enable(server, capsys) == 0
+    value = settings(home)
+    value["env"]["OTEL_LOGS_EXPORT_INTERVAL"] = "1000"
+    write_settings(home, value)
+    assert otel.main(["traces", "off"]) == 2
+    assert otel.main(["disable"]) == 2
+    assert settings(home)["env"]["OTEL_LOGS_EXPORT_INTERVAL"] == "1000"
+
+
+def test_workspace_override_writes_nothing(home, capsys):
+    fake = FakeServer(override=True)
+    try:
+        assert enable(fake, capsys) == 2
+        assert "overrides" in capsys.readouterr().err
+        assert not (home / "claude" / "settings.json").exists()
+        assert fake.acks()[-1]["status"] == "conflict"
+    finally:
+        fake.httpd.shutdown()
+
+
+def test_status_separates_configured_from_received(home, server, capsys):
+    assert otel.main(["status", "--url", server.url]) == 0
+    assert "Configured: no" in capsys.readouterr().out
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert otel.main(["status", "--url", server.url]) == 0
+    out = capsys.readouterr().out
+    assert "Configured: yes" in out and "traces on" in out
+    assert "Received by Forgebench: usage last at 2026-12-03T10:00:00Z" in out
+    assert "traces not reported by this server" in out
+
+
+def test_refuses_plain_http_off_loopback(home, capsys):
+    assert otel.main(["plan", "--url", "http://fb.example"]) == 2
+    assert "https" in capsys.readouterr().err
+
+
+def test_invalid_settings_json_is_left_alone(home, server, capsys):
+    (home / "claude").mkdir()
+    (home / "claude" / "settings.json").write_text("{not json")
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert (home / "claude" / "settings.json").read_text() == "{not json"
