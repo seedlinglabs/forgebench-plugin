@@ -103,7 +103,8 @@ def claude_dir() -> Path:
 
 
 def settings_path() -> Path:
-    return claude_dir() / "settings.json"
+    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
+    return Path(override) if override else claude_dir() / "settings.json"
 
 
 def state_dir() -> Path:
