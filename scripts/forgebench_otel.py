@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Turn Claude Code's native OpenTelemetry export to Forgebench on or off (FB-911).
+
+Run only from an explicit plugin action (the ``forgebench-telemetry`` skill, user-invoked only), never
+from a hook: capture is opt-in. Needs no ``forgebench`` CLI. Python 3.10+, stdlib only.
+
+    forgebench_otel.py status  [--url URL]
+    forgebench_otel.py plan    [--url URL] [--traces on|off]
+    forgebench_otel.py enable  --confirm CODE [--url URL] [--traces on|off]
+    forgebench_otel.py traces  on|off --confirm CODE   (on)  /  traces off
+    forgebench_otel.py disable [--url URL]
+
+What it writes: the ``env`` keys of Claude Code's user settings file
+(``$CLAUDE_CONFIG_DIR/settings.json``, else ``~/.claude/settings.json``) that point the
+native exporter at ``<url>/v1/telemetry/otlp``. Every other setting is preserved, an
+exporter that is not Forgebench's is left untouched (the command refuses), and managed
+settings that already configure telemetry win (the command refuses and says so).
+
+Compatible with the forgebench CLI: the same keys and values ``forgebench setup --tool
+claude_code --capture otel`` writes, the same device id file, the same server capture
+policy calls, and the CLI's ownership record, so either tool can change what the other
+set up. The sign-in uses its own device label, so it never rotates the CLI's key.
+
+``plan`` is the review step. It prints every key that will be written (the key masked)
+and what Claude Code will send, and prints a confirmation code; ``enable`` refuses
+without that code, so nothing is written before the fields were shown. "Configured" (the
+settings file) and "received" (the server's own report) are shown separately by
+``status``: a written file is not proof that anything arrived.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import platform
+import secrets
+import socket
+import ssl
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgebench_sync_launcher as launcher  # noqa: E402  (same directory; URL rules)
+
+SOURCE = "claude_code"
+OTEL_SUFFIX = "/v1/telemetry/otlp"
+TRACE_BETA_KEY = "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"
+TOOL_CONTENT_KEY = "OTEL_LOG_TOOL_CONTENT"
+RESOURCE_KEY = "OTEL_RESOURCE_ATTRIBUTES"
+IDENTITY_ATTR = "enduser.id"
+DEVICE_ATTR = "forgebench.device.id"
+# Exactly the CLI's hooks.OTEL_ENV_KEYS (its ownership digest is computed over these).
+OTEL_ENV_KEYS = (
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_TRACES_EXPORTER",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_METRICS_INCLUDE_VERSION",
+    "OTEL_LOGS_EXPORT_INTERVAL",
+)
+CONTENT_ON = {"OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1", TOOL_CONTENT_KEY: "1"}
+CONTENT_OFF = {"OTEL_LOG_USER_PROMPTS": "false", "OTEL_LOG_TOOL_DETAILS": "false"}
+# Keys whose presence in managed settings means the organisation controls telemetry.
+MANAGED_TELEMETRY_KEYS = (*OTEL_ENV_KEYS, TRACE_BETA_KEY, *CONTENT_ON, RESOURCE_KEY)
+OWNED_KEY = "capture_owned_otel_signatures"  # the CLI's ownership record
+PLAN_TTL = 15 * 60
+LOGIN_TIMEOUT = 300
+DEVICE_LABEL_SUFFIX = "-claude-plugin"  # a key of its own: never rotates the CLI's
+FIELDS_SENT = (
+    "Usage (always): model requests, token counts, cost estimate, durations, session id,"
+    " your email, this device's id.",
+    "Traces (--traces on): one trace per turn with your prompt, each model request (model,"
+    " tokens, timing) and each tool call's command, file path or arguments and its"
+    " output. Secrets are removed before storage; the workspace's PII policy applies.",
+    "Model requests still go straight to Anthropic under your own subscription;"
+    " Forgebench only receives this telemetry.",
+)
+
+
+class Refused(Exception):
+    """A stop with a reason the person should read. Nothing was written."""
+
+
+# --------------------------------------------------------------------------- paths
+
+
+def claude_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def settings_path() -> Path:
+    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
+    return Path(override) if override else claude_dir() / "settings.json"
+
+
+def state_dir() -> Path:
+    """The forgebench CLI's state directory, shared on purpose (device id, ownership)."""
+    return Path(os.environ.get("FORGEBENCH_STATE_DIR") or Path.home() / ".forgebench-session-reviewer")
+
+
+def managed_paths() -> list[Path]:
+    system = platform.system()
+    if system == "Darwin":
+        base = Path("/Library/Application Support/ClaudeCode")
+    elif system == "Windows":
+        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
+    else:
+        base = Path("/etc/claude-code")
+    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
+    paths = [Path(override)] if override else [base / "managed-settings.json"]
+    drop_in = paths[0].parent / "managed-settings.d"
+    if drop_in.is_dir():
+        paths += sorted(drop_in.glob("*.json"))
+    return paths
+
+
+# --------------------------------------------------------------------------- files
+
+
+def read_json(path: Path) -> dict:
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise Refused(f"cannot read {path}: {exc.strerror}") from None
+    if not text.strip():
+        return {}
+    try:
+        value = json.loads(text)
+    except ValueError:
+        raise Refused(f"{path} is not valid JSON; it was left untouched") from None
+    if not isinstance(value, dict):
+        raise Refused(f"{path} is not a JSON object; it was left untouched")
+    return value
+
+
+def write_json(path: Path, value: dict) -> None:
+    """Atomic, 0600 (the settings carry a credential), same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".forgebench-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(json.dumps(value, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def device_id() -> str:
+    """The CLI's device id file: one id per machine whichever tool set it up."""
+    path = state_dir() / "device_id"
+    try:
+        existing = path.read_text().strip()
+    except OSError:
+        existing = ""
+    if existing:
+        return existing[:64]
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    minted = str(uuid.uuid4())
+    path.write_text(minted + "\n")
+    os.chmod(path, 0o600)
+    return minted
+
+
+# --------------------------------------------------------------------------- env
+
+
+def env_of(settings: dict) -> dict:
+    env = settings.get("env")
+    return dict(env) if isinstance(env, dict) else {}
+
+
+def exporter_status(env: dict) -> str:
+    """``absent``, ``ours`` (a Forgebench endpoint) or ``other``."""
+    endpoint = env.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if not isinstance(endpoint, str):
+        return "absent"
+    return "ours" if endpoint.rstrip("/").endswith(OTEL_SUFFIX) else "other"
+
+
+def managed_telemetry() -> list[str]:
+    """Telemetry keys an organisation's managed settings already set."""
+    found = []
+    for path in managed_paths():
+        try:
+            env = env_of(read_json(path))
+        except Refused:
+            continue
+        found += [f"{k} ({path})" for k in MANAGED_TELEMETRY_KEYS if k in env]
+    return found
+
+
+def _encode_attr(value: str) -> str:
+    return value.replace("%", "%25").replace(",", "%2C").replace("=", "%3D")
+
+
+def with_attr(existing: str | None, key: str, value: str | None) -> str | None:
+    pairs = [p for p in (existing or "").split(",") if p.strip() and p.split("=", 1)[0].strip() != key]
+    if value:
+        pairs.append(f"{key}={_encode_attr(value)}")
+    return ",".join(pairs) or None
+
+
+def otel_env(url: str, key: str) -> dict:
+    """The CLI's ``hooks.otel_env`` verbatim."""
+    return {
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "OTEL_LOGS_EXPORTER": "otlp",
+        "OTEL_METRICS_EXPORTER": "otlp",
+        "OTEL_TRACES_EXPORTER": "none",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": url.rstrip("/") + OTEL_SUFFIX,
+        "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {key}",
+        "OTEL_METRICS_INCLUDE_VERSION": "true",
+        "OTEL_LOGS_EXPORT_INTERVAL": "5000",
+    }
+
+
+def apply_env(env: dict, url: str, key: str, email: str | None, device: str, traces: bool) -> dict:
+    out = dict(env)
+    out.update(otel_env(url, key))
+    if traces:
+        out.update({TRACE_BETA_KEY: "1", "OTEL_TRACES_EXPORTER": "otlp", **CONTENT_ON})
+    else:
+        out.pop(TRACE_BETA_KEY, None)
+        out.pop(TOOL_CONTENT_KEY, None)
+        out.update(CONTENT_OFF)
+    attrs = with_attr(out.get(RESOURCE_KEY), IDENTITY_ATTR, email)
+    attrs = with_attr(attrs, DEVICE_ATTR, device)
+    if attrs:
+        out[RESOURCE_KEY] = attrs
+    return out
+
+
+def remove_env(env: dict) -> dict:
+    out = {k: v for k, v in env.items()
+           if k not in OTEL_ENV_KEYS and k not in (TRACE_BETA_KEY, TOOL_CONTENT_KEY)
+           and not (k in CONTENT_ON and v == "1")}
+    attrs = with_attr(with_attr(out.get(RESOURCE_KEY), IDENTITY_ATTR, None), DEVICE_ATTR, None)
+    if attrs:
+        out[RESOURCE_KEY] = attrs
+    else:
+        out.pop(RESOURCE_KEY, None)
+    return out
+
+
+def bearer(env: dict) -> str | None:
+    header = env.get("OTEL_EXPORTER_OTLP_HEADERS")
+    prefix = "Authorization=Bearer "
+    return header[len(prefix):].strip() or None if isinstance(header, str) and header.startswith(prefix) else None
+
+
+def masked(value: str) -> str:
+    return value[:12] + "…" if value.startswith("sk_") else value
+
+
+# --------------------------------------------------------------------------- ownership
+
+
+def signature(env: dict) -> str:
+    """The CLI's ``_capture_otel_signature`` for Claude Code, byte for byte."""
+    owned = {k: env.get(k) for k in (*OTEL_ENV_KEYS, RESOURCE_KEY, "OTEL_LOG_USER_PROMPTS", "OTEL_LOG_TOOL_DETAILS")}
+    for key in (TRACE_BETA_KEY, TOOL_CONTENT_KEY):
+        if key in env:
+            owned[key] = env.get(key)
+    return hashlib.sha256(json.dumps(owned, sort_keys=True).encode()).hexdigest()
+
+
+def owned(env: dict) -> bool:
+    """A Forgebench exporter is ours to change only when the CLI or this helper
+    recorded it (same digest). Anything else was hand-edited or predates the record."""
+    recorded = read_json(state_dir() / "config.json").get(OWNED_KEY)
+    expected = recorded.get(SOURCE) if isinstance(recorded, dict) else None
+    return expected is not None and expected == signature(env)
+
+
+def record(env: dict | None) -> None:
+    path = state_dir() / "config.json"
+    config = read_json(path)
+    signatures = dict(config.get(OWNED_KEY) or {}) if isinstance(config.get(OWNED_KEY), dict) else {}
+    if env is None:
+        signatures.pop(SOURCE, None)
+    else:
+        signatures[SOURCE] = signature(env)
+    if signatures:
+        config[OWNED_KEY] = signatures
+    else:
+        config.pop(OWNED_KEY, None)
+    write_json(path, config)
+
+
+# --------------------------------------------------------------------------- server
+
+
+def _context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+def http(url: str, method: str = "GET", body: dict | None = None, token: str | None = None,
+         timeout: float = 15) -> dict:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    kwargs = {"context": _context()} if url.startswith("https:") else {}
+    with urllib.request.urlopen(request, timeout=timeout, **kwargs) as response:  # noqa: S310 - checked URL
+        value = json.loads(response.read(256 * 1024) or b"{}")
+    return value if isinstance(value, dict) else {}
+
+
+def whoami(url: str, key: str) -> dict | None:
+    try:
+        return http(f"{url}/v1/auth/whoami", token=key)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return None
+        raise Refused(f"{url} answered HTTP {exc.code} to the sign-in check") from None
+    except (OSError, ValueError) as exc:
+        raise Refused(f"could not reach {url}: {exc}") from None
+
+
+def reporting_key_ok(who: dict | None) -> bool:
+    scopes = set((who or {}).get("scopes") or [])
+    return bool(who and who.get("email") and "sessions:write" in scopes and "telemetry:ingest" not in scopes)
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def sign_in(url: str, echo=print) -> str:
+    """The CLI's browser sign-in (loopback + PKCE), under this plugin's device label.
+
+    The workspace is chosen in the browser. The key arrives only in the exchange
+    response body; it is never printed, logged or put in a URL."""
+    verifier = _b64url(secrets.token_bytes(48))
+    challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
+    result: dict = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server API
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if urllib.parse.urlsplit(self.path).path == "/callback" and query.get("code"):
+                result["code"] = query["code"][0]
+                body = b"<h1>Signed in to Forgebench.</h1><p>You can close this tab and return to Claude Code.</p>"
+                self.send_response(200)
+            else:
+                body = b"Waiting for the Forgebench sign-in."
+                self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.timeout = 1
+    try:
+        params = {"redirect": f"http://127.0.0.1:{server.server_address[1]}/callback", "cli_challenge": challenge}
+        login = f"{url}/v1/auth/oidc/login?{urllib.parse.urlencode(params)}"
+        echo(f"Opening your browser to sign in to Forgebench and choose a workspace:\n  {login}")
+        try:
+            webbrowser.open(login)
+        except Exception:  # noqa: BLE001 - the URL above is the fallback
+            pass
+        deadline = time.monotonic() + LOGIN_TIMEOUT
+        while "code" not in result and time.monotonic() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+    if "code" not in result:
+        raise Refused("the browser sign-in did not finish within 5 minutes; nothing was changed")
+    label = (socket.gethostname() or "device")[:40] + DEVICE_LABEL_SUFFIX
+    try:
+        answer = http(f"{url}/v1/auth/cli/exchange", "POST",
+                      {"code": result["code"], "verifier": verifier, "hostname": label})
+    except urllib.error.HTTPError as exc:
+        raise Refused(f"the sign-in was refused (HTTP {exc.code}); run the command again") from None
+    key = answer.get("api_key")
+    if not isinstance(key, str) or not key:
+        raise Refused("the sign-in returned no reporting key")
+    return key
+
+
+def capture_policy(url: str, key: str, mode: str, device: str) -> tuple[int, dict]:
+    """Ask the server for ``mode`` on this device, as ``forgebench setup --capture`` does.
+    Returns (revision, envelope); refuses when workspace policy overrides it."""
+    base = f"{url}/v1/sessions/capture-policy"
+    query = urllib.parse.urlencode({"source": SOURCE, "device_id": device})
+    try:
+        before = http(f"{base}?{query}", token=key)
+        effective = before.get("effective") or {}
+        if effective.get("mode") == mode and isinstance(effective.get("revision"), int):
+            return effective["revision"], before
+        changed = http(f"{base}?{query}", "PATCH", {
+            "expected_revision": before.get("revision", 0), "scope": "me", "source": SOURCE,
+            "device_id": device, "mode": mode}, token=key)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return 0, {}  # an older server without capture policy
+        raise Refused(f"the capture policy was not changed (HTTP {exc.code})") from None
+    except (OSError, ValueError) as exc:
+        raise Refused(f"could not reach {url}: {exc}") from None
+    if (changed.get("effective") or {}).get("mode") != mode:
+        ack(url, key, changed.get("revision") or 0, mode, device, "conflict")
+        raise Refused("your workspace's capture policy overrides this choice; nothing was changed locally")
+    return changed["revision"], before
+
+
+def ack(url: str, key: str, revision: int, mode: str, device: str, status: str) -> None:
+    if not revision:
+        return
+    try:
+        http(f"{url}/v1/sessions/capture-policy/ack", "POST", {
+            "revision": revision, "source": SOURCE, "device_id": device, "mode": mode, "status": status},
+            token=key)
+    except (OSError, ValueError):
+        pass  # the server re-asks on the next change; the local result stands
+
+
+def received(url: str, key: str | None) -> dict:
+    if not key:
+        return {}
+    try:
+        return http(f"{url}/v1/sessions/usage/telemetry/status", token=key)
+    except (OSError, ValueError):
+        return {}
+
+
+# --------------------------------------------------------------------------- plan
+
+
+def plan_code(url: str, traces: bool, path: Path) -> str:
+    raw = json.dumps([url, traces, str(path), OTEL_ENV_KEYS, sorted(CONTENT_ON)], sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:8]
+
+
+def plan_file() -> Path:
+    return state_dir() / "otel-plan.json"
+
+
+def save_plan(code: str) -> None:
+    write_json(plan_file(), {"code": code, "at": time.time()})
+
+
+def check_plan(code: str | None, expected: str) -> None:
+    saved = read_json(plan_file())
+    if not code or code != expected or saved.get("code") != expected or time.time() - float(saved.get("at") or 0) > PLAN_TTL:
+        raise Refused("run `plan` first and review the fields; then pass its confirmation code to `enable`")
+
+
+# --------------------------------------------------------------------------- commands
+
+
+def configured_url() -> str | None:
+    """The plugin's ``forgebench_url`` option. Claude Code exports options to hooks
+    (``CLAUDE_PLUGIN_OPTION_*``) but not to a skill's Bash commands, so fall back to
+    ``pluginConfigs`` in the managed, then the user settings (any ``forgebench@<marketplace>``)."""
+    env_value = os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "")
+    if not launcher.is_unset(env_value):
+        return launcher.unquote(env_value)
+    sources = []
+    for path in [*managed_paths(), settings_path()]:
+        try:
+            sources.append(read_json(path))
+        except Refused:
+            continue
+    for settings in sources:
+        configs = settings.get("pluginConfigs")
+        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
+            options = entry.get("options") if isinstance(entry, dict) else None
+            value = options.get("forgebench_url") if isinstance(options, dict) else None
+            if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not launcher.is_unset(value):
+                return launcher.unquote(value)
+    return launcher.manifest_default("forgebench_url")
+
+
+def resolve_url(value: str | None) -> str:
+    url = launcher.sync_url(value or configured_url() or "", os.environ.get(launcher.MCP_URL_ENV, ""))
+    if not url:
+        raise Refused("the Forgebench URL must be https (http only for localhost); set the plugin's forgebench_url")
+    return url
+
+
+def preflight(env: dict) -> None:
+    managed = managed_telemetry()
+    if managed:
+        raise Refused("your organisation's managed settings already configure Claude Code telemetry ("
+                      + ", ".join(managed) + "); they take precedence, so nothing was changed")
+    status = exporter_status(env)
+    if status == "other":
+        raise Refused(f"Claude Code already exports telemetry to {env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}; "
+                      "that exporter was left untouched. Remove it first to send telemetry to Forgebench.")
+    if status == "ours" and not owned(env):
+        raise Refused("the Forgebench exporter in your Claude Code settings was changed outside setup; "
+                      "it was left untouched. Re-run `forgebench setup`, or remove it from settings.json by hand.")
+
+
+def cmd_status(args) -> int:
+    url = resolve_url(args.url)
+    env = env_of(read_json(settings_path()))
+    status = exporter_status(env)
+    print(f"Settings: {settings_path()}")
+    if status == "absent":
+        print("Configured: no (Claude Code is not exporting telemetry)")
+    elif status == "other":
+        print(f"Configured: another exporter ({env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}), not Forgebench")
+    else:
+        traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+        print(f"Configured: yes, to {env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}; usage on, traces "
+              + ("on" if traces else "off") + ". Applies to Claude Code sessions started after the change.")
+    managed = managed_telemetry()
+    if managed:
+        print("Managed settings set telemetry and win over these: " + ", ".join(managed))
+    report = received(url, bearer(env)) if status == "ours" else {}
+    if not report:
+        print("Received by Forgebench: unknown (not configured, or the server could not be asked)")
+    else:
+        last = report.get("last_received_at")
+        print("Received by Forgebench: usage " + (f"last at {last}" if last else "nothing yet in the last 30 days"))
+        if "traces_last_received_at" in report:
+            spans = report.get("traces_last_received_at")
+            print("Received by Forgebench: traces " + (f"last at {spans}" if spans else "nothing yet"))
+        else:
+            print("Received by Forgebench: traces not reported by this server; open Observability → Tracing")
+    return 0
+
+
+def cmd_plan(args) -> int:
+    url = resolve_url(args.url)
+    env = env_of(read_json(settings_path()))
+    preflight(env)
+    traces = args.traces != "off"
+    preview = apply_env(env, url, "sk_…(after sign-in)", "<your email>", "<this device>", traces)
+    changed = {k: v for k, v in preview.items() if env.get(k) != v}
+    removed = [k for k in env if k not in preview]
+    print(f"Will update {settings_path()} (other settings are kept):")
+    for key in sorted(changed):
+        print(f"  set    {key}={masked(changed[key]) if 'HEADERS' not in key else 'Authorization=Bearer sk_…'}")
+    for key in removed:
+        print(f"  remove {key}")
+    print(f"Telemetry goes to {url}{OTEL_SUFFIX}. What Claude Code will send:")
+    for line in FIELDS_SENT if traces else FIELDS_SENT[::2]:
+        print(f"  - {line}")
+    code = plan_code(url, traces, settings_path())
+    save_plan(code)
+    print(f"Confirmation code: {code} (valid 15 minutes). Restart Claude Code after enabling.")
+    return 0
+
+
+def cmd_enable(args) -> int:
+    url = resolve_url(args.url)
+    path = settings_path()
+    settings = read_json(path)
+    env = env_of(settings)
+    preflight(env)
+    traces = args.traces != "off"
+    check_plan(args.confirm, plan_code(url, traces, path))
+    key = bearer(env) if exporter_status(env) == "ours" else None
+    who = whoami(url, key) if key else None
+    if not reporting_key_ok(who):
+        key = sign_in(url)
+        who = whoami(url, key)
+        if not reporting_key_ok(who):
+            raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
+    device = device_id()
+    previous = None
+    try:
+        before = http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
+            {"source": SOURCE, "device_id": device}), token=key)
+        previous = (before.get("effective") or {}).get("mode")
+    except (OSError, ValueError):
+        pass
+    mode = "both" if previous in ("local", "both") else "otel"  # keep local sync where it already runs
+    revision, _ = capture_policy(url, key, mode, device)
+    try:
+        new_env = apply_env(env, url, key, who.get("email"), device, traces)
+        write_json(path, {**settings, "env": new_env})
+        record(new_env)
+    except (OSError, Refused):
+        ack(url, key, revision, mode, device, "error")
+        raise
+    ack(url, key, revision, mode, device, "applied")
+    plan_file().unlink(missing_ok=True)
+    print(f"Configured: Claude Code exports usage{' and traces' if traces else ''} to {url} as {who.get('email')}.")
+    print("Restart Claude Code, send one prompt, then run `status` to see whether Forgebench received it.")
+    return 0
+
+
+def cmd_traces(args) -> int:
+    path = settings_path()
+    settings = read_json(path)
+    env = env_of(settings)
+    if exporter_status(env) != "ours":
+        raise Refused("Forgebench telemetry is not set up here; run `plan` and `enable` first")
+    preflight(env)
+    url = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/").removesuffix(OTEL_SUFFIX)
+    on = args.state == "on"
+    if on:  # turning content on is a consent step: same review as enable
+        check_plan(args.confirm, plan_code(url, True, path))
+    attrs = env.get(RESOURCE_KEY) or ""
+    email = next((urllib.parse.unquote(p.split("=", 1)[1]) for p in attrs.split(",")
+                  if p.split("=", 1)[0].strip() == IDENTITY_ATTR), None)
+    new_env = apply_env(env, url, bearer(env) or "", email, device_id(), on)
+    write_json(path, {**settings, "env": new_env})
+    record(new_env)
+    print("Traces " + ("on" if on else "off: usage reporting continues") + ". Restart Claude Code to apply.")
+    return 0
+
+
+def cmd_disable(args) -> int:
+    path = settings_path()
+    settings = read_json(path)
+    env = env_of(settings)
+    status = exporter_status(env)
+    if status == "absent":
+        print("Nothing to disable: Claude Code is not exporting telemetry to Forgebench.")
+        return 0
+    if status == "other":
+        raise Refused("the configured exporter is not Forgebench's; it was left untouched")
+    if not owned(env):
+        raise Refused("the Forgebench exporter was changed outside setup; remove it from settings.json by hand")
+    url = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/").removesuffix(OTEL_SUFFIX)
+    key = bearer(env)
+    new_settings = {**settings, "env": remove_env(env)}
+    if not new_settings["env"]:
+        new_settings.pop("env")
+    write_json(path, new_settings)
+    record(None)
+    if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
+        try:
+            current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
+                {"source": SOURCE, "device_id": device_id()}), token=key).get("effective") or {}).get("mode")
+        except (OSError, ValueError):
+            current = None
+        target = "local" if current == "both" else "off"
+        try:
+            revision, _ = capture_policy(url, key, target, device_id())
+            ack(url, key, revision, target, device_id(), "applied")
+        except Refused as exc:
+            print(f"Local settings removed; the server's capture mode was not changed: {exc}")
+    print("Disabled: Claude Code no longer exports telemetry to Forgebench. Restart Claude Code to apply.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="forgebench_otel.py", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("status", "plan", "enable", "disable"):
+        p = sub.add_parser(name)
+        p.add_argument("--url", default=None)
+        if name in ("plan", "enable"):
+            p.add_argument("--traces", choices=("on", "off"), default="on")
+        if name == "enable":
+            p.add_argument("--confirm", default=None)
+    t = sub.add_parser("traces")
+    t.add_argument("state", choices=("on", "off"))
+    t.add_argument("--confirm", default=None)
+    args = parser.parse_args(argv)
+    try:
+        return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
+                "traces": cmd_traces, "disable": cmd_disable}[args.command](args)
+    except Refused as exc:
+        print(f"Not changed: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
