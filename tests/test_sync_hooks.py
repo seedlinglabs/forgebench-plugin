@@ -43,14 +43,41 @@ def _json(rel: str) -> dict:
     return json.loads((PLUGIN / rel).read_text(encoding="utf-8"))
 
 
+SETTING_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+                "args": ["setting"], "timeout": 20}
+WAIT_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+             "args": ["wait-sign-in"], "asyncRewake": True, "timeout": 360}
+ANNOUNCE_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+                 "args": ["announce"], "timeout": 10}
+TELEMETRY_HOOKS = (SETTING_HOOK, WAIT_HOOK, ANNOUNCE_HOOK)
+
+
+
 def _hook_entries() -> dict[str, list[dict]]:
-    """event -> flat list of {matcher, hook} for every hook in hooks.json."""
+    """event -> flat list of {matcher, hook} for every sync hook in hooks.json (the Telemetry
+    setting hook is checked on its own)."""
     out: dict[str, list[dict]] = {}
     for event, groups in _json("hooks/hooks.json")["hooks"].items():
         out[event] = [
             {"matcher": group.get("matcher"), "hook": hook} for group in groups for hook in group["hooks"]
+            if hook not in TELEMETRY_HOOKS
         ]
+        if not out[event]:
+            del out[event]
     return out
+
+
+def test_session_start_applies_the_telemetry_setting():
+    groups = _json("hooks/hooks.json")["hooks"]
+    hooks = [hook for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == SETTING_HOOK]
+    assert hooks == [SETTING_HOOK]
+    assert SETTING_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
+    # Sign-in done: a background SessionStart hook wakes the session with the outcome; a prompt
+    # only ever shows an outcome not yet shown (it never starts a sign-in).
+    assert WAIT_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
+    assert [h for g in groups["UserPromptSubmit"] for h in g["hooks"]] == [ANNOUNCE_HOOK]
+    script = PLUGIN / "scripts" / "forgebench_otel.py"
+    assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 
 
 # --- manifests -----------------------------------------------------------------------------------
@@ -80,14 +107,14 @@ def test_hooks_are_exec_form_and_call_the_launcher():
     assert LAUNCHER.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 
 
-def test_user_config_declares_url_cli_path_sync_and_mcp_url():
+def test_install_dialog_asks_only_sync_and_url_defaults_live_beside_the_manifest():
     plugin = _json(".claude-plugin/plugin.json")
     config = plugin["userConfig"]
-    assert set(config) == {"forgebench_url", "forgebench_cli_path", "sync", "mcp_url"}
-    assert config["forgebench_url"]["default"] == PROD_URL
-    assert config["forgebench_cli_path"]["default"] == "forgebench"
+    assert set(config) == {"sync", "telemetry"}  # on/off rows only; URLs are not install questions
+    assert config["telemetry"]["type"] == "boolean" and config["telemetry"]["default"] is False  # opt-in
     assert config["sync"]["type"] == "boolean" and config["sync"]["default"] is True  # D15: on for compatibility
-    assert config["mcp_url"]["type"] == "string" and config["mcp_url"]["default"] == f"{PROD_URL}/mcp"
+    defaults = _json(".claude-plugin/defaults.json")
+    assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp"}
     for key, option in config.items():
         assert option["type"] in {"string", "boolean"} and option["title"] and option["description"], key
         assert option.get("required") is False, key
@@ -405,9 +432,10 @@ def test_empty_url_in_a_staged_dev_edition_uses_the_dev_url_not_prod(fake_cli, t
     plugin = tmp_path / "plugin"
     (plugin / ".claude-plugin").mkdir(parents=True)
     (plugin / "scripts").mkdir()
-    manifest = _json(".claude-plugin/plugin.json")
-    manifest["userConfig"]["forgebench_url"]["default"] = "https://api.dev.forgebench.ai"
-    (plugin / ".claude-plugin/plugin.json").write_text(json.dumps(manifest))
+    (plugin / ".claude-plugin/plugin.json").write_text(json.dumps(_json(".claude-plugin/plugin.json")))
+    defaults = _json(".claude-plugin/defaults.json")
+    defaults["forgebench_url"] = "https://api.dev.forgebench.ai"
+    (plugin / ".claude-plugin/defaults.json").write_text(json.dumps(defaults))
     (plugin / "scripts/forgebench_sync_launcher.py").write_text(LAUNCHER.read_text())
     monkeypatch.setattr(sys.modules[__name__], "LAUNCHER", plugin / "scripts/forgebench_sync_launcher.py")
     _run_launcher(fake_cli.as_posix(), url="")
@@ -424,9 +452,11 @@ def test_production_default_stays_production_without_the_env(fake_cli, tmp_path)
 
 def _clean_env() -> dict:
     """The inherited env minus every variable the launcher reads."""
-    return {
-        k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_PLUGIN_OPTION_", "FORGEBENCH_"))
-    }
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_PLUGIN_OPTION_", "FORGEBENCH_"))}
+    # No real settings leak in: saved pluginConfigs are read from these (absent) files.
+    env["FORGEBENCH_CLAUDE_SETTINGS"] = "/nonexistent/forgebench-test/settings.json"
+    env["FORGEBENCH_MANAGED_SETTINGS"] = "/nonexistent/forgebench-test/managed-settings.json"
+    return env
 
 
 def _run_hook(extra_env: dict, args=("sync", "--quiet"), cwd=None):
@@ -448,6 +478,45 @@ def test_hook_form_empty_or_absent_options_use_manifest_defaults(fake_cli, tmp_p
     assert r.returncode == 0 and r.stdout == b"" and r.stderr == b""
     assert _wait_for(tmp_path / "started", 5)
     assert (tmp_path / "argv").read_text().strip() == f"sync --quiet --url {PROD_URL}"
+
+
+@posix_only
+def test_hook_form_uses_a_saved_plugin_config_url_managed_first(fake_cli, tmp_path):
+    """URL is no longer an install option, so Claude Code does not export it to hooks; a rollout
+    kit's (managed) or ``plugin configure``'s (user) pluginConfigs value must still steer sync."""
+    def settings(name, url):
+        path = tmp_path / name
+        path.write_text(json.dumps({"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": url}}}}))
+        return str(path)
+
+    user = settings("user.json", "https://user.test")
+    managed = settings("managed.json", "https://managed.test/")
+    base = {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": str(fake_cli)}
+    r = _run_hook({**base, "FORGEBENCH_CLAUDE_SETTINGS": user, "FORGEBENCH_MANAGED_SETTINGS": managed})
+    assert r.returncode == 0 and _wait_for(tmp_path / "started", 5)
+    assert (tmp_path / "argv").read_text().strip() == "sync --quiet --url https://managed.test"
+    (tmp_path / "started").unlink()
+    r = _run_hook({**base, "FORGEBENCH_CLAUDE_SETTINGS": user})
+    assert r.returncode == 0 and _wait_for(tmp_path / "started", 5)
+    assert (tmp_path / "argv").read_text().strip() == "sync --quiet --url https://user.test"
+
+
+def test_saved_option_a_managed_drop_in_beats_the_base_file_and_user(tmp_path, monkeypatch):
+    m = _load_launcher()
+    def settings(path, url):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": url}}}}))
+        return path
+    base = settings(tmp_path / "managed" / "managed-settings.json", "https://base.test")
+    settings(tmp_path / "managed" / "managed-settings.d" / "10-team.json", "https://team.test")
+    user = settings(tmp_path / "user.json", "https://user.test")
+    monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(base))
+    monkeypatch.setenv("FORGEBENCH_CLAUDE_SETTINGS", str(user))
+    assert m.saved_option("forgebench_url") == "https://team.test"
+    (tmp_path / "managed" / "managed-settings.d" / "10-team.json").unlink()
+    assert m.saved_option("forgebench_url") == "https://base.test"
+    base.unlink()
+    assert m.saved_option("forgebench_url") == "https://user.test"
 
 
 @posix_only
