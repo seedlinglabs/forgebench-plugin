@@ -517,19 +517,9 @@ def configured_url() -> str | None:
     env_value = os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "")
     if not launcher.is_unset(env_value):
         return launcher.unquote(env_value)
-    sources = []
-    for path in [*managed_paths(), settings_path()]:
-        try:
-            sources.append(read_json(path))
-        except Refused:
-            continue
-    for settings in sources:
-        configs = settings.get("pluginConfigs")
-        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
-            options = entry.get("options") if isinstance(entry, dict) else None
-            value = options.get("forgebench_url") if isinstance(options, dict) else None
-            if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not launcher.is_unset(value):
-                return launcher.unquote(value)
+    saved = launcher.saved_option("forgebench_url", [*managed_paths(), settings_path()])
+    if saved:
+        return saved
     return launcher.manifest_default("forgebench_url")
 
 

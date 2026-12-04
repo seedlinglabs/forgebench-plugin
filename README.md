@@ -11,7 +11,7 @@ server cannot ship by itself:
 | Local scanner | `scripts/forgebench_scan.py` | Finds agents and MCP servers in a repository and uploads a minimal `forgebench.scan/v1` payload straight to forgebench with a single-use ticket. Prints only counts and a sha256. Needs Python 3.10+. |
 | Telemetry skill | `skills/forgebench-telemetry/SKILL.md`, `scripts/forgebench_otel.py` | Opt-in OpenTelemetry export of Claude Code usage and, optionally, per-turn traces (prompt, model calls, tool calls and output) to forgebench's Observability. User-invoked only (`/forgebench:forgebench-telemetry`); never runs from a hook. `plan` shows every key it will write and what will be sent and prints a confirmation code that `enable` requires; `enable` signs in through the browser under its own device label (the CLI's key is never rotated), sets the server capture policy for this device and merges the env keys into Claude Code's user settings, keeping everything else. `traces off` stops spans while usage continues; `disable` removes only forgebench's keys. It refuses when another exporter or managed settings already configure telemetry, and `status` reports the local configuration and the server's receipt separately. Writes the same keys, device id and ownership record as `forgebench setup --capture otel`, so either tool can change the other's setup. Python 3.10+, stdlib only; no forgebench CLI needed. |
 | Sync hooks | `hooks/hooks.json`, `scripts/forgebench_sync_launcher.py` | Three exec-form hooks (SessionStart, SessionEnd, and PostToolUse for the `Skill` matcher) run the launcher, which starts `forgebench sync --quiet --url <url>` fully detached (double fork) and returns at once, inside the fixed 1.5 s SessionEnd budget. With the `sync` option off it exits before reading anything. POSIX only (#1060); without `fork`/`setsid` the launcher exits without syncing, and the Windows detach is #1146. Needs the `forgebench` CLI (see the `forgebench_cli_path` option). |
-| Options | `userConfig` in `.claude-plugin/plugin.json` | `forgebench_url` (default `https://api.forgebench.ai`, where sync uploads), `forgebench_cli_path` (default `forgebench`, found on `PATH` or in `~/.local/bin`), `sync` (Boolean, default on) and `mcp_url` (no longer used: the MCP URL is fixed; kept so existing managed settings stay valid). None is sensitive. |
+| Options | `userConfig` in `.claude-plugin/plugin.json`, defaults in `.claude-plugin/defaults.json` | The install dialog asks one thing: `sync` (Boolean, default on). `forgebench_url` (default `https://api.forgebench.ai`), `forgebench_cli_path` (default `forgebench`) and `mcp_url` (unused) are no longer asked at install; the hooks and the telemetry command still honour a `pluginConfigs["forgebench@…"].options` value saved in managed or user settings. Telemetry is turned on with `/forgebench:forgebench-telemetry enable` and off with `disable`. None is sensitive. |
 | Manifests | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | The plugin, and a one-plugin marketplace so this directory can be added as a marketplace. |
 
 The server-side design, threat model and an end-to-end test runbook are in
@@ -27,11 +27,11 @@ and cannot be redirected. From the repository root:
 
 ```bash
 claude plugin marketplace add ./packages/forgebench-plugin
-claude plugin install forgebench@forgebench \
-  --config forgebench_url=http://localhost:8000
+claude plugin install forgebench@forgebench
 ```
 
-Claude Code also prompts for the options when you install from `/plugin`.
+Then point sync at the local stack in `~/.claude/settings.json` (see "Point the plugin at
+another deployment"). Installing from `/plugin` asks only whether to sync sessions.
 
 The same works inside a session with `/plugin marketplace add ./packages/forgebench-plugin`
 and `/plugin install forgebench@forgebench`. A marketplace added from a local
@@ -74,18 +74,12 @@ never connected. The `mcp_url` option is therefore ignored (it is kept only so
 existing managed settings that set it stay valid). The dev edition gets its own
 `/mcp` URL written into the staged `.mcp.json` at release time.
 
-To sync to a custom or on-premises deployment:
+The URL is not an install question (since 0.3.2). To sync to a custom or on-premises
+deployment, save it in your Claude Code settings (`~/.claude/settings.json`, or managed
+settings, which win); the hooks and the telemetry command read it from there:
 
-```bash
-claude plugin marketplace add seedlinglabs/forgebench-plugin
-claude plugin install forgebench@forgebench \
-  --config forgebench_url=https://forgebench.example.com
-```
-
-For an existing installation:
-
-```bash
-echo '{"forgebench_url":"https://forgebench.example.com"}' | claude plugin configure forgebench@forgebench --values-stdin
+```json
+{"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": "https://forgebench.example.com"}}}}
 ```
 
 This redirects sync only. A self-hosted deployment that needs the MCP server
