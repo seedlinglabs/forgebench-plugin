@@ -174,6 +174,17 @@ def test_setting_off_removes_forgebench_telemetry(home, server, capsys, monkeypa
     assert _setting(monkeypatch, capsys, "false") is None  # already off: quiet
 
 
+def test_setting_unset_is_off_and_starts_no_sign_in(home, capsys, monkeypatch):
+    """Opt-in: a fresh install (no option saved, e.g. a shell install that never prompted)
+    takes the manifest default, off, so no browser opens and nothing is written."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])  # no real managed file
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: pytest.fail("sign-in started"))
+    assert otel.main(["setting"]) == 0
+    assert capsys.readouterr().out.strip() == ""
+    assert "env" not in (settings(home) if (home / "claude" / "settings.json").exists() else {})
+
+
 def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, monkeypatch):
     spawned = []
 

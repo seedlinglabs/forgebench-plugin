@@ -28,9 +28,9 @@
     },
     "telemetry": {
       "type": "boolean",
-      "title": "Telemetry",
-      "description": "Send Claude Code usage and traces (prompts, model and tool calls) to Forgebench. On: the next session start opens a Forgebench sign-in; telemetry runs from the session after. Off: telemetry is removed at the next session start.",
-      "default": true,
+      "title": "Export Claude Code sessions to Forgebench",
+      "description": "Opt in to send this machine's Claude Code usage and traces (your prompts, model calls, tool calls and their output) to Forgebench. On: the next session start opens a Forgebench sign-in; export runs from the session after. Off (default): nothing is sent, and an existing export is removed at the next session start.",
+      "default": false,
       "required": false
     }
   }

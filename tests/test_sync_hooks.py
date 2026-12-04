@@ -103,7 +103,7 @@ def test_install_dialog_asks_only_sync_and_url_defaults_live_beside_the_manifest
     plugin = _json(".claude-plugin/plugin.json")
     config = plugin["userConfig"]
     assert set(config) == {"sync", "telemetry"}  # on/off rows only; URLs are not install questions
-    assert config["telemetry"]["type"] == "boolean" and config["telemetry"]["default"] is True
+    assert config["telemetry"]["type"] == "boolean" and config["telemetry"]["default"] is False  # opt-in
     assert config["sync"]["type"] == "boolean" and config["sync"]["default"] is True  # D15: on for compatibility
     defaults = _json(".claude-plugin/defaults.json")
     assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp"}

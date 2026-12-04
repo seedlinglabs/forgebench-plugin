@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Turn Claude Code's native OpenTelemetry export to Forgebench on or off (FB-911).
 
-Run only from an explicit plugin action (the ``/forgebench:telemetry`` command, user-invoked only), never
-from a hook: capture is opt-in. Needs no ``forgebench`` CLI. Python 3.10+, stdlib only.
+Capture is opt-in: it starts only from an explicit user choice, the ``/forgebench:telemetry on``
+command or the plugin's Telemetry setting switched on (default off), which the SessionStart hook applies. Needs no ``forgebench`` CLI. Python 3.10+, stdlib only.
 
     forgebench_otel.py status  [--url URL]
     forgebench_otel.py plan    [--url URL] [--traces on|off]
@@ -815,7 +815,7 @@ def cmd_setting(args) -> int:
     set: start the browser sign-in in the background and show its link.
     Never fails the session: any problem is reported as a message and exit 0."""
     value = launcher.option("telemetry")
-    on = (value or "true").strip().lower() in launcher.SYNC_ON
+    on = (value or "false").strip().lower() in launcher.SYNC_ON  # opt-in: unset or unreadable is off
     message = None
     try:
         status = exporter_status(env_of(read_json(settings_path())))
