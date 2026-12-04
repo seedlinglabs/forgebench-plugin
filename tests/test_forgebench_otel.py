@@ -188,7 +188,7 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     message = _setting(monkeypatch, capsys, "true")
     assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
-    assert "finish-sign-in" in message and "next Claude Code session" in message
+    assert "finish-sign-in" in message and "next Claude Code session" in message and "Within 2 minutes" in message
     [(argv, kwargs)] = spawned
     assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
@@ -206,8 +206,8 @@ def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
 
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     message = _setting(monkeypatch, capsys, "true")
-    assert "browser tab that just opened" in message and "Switch to your browser" in message
-    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # fallback link
+    assert "A sign-in tab has opened in your browser" in message
+    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # fallback link (no short link logged)
     assert "finish-sign-in" not in message
 
 
@@ -544,6 +544,40 @@ def test_finish_sign_in_without_a_waiting_setup_says_so(capsys):
         port = s.getsockname()[1]
     assert otel.main(["finish-sign-in", f"http://127.0.0.1:{port}/callback?code=x"]) == 2
     assert "no setup is waiting" in capsys.readouterr().err
+
+
+def test_short_link_redirects_to_the_sign_in_page(monkeypatch):
+    import urllib.request
+
+    seen = {}
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    def browser(login_url):
+        redirect = urllib.parse.parse_qs(urllib.parse.urlsplit(login_url).query)["redirect"][0]
+        root = redirect.removesuffix("/callback") + "/"
+
+        def visit():
+            try:
+                urllib.request.build_opener(NoRedirect).open(root, timeout=5)
+            except urllib.error.HTTPError as exc:
+                seen["status"], seen["location"] = exc.code, exc.headers["Location"]
+            urllib.request.urlopen(f"{redirect}?code=abc", timeout=5).read()
+        seen["thread"] = threading.Thread(target=visit, daemon=True)
+        seen["thread"].start()
+        seen["login"] = login_url
+        return True
+
+    import urllib.error
+    monkeypatch.setattr(otel.webbrowser, "open", browser)
+    monkeypatch.setattr(otel, "http", lambda *a, **k: {"api_key": "sk_good"})
+    lines = []
+    assert otel.sign_in("https://fb.example", echo=lines.append) == "sk_good"
+    seen["thread"].join(5)
+    assert seen["status"] == 302 and seen["location"] == seen["login"]
+    assert any(line.startswith(otel.SHORT_LINK_LABEL) for line in lines)
 
 
 def test_compiled_python_is_not_tracked():

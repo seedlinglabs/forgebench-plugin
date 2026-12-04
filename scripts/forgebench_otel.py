@@ -81,6 +81,7 @@ MANAGED_TELEMETRY_KEYS = (*OTEL_ENV_KEYS, TRACE_BETA_KEY, *CONTENT_ON, RESOURCE_
 OWNED_KEY = "capture_owned_otel_signatures"  # the CLI's ownership record
 PLAN_TTL = 15 * 60
 LOGIN_TIMEOUT = 300
+SHORT_LINK_LABEL = "Short link (this machine's browser only):"
 BROWSER_OPENED = "Browser: opened the sign-in page."
 BROWSER_NOT_OPENED = "Browser: none could be opened here; open the link yourself."
 DEVICE_LABEL_SUFFIX = "-claude-plugin"  # a key of its own: never rotates the CLI's
@@ -376,6 +377,12 @@ def sign_in(url: str, echo=print) -> str:
 
         def do_GET(self):  # noqa: N802 - http.server API
             parts = urllib.parse.urlsplit(self.path)
+            if parts.path == "/" and result.get("login"):  # the short link: on to the IdP
+                self.send_response(302)
+                self.send_header("Location", result["login"])
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             if parts.path != "/callback":
                 self.send_error(404)
                 return
@@ -413,6 +420,8 @@ def sign_in(url: str, echo=print) -> str:
     try:
         params = {"redirect": f"http://127.0.0.1:{server.server_address[1]}/callback", "cli_challenge": challenge}
         login = f"{url}/v1/auth/oidc/login?{urllib.parse.urlencode(params)}"
+        result["login"] = login
+        echo(f"{SHORT_LINK_LABEL} http://127.0.0.1:{server.server_address[1]}/")
         echo(f"Opening your browser to sign in to Forgebench and choose a workspace:\n  {login}")
         echo("If the browser cannot reach this machine (SSH, a container or a remote dev box), it ends on a\n"
              f"'can't connect' page at http://127.0.0.1:{server.server_address[1]}/callback?... Copy that whole\n"
@@ -758,30 +767,33 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     opened = BROWSER_OPENED in text and not running  # a sign-in already waiting opened its tab earlier
     if not link:
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
-    remote = ("   Browser on another machine? It ends on a \"can't connect\" page.\n"
-              "   Copy that page's address and run this here:\n"
-              "\n"
-              f"   ! python3 \"{script}\" finish-sign-in '<address>'\n"
-              "\n")
+    short = next((line.split()[-1] for line in text.splitlines() if line.startswith(SHORT_LINK_LABEL)), None)
+    return sign_in_card(link, short, opened, script)
+
+
+def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> str:
+    """The sign-in message as a small card: rules, a title, numbered steps, one link per line
+    (so terminals make it clickable), no emoji."""
+    rule = "─" * 64
+    lines = ["", rule, "  forgebench  ·  Turn on Claude Code telemetry", rule]
     if opened:
-        return ("\n"
-                "forgebench telemetry: finish signing in in the browser tab that just opened\n"
-                "\n"
-                "   Switch to your browser, sign in and choose the workspace.\n"
-                "   No tab? Open this link instead:\n"
-                "\n"
-                f"   {link}\n"
-                "\n"
-                "   Telemetry starts with your next Claude Code session.\n")
-    return ("\n"
-            "forgebench telemetry: sign in to finish turning it on\n"
-            "\n"
-            "   Open this link (Cmd/Ctrl-click):\n"
-            "\n"
-            f"   {link}\n"
-            "\n"
-            + remote +
-            "   Telemetry starts with your next Claude Code session.\n")
+        lines += ["  A sign-in tab has opened in your browser.",
+                  "  Sign in there and choose your workspace.",
+                  "",
+                  "  No tab?  " + (short or link)]
+    else:
+        lines += ["  1  Open this link and sign in:",
+                  "",
+                  "     " + link,
+                  "",
+                  "  2  Choose your workspace.",
+                  "",
+                  "  Browser on another machine? It ends on a \"can't connect\" page.",
+                  "  Within 2 minutes, copy that page's address and run:",
+                  "",
+                  f"     ! python3 \"{script}\" finish-sign-in '<address>'"]
+    lines += ["", "  Telemetry starts with your next Claude Code session.", rule]
+    return "\n".join(lines) + "\n"
 
 
 def cmd_background_enable(args) -> int:
