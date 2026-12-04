@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import socket
+import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -388,6 +390,71 @@ def test_callback_without_a_code_is_a_400(monkeypatch):
         otel.sign_in("https://fb.example", echo=lambda *_: None)
     seen["thread"].join(5)
     assert seen["status"] == 400
+
+
+def test_sign_in_link_reaches_a_file_stdout_before_the_wait_ends(tmp_path):
+    """Under Claude Code stdout is a file: the link must be there while sign-in waits,
+    not only after the timeout (block buffering used to hold it back)."""
+    import subprocess
+    import time as _time
+
+    scripts = Path(otel.__file__).resolve().parent
+    out = tmp_path / "out.txt"
+    code = ("import sys, webbrowser; sys.path.insert(0, sys.argv[1]); import forgebench_otel as o; "
+            "webbrowser.open = lambda *_: False; o.LOGIN_TIMEOUT = 6; o.sign_in('https://fb.example')")
+    with out.open("w") as stream:
+        proc = subprocess.Popen([sys.executable, "-c", code, str(scripts)], stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            deadline = _time.monotonic() + 4
+            while "oidc/login" not in out.read_text() and _time.monotonic() < deadline:
+                _time.sleep(0.1)
+            text = out.read_text()
+            assert proc.poll() is None, "sign-in should still be waiting"
+            assert "oidc/login" in text and "finish-sign-in" in text
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def test_finish_sign_in_hands_a_remote_browser_callback_to_the_wait(monkeypatch, capsys):
+    """A browser on another machine cannot reach the loopback port; the user copies the
+    'can't connect' address and finish-sign-in replays it on this machine."""
+    seen = {}
+
+    def remote_browser(login_url):  # never visits: it is on another machine
+        redirect = urllib.parse.parse_qs(urllib.parse.urlsplit(login_url).query)["redirect"][0]
+        seen["thread"] = threading.Thread(
+            target=lambda: seen.setdefault("rc", otel.main(["finish-sign-in", f"{redirect}?code=abc123"])), daemon=True)
+        seen["thread"].start()
+        return False
+
+    monkeypatch.setattr(otel.webbrowser, "open", remote_browser)
+    monkeypatch.setattr(otel, "http", lambda url, method="GET", body=None, token=None, timeout=15:
+                        seen.setdefault("exchange", body) and {"api_key": "sk_good"})
+    assert otel.sign_in("https://fb.example", echo=lambda *_: None) == "sk_good"
+    seen["thread"].join(5)
+    assert seen["rc"] == 0 and seen["exchange"]["code"] == "abc123"
+    assert "handed to the waiting setup" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("address", [
+    "https://127.0.0.1:5000/callback?code=x",
+    "http://evil.example:5000/callback?code=x",
+    "http://127.0.0.1:5000/other?code=x",
+    "http://127.0.0.1/callback?code=x",
+    "http://127.0.0.1:5000/callback",
+])
+def test_finish_sign_in_accepts_only_the_loopback_callback(address, capsys):
+    assert otel.main(["finish-sign-in", address]) == 2
+    assert "not the sign-in callback address" in capsys.readouterr().err
+
+
+def test_finish_sign_in_without_a_waiting_setup_says_so(capsys):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    assert otel.main(["finish-sign-in", f"http://127.0.0.1:{port}/callback?code=x"]) == 2
+    assert "no setup is waiting" in capsys.readouterr().err
 
 
 def test_compiled_python_is_not_tracked():

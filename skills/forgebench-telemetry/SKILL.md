@@ -21,15 +21,21 @@ Helper: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" <command>`
 - **status** (default when no argument): run `status` and relay its lines
   as they are. "Configured" is the local settings file; "Received" is the
   server's own report. Never call telemetry working from "Configured" alone.
-- **enable** (traces on unless the user says usage only):
-  1. Run `plan` (add `--traces off` for usage only). Show the user every
-     line it prints: the keys it will write and what Claude Code will send.
-     Check the "Telemetry goes to" URL with the user; if it is not their
-     deployment, re-run `plan` with `--url <their URL>`.
-  2. Ask the user to confirm. Stop if they do not.
-  3. Run `enable --confirm <code from plan>` (same `--traces`). It opens the
-     browser to sign in and choose a workspace; tell the user to finish there.
-  4. Tell them to restart Claude Code, send one prompt, and ask for `status`.
+- **enable** (usage and traces; the only choice offered is to turn it on):
+  1. Run `plan`. Show the user every line it prints: the keys it will write
+     and what Claude Code will send. Do not ask about the URL or about usage
+     versus traces; use `--url` or `--traces off` only if the user asks.
+  2. Ask one question: turn it on? Stop if they do not say yes.
+  3. Run `enable --confirm <code from plan>` **in the background**
+     (`run_in_background`), then read its output and give the user the sign-in
+     link it prints. It waits up to 5 minutes for the browser.
+  4. If the user's browser is on another machine (SSH, a container, a remote dev
+     box) it ends on a "can't connect" page at `http://127.0.0.1:<port>/callback?...`.
+     Ask them to paste that address, then run `finish-sign-in '<address>'`.
+  5. When the background `enable` finishes, relay its result, and tell them to
+     restart Claude Code, send one prompt, and ask for `status`.
+  6. End with how to change it later: `/forgebench:forgebench-telemetry traces off`
+     keeps usage only, `/forgebench:forgebench-telemetry disable` turns it off.
 - **traces off**: run `traces off`. Usage reporting continues.
 - **traces on**: run `plan`, show it, confirm, then `traces on --confirm <code>`.
 - **disable**: run `disable`.

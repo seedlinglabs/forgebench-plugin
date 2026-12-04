@@ -411,6 +411,10 @@ def sign_in(url: str, echo=print) -> str:
         params = {"redirect": f"http://127.0.0.1:{server.server_address[1]}/callback", "cli_challenge": challenge}
         login = f"{url}/v1/auth/oidc/login?{urllib.parse.urlencode(params)}"
         echo(f"Opening your browser to sign in to Forgebench and choose a workspace:\n  {login}")
+        echo("If the browser cannot reach this machine (SSH, a container or a remote dev box), it ends on a\n"
+             f"'can't connect' page at http://127.0.0.1:{server.server_address[1]}/callback?... Copy that whole\n"
+             "address and pass it to `finish-sign-in` on this machine while this command waits.")
+        sys.stdout.flush()  # under Claude Code stdout is a file: the link must not wait for exit
         try:
             webbrowser.open(login)
         except Exception:  # noqa: BLE001 - the URL above is the fallback
@@ -697,7 +701,31 @@ def cmd_disable(args) -> int:
     return 0
 
 
+def cmd_finish_sign_in(args) -> int:
+    """Hand a browser's sign-in callback to the `enable` waiting on this machine.
+
+    For a browser on another machine: it cannot reach this machine's loopback listener,
+    so the user copies the 'can't connect' address and this replays it locally. Only a
+    127.0.0.1 /callback address is accepted, and no proxy is used."""
+    parts = urllib.parse.urlsplit(args.callback.strip())
+    if (parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port
+            or parts.path != "/callback" or not parts.query):
+        raise Refused("that is not the sign-in callback address (http://127.0.0.1:<port>/callback?...)")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(urllib.parse.urlunsplit(parts), timeout=10) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        raise Refused(f"the waiting setup did not accept it (HTTP {exc.code})") from exc
+    except OSError as exc:
+        raise Refused("no setup is waiting for this sign-in on this machine; run `enable` again") from exc
+    print("Sign-in handed to the waiting setup; it finishes in a moment.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # each line reaches Claude Code as it is printed
     parser = argparse.ArgumentParser(prog="forgebench_otel.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("status", "plan", "enable", "disable"):
@@ -710,10 +738,13 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("traces")
     t.add_argument("state", choices=("on", "off"))
     t.add_argument("--confirm", default=None)
+    f = sub.add_parser("finish-sign-in")
+    f.add_argument("callback")
     args = parser.parse_args(argv)
     try:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
-                "traces": cmd_traces, "disable": cmd_disable}[args.command](args)
+                "traces": cmd_traces, "disable": cmd_disable,
+                "finish-sign-in": cmd_finish_sign_in}[args.command](args)
     except Refused as exc:
         print(f"Not changed: {exc}", file=sys.stderr)
         return 2
