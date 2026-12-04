@@ -747,10 +747,19 @@ def start_background_sign_in(wait: float = 5.0) -> str:
             time.sleep(0.1)
     if not link:
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
-    return ("forgebench: Telemetry is on. Sign in to Forgebench in your browser to finish (open this link if "
-            f"no browser opened): {link}  If your browser is on another machine it ends on a \"can't connect\" "
-            f"page: copy that address and run  ! python3 \"{script}\" finish-sign-in '<address>'  "
-            "Telemetry starts with your next Claude Code session.")
+    return ("\n"
+            "🔐 forgebench telemetry: sign in to finish turning it on\n"
+            "\n"
+            "   👉 Open this link (Cmd/Ctrl-click):\n"
+            "\n"
+            f"   {link}\n"
+            "\n"
+            "   Browser on another machine? It ends on a \"can't connect\" page.\n"
+            "   Copy that page's address and run this here:\n"
+            "\n"
+            f"   ! python3 \"{script}\" finish-sign-in '<address>'\n"
+            "\n"
+            "   Telemetry starts with your next Claude Code session.\n")
 
 
 def cmd_background_enable(args) -> int:
