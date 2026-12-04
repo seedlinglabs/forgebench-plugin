@@ -67,7 +67,7 @@ def test_session_start_applies_the_telemetry_setting():
     hooks = [hook for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == SETTING_HOOK]
     assert hooks == [SETTING_HOOK]
     assert SETTING_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
-    assert "UserPromptSubmit" not in groups  # a prompt never triggers sign-in; `! forgebench-telemetry on` does
+    assert "UserPromptSubmit" not in groups  # a prompt never triggers sign-in; `/forgebench:telemetry on` does
     script = PLUGIN / "scripts" / "forgebench_otel.py"
     assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 

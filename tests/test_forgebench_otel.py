@@ -188,7 +188,7 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     message = _setting(monkeypatch, capsys, "true")
     assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
-    assert "/forgebench:telemetry-finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
+    assert "/forgebench:telemetry finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
     [(argv, kwargs)] = spawned
     assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
@@ -227,7 +227,7 @@ def test_switch_on_starts_the_sign_in_and_saves_the_setting(home, capsys, monkey
     spawned = _fake_signin(monkeypatch)
     assert otel.main(["switch", "on"]) == 0
     out = capsys.readouterr().out
-    assert "Turn on Claude Code telemetry" in out and "/forgebench:telemetry-finish <address>" in out
+    assert "Turn on Claude Code telemetry" in out and "/forgebench:telemetry finish <address>" in out
     assert len(spawned) == 1
     assert settings(home)["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is True
 
@@ -255,15 +255,34 @@ def test_switch_finish_needs_the_address(capsys):
     assert "give the 'can't connect' address" in capsys.readouterr().err
 
 
-def test_telemetry_slash_commands_run_the_switch_before_the_model():
-    """Each command's action is a !`...` line Claude Code runs when the command is invoked, so the
-    switch itself is deterministic; the model only shows the output."""
+def test_the_telemetry_command_runs_the_switch_before_the_model():
+    """One command; its action is a !`...` line Claude Code runs when it is invoked, so the switch
+    is deterministic and the model only shows the output. Arguments arrive as one quoted word."""
     root = Path(otel.__file__).resolve().parent.parent / "skills"
-    for name, action in (("telemetry-on", "switch on"), ("telemetry-off", "switch off"),
-                         ("telemetry-finish", "switch finish '$ARGUMENTS'")):
-        text = (root / name / "SKILL.md").read_text()
-        assert "disable-model-invocation: true" in text and "allowed-tools: Bash(python3:*)" in text
-        assert f'!`python3 "${{CLAUDE_PLUGIN_ROOT}}/scripts/forgebench_otel.py" {action} 2>&1 || true`' in text
+    assert [p.name for p in sorted(root.iterdir()) if "telemetry" in p.name] == ["telemetry"]
+    text = (root / "telemetry" / "SKILL.md").read_text()
+    assert "disable-model-invocation: true" in text and "allowed-tools: Bash(python3:*)" in text
+    assert """!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" switch '$ARGUMENTS' 2>&1 || true`""" in text
+
+
+@pytest.mark.parametrize("typed, action", [("", "status"), ("ON", "on"), ("finish http://127.0.0.1:1/callback?code=x", "finish")])
+def test_switch_splits_the_one_quoted_word(typed, action, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(otel, "cmd_status", lambda a: seen.setdefault("a", a.action) and 0)
+    monkeypatch.setattr(otel, "cmd_finish_sign_in", lambda a: seen.setdefault("a", (a.action, a.callback)) and 0)
+    monkeypatch.setattr(otel, "save_telemetry_setting", lambda on: None)
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda: seen.setdefault("a", "on") or "card")
+    monkeypatch.setattr(otel, "read_json", lambda p: {})
+    otel.main(["switch", typed])
+    got = seen["a"]
+    assert (got[0] if isinstance(got, tuple) else got) == action
+    if action == "finish":
+        assert got[1] == "http://127.0.0.1:1/callback?code=x"
+
+
+def test_switch_rejects_an_unknown_action(capsys):
+    assert otel.main(["switch", "maybe"]) == 2
+    assert "use on, off, status or finish" in capsys.readouterr().err
 
 
 def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):

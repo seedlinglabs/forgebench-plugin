@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turn Claude Code's native OpenTelemetry export to Forgebench on or off (FB-911).
 
-Run only from an explicit plugin action (the ``forgebench-telemetry`` skill, user-invoked only), never
+Run only from an explicit plugin action (the ``/forgebench:telemetry`` command, user-invoked only), never
 from a hook: capture is opt-in. Needs no ``forgebench`` CLI. Python 3.10+, stdlib only.
 
     forgebench_otel.py status  [--url URL]
@@ -744,7 +744,7 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     script = Path(__file__).resolve()
     if os.name != "posix":
         return ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
-                "Run: /forgebench:telemetry-on")
+                "Run: /forgebench:telemetry on")
     log = state_dir() / "otel-signin.log"
     running = sign_in_running()
     if not running:
@@ -791,7 +791,7 @@ def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> st
                   "  Browser on another machine? It ends on a \"can't connect\" page.",
                   "  Within 2 minutes, copy that page's address and run:",
                   "",
-                  "     /forgebench:telemetry-finish <address>"]
+                  "     /forgebench:telemetry finish <address>"]
     lines += ["", "  Telemetry starts with your next Claude Code session.", rule]
     return "\n".join(lines) + "\n"
 
@@ -850,12 +850,19 @@ def save_telemetry_setting(on: bool) -> None:
 
 
 def cmd_switch(args) -> int:
-    """`forgebench-telemetry on|off|status|finish ADDRESS`: the deterministic switch."""
+    """`/forgebench:telemetry on|off|status|finish ADDRESS`: the deterministic switch.
+
+    The command passes its arguments as one quoted word (no shell parsing of what the user
+    typed); it is split here. No argument means status."""
+    words = " ".join(args.words).split()
+    args.action, args.address = (words[0].lower() if words else "status"), (words[1] if len(words) > 1 else None)
+    if args.action not in ("on", "off", "status", "finish"):
+        raise Refused(f"unknown action {args.action!r}: use on, off, status or finish <address>")
     if args.action == "status":
         return cmd_status(args)
     if args.action == "finish":
         if not args.address:
-            raise Refused("give the 'can't connect' address: /forgebench:telemetry-finish <address>")
+            raise Refused("give the 'can't connect' address: /forgebench:telemetry finish <address>")
         args.callback = args.address
         return cmd_finish_sign_in(args)
     if args.action == "off":
@@ -866,7 +873,7 @@ def cmd_switch(args) -> int:
         return cmd_disable(args)
     save_telemetry_setting(True)
     if exporter_status(env_of(read_json(settings_path()))) == "ours":
-        print("Telemetry is already on. /forgebench:forgebench-telemetry status shows what Forgebench received.")
+        print("Telemetry is already on. /forgebench:telemetry status shows what Forgebench received.")
         return 0
     print(start_background_sign_in())
     return 0
@@ -889,7 +896,7 @@ def cmd_finish_sign_in(args) -> int:
     except urllib.error.HTTPError as exc:
         raise Refused(f"the waiting setup did not accept it (HTTP {exc.code})") from exc
     except OSError as exc:
-        raise Refused("no sign-in is waiting on this machine (it expired or already finished); run /forgebench:telemetry-on again") from exc
+        raise Refused("no sign-in is waiting on this machine (it expired or already finished); run /forgebench:telemetry on again") from exc
     print("Sign-in handed to the waiting setup; it finishes in a moment.")
     return 0
 
@@ -912,8 +919,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("setting")
     sub.add_parser("background-enable")
     w = sub.add_parser("switch")
-    w.add_argument("action", choices=("on", "off", "status", "finish"))
-    w.add_argument("address", nargs="?")
+    w.add_argument("words", nargs="*")
     w.add_argument("--url", default=None)
     f = sub.add_parser("finish-sign-in")
     f.add_argument("callback")
