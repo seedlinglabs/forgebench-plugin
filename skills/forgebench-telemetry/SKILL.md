@@ -11,8 +11,9 @@ argument-hint: "[status | enable | traces on | traces off | disable]"
 
 # forgebench telemetry
 
-Capture is opt-in. Do nothing the user did not ask for, and never run `enable`
-or `traces on` without showing the plan first and getting a yes.
+Capture is opt-in: run only what the user invoked. `enable` runs straight through
+(the user typing it is the go-ahead) and shows what is sent as information;
+`disable` and `traces off` undo it.
 
 Helper: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" <command>`
 (Python 3.10+, no forgebench CLI needed). It reads the plugin's
@@ -21,17 +22,12 @@ Helper: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" <command>`
 - **status** (default when no argument): run `status` and relay its lines
   as they are. "Configured" is the local settings file; "Received" is the
   server's own report. Never call telemetry working from "Configured" alone.
-- **enable** (usage and traces unless the user says usage only):
-  1. Run `plan`. Show the user every line it prints: the keys it will write,
-     where telemetry goes and what Claude Code will send.
-  2. Ask one question that names both the destination and the content, e.g.
-     "Send usage **and traces (your prompts, model calls, tool calls and their
-     output)** to `<Telemetry goes to URL>`? Reply yes, usage only, or give your
-     Forgebench URL." Stop if they decline.
-     - Another URL: re-run `plan --url <it>` and ask again; pass the same `--url`
-       to `enable`, which also saves it so session sync uses that deployment.
-     - Usage only: re-run `plan --traces off` and ask again; pass `--traces off`.
-  3. Run `enable --confirm <code from plan>` **in the background**
+- **enable** (usage and traces; invoking this command is the user's go-ahead, so do not ask):
+  1. Run `plan` (with `--url <URL>` if the user named one, `--traces off` if they
+     said usage only). Show the user its lines as information: where telemetry
+     goes and what Claude Code will send. Do not ask a question.
+  2. Go straight on to step 3 with the code it printed.
+  3. Run `enable --confirm <code from plan>` (same `--url` / `--traces`) **in the background**
      (`run_in_background`), then read its output and give the user the sign-in
      link it prints. It waits up to 5 minutes for the browser.
   4. If the user's browser is on another machine (SSH, a container, a remote dev
@@ -42,7 +38,7 @@ Helper: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" <command>`
   6. End with how to change it later: `/forgebench:forgebench-telemetry traces off`
      keeps usage only, `/forgebench:forgebench-telemetry disable` turns it off.
 - **traces off**: run `traces off`. Usage reporting continues.
-- **traces on**: run `plan`, show it, confirm, then `traces on --confirm <code>`.
+- **traces on**: run `plan`, show it, then `traces on --confirm <code>`.
 - **disable**: run `disable`.
 
 If the helper exits with "Not changed: …", relay that reason verbatim and do
