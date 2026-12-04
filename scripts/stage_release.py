@@ -41,11 +41,11 @@ def _ignore_dev_artifacts(source_root: Path):
 def require_production_url(plugin_dir: Path) -> None:
     """Fail unless the plugin default and its resolved MCP URL are production."""
     try:
-        plugin = json.loads((plugin_dir / ".claude-plugin/plugin.json").read_text())
+        defaults = json.loads((plugin_dir / ".claude-plugin/defaults.json").read_text())
         mcp = json.loads((plugin_dir / ".mcp.json").read_text())
-        default = plugin["userConfig"]["forgebench_url"]["default"]
+        default = defaults["forgebench_url"]
         configured_url = mcp["mcpServers"]["forgebench"]["url"]
-        mcp_default = plugin["userConfig"]["mcp_url"]["default"]
+        mcp_default = defaults["mcp_url"]
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError(f"invalid plugin URL configuration: {exc}") from exc
 
@@ -69,9 +69,12 @@ def apply_edition(plugin_dir: Path, edition: str, build: str) -> None:
     manifest_path = plugin_dir / ".claude-plugin/plugin.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["version"] = f"{manifest['version']}-{edition}.{build}"
-    manifest["userConfig"]["forgebench_url"]["default"] = EDITION_URLS[edition]
-    manifest["userConfig"]["mcp_url"]["default"] = f"{EDITION_URLS[edition]}/mcp"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    defaults_path = plugin_dir / ".claude-plugin/defaults.json"
+    defaults = json.loads(defaults_path.read_text())
+    defaults["forgebench_url"] = EDITION_URLS[edition]
+    defaults["mcp_url"] = f"{EDITION_URLS[edition]}/mcp"
+    defaults_path.write_text(json.dumps(defaults, indent=2) + "\n")
     mcp_path = plugin_dir / ".mcp.json"
     mcp = json.loads(mcp_path.read_text())
     mcp["mcpServers"]["forgebench"]["url"] = f"{EDITION_URLS[edition]}/mcp"

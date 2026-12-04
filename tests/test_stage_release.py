@@ -44,10 +44,10 @@ def test_production_url_guard_passes_for_plugin_tree(tmp_path):
 def test_production_url_guard_rejects_dev_artifact(tmp_path):
     dev_plugin = tmp_path / "plugin"
     shutil.copytree(PLUGIN_DIR, dev_plugin)
-    manifest_path = dev_plugin / ".claude-plugin/plugin.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["userConfig"]["forgebench_url"]["default"] = "http://localhost:8000"
-    manifest_path.write_text(json.dumps(manifest))
+    defaults_path = dev_plugin / ".claude-plugin/defaults.json"
+    defaults = json.loads(defaults_path.read_text())
+    defaults["forgebench_url"] = "http://localhost:8000"
+    defaults_path.write_text(json.dumps(defaults))
 
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--source", str(dev_plugin), "--destination", str(tmp_path / "staged")],
@@ -62,10 +62,10 @@ def test_production_url_guard_rejects_dev_artifact(tmp_path):
 def test_production_url_guard_rejects_wrong_mcp_default(tmp_path):
     plugin = tmp_path / "plugin"
     shutil.copytree(PLUGIN_DIR, plugin)
-    manifest_path = plugin / ".claude-plugin/plugin.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["userConfig"]["mcp_url"]["default"] = "https://api.dev.forgebench.ai/mcp"
-    manifest_path.write_text(json.dumps(manifest))
+    defaults_path = plugin / ".claude-plugin/defaults.json"
+    defaults = json.loads(defaults_path.read_text())
+    defaults["mcp_url"] = "https://api.dev.forgebench.ai/mcp"
+    defaults_path.write_text(json.dumps(defaults))
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--source", str(plugin), "--destination", str(tmp_path / "staged")],
         capture_output=True, text=True,
@@ -108,16 +108,16 @@ def test_dev_and_staging_editions_point_at_their_environment(tmp_path):
         staged, result = _stage(tmp_path / edition, "--edition", edition, "--build", "7")
         assert result.returncode == 0, result.stderr
         manifest = json.loads((staged / "plugins/forgebench/.claude-plugin/plugin.json").read_text())
-        assert manifest["userConfig"]["forgebench_url"]["default"] == url
-        assert manifest["userConfig"]["mcp_url"]["default"] == f"{url}/mcp"
+        defaults = json.loads((staged / "plugins/forgebench/.claude-plugin/defaults.json").read_text())
+        assert defaults["forgebench_url"] == url and defaults["mcp_url"] == f"{url}/mcp"
         mcp = json.loads((staged / "plugins/forgebench/.mcp.json").read_text())
         assert mcp["mcpServers"]["forgebench"]["url"] == f"{url}/mcp"
         assert manifest["version"].endswith(f"-{edition}.7")
         marketplace = json.loads((staged / ".claude-plugin/marketplace.json").read_text())
         assert marketplace["name"] == f"forgebench-{edition}"
     assert json.loads((PLUGIN_DIR / ".mcp.json").read_text())["mcpServers"]["forgebench"]["url"] == "https://api.forgebench.ai/mcp"
-    source = json.loads((PLUGIN_DIR / ".claude-plugin/plugin.json").read_text())
-    assert source["userConfig"]["forgebench_url"]["default"] == "https://api.forgebench.ai"
+    source = json.loads((PLUGIN_DIR / ".claude-plugin/defaults.json").read_text())
+    assert source["forgebench_url"] == "https://api.forgebench.ai"
 
 
 def test_non_prod_edition_requires_a_build_number(tmp_path):

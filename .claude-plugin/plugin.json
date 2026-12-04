@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "forgebench",
   "displayName": "forgebench",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Onboard a repository's AI agents and MCP servers to forgebench through the hosted forgebench MCP server: scan locally, review the server-side diff, then plan and apply with workspace default budgets. Agent keys are only ever revealed in the browser.",
   "author": {
     "name": "forgebench",
@@ -19,20 +19,6 @@
     "onboarding"
   ],
   "userConfig": {
-    "forgebench_url": {
-      "type": "string",
-      "title": "Forgebench URL",
-      "description": "Base URL of your Forgebench deployment, without a trailing slash. The session sync hooks upload to it.",
-      "default": "https://api.forgebench.ai",
-      "required": false
-    },
-    "forgebench_cli_path": {
-      "type": "string",
-      "title": "Forgebench CLI path",
-      "description": "The forgebench CLI the session sync hooks run: a command name on PATH or an absolute path.",
-      "default": "forgebench",
-      "required": false
-    },
     "sync": {
       "type": "boolean",
       "title": "Sync coding sessions",
@@ -40,12 +26,12 @@
       "default": true,
       "required": false
     },
-    "mcp_url": {
-      "type": "string",
-      "title": "Forgebench MCP URL",
-      "description": "Not used by the bundled MCP server, which always connects to https://api.forgebench.ai/mcp. Kept only so existing managed settings that set it stay valid.",
-      "required": false,
-      "default": "https://api.forgebench.ai/mcp"
+    "telemetry": {
+      "type": "boolean",
+      "title": "Export Claude Code sessions to Forgebench",
+      "description": "Opt in to send this machine's Claude Code usage and traces (your prompts, model calls, tool calls and their output) to Forgebench. On: the next session start opens a Forgebench sign-in; export runs from the session after. Off (default): nothing is sent, and an existing export is removed at the next session start.",
+      "default": false,
+      "required": false
     }
   }
 }

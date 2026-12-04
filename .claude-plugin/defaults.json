@@ -1,0 +1,5 @@
+{
+  "forgebench_url": "https://api.forgebench.ai",
+  "forgebench_cli_path": "forgebench",
+  "mcp_url": "https://api.forgebench.ai/mcp"
+}
