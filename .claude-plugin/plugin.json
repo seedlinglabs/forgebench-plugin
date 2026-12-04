@@ -29,7 +29,7 @@
     "telemetry": {
       "type": "boolean",
       "title": "Telemetry",
-      "description": "Send Claude Code usage and traces (prompts, model and tool calls) to Forgebench. On: the first session asks you to run /forgebench:forgebench-telemetry enable to sign in. Off: telemetry is removed at the next session start.",
+      "description": "Send Claude Code usage and traces (prompts, model and tool calls) to Forgebench. On: the next session start opens a Forgebench sign-in; telemetry runs from the session after. Off: telemetry is removed at the next session start.",
       "default": true,
       "required": false
     }

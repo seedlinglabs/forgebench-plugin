@@ -40,6 +40,7 @@ import platform
 import secrets
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -704,11 +705,71 @@ def cmd_disable(args) -> int:
     return 0
 
 
+def signin_state_file() -> Path:
+    return state_dir() / "otel-signin.json"
+
+
+def _alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def start_background_sign_in(wait: float = 5.0) -> str:
+    """Start `background-enable` detached (one at a time) and return the message for the user,
+    with the sign-in link. Deterministic: the hook does this, not the model."""
+    script = Path(__file__).resolve()
+    if os.name != "posix":
+        return ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
+                f"Run: python3 \"{script}\" enable")
+    log = state_dir() / "otel-signin.log"
+    try:
+        current = json.loads(signin_state_file().read_text())
+    except (OSError, ValueError):
+        current = {}
+    running = time.time() - float(current.get("at") or 0) < LOGIN_TIMEOUT and _alive(current.get("pid"))
+    if not running:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        with open(log, "w") as out:
+            proc = subprocess.Popen([sys.executable, str(script), "background-enable"], stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+        write_json(signin_state_file(), {"pid": proc.pid, "at": time.time()})
+    link = None
+    deadline = time.monotonic() + wait
+    while link is None and time.monotonic() < deadline:
+        try:
+            link = next((w for w in log.read_text().split() if "/v1/auth/oidc/login?" in w), None)
+        except OSError:
+            pass
+        if link is None:
+            time.sleep(0.1)
+    if not link:
+        return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
+    return ("forgebench: Telemetry is on. Sign in to Forgebench in your browser to finish (open this link if "
+            f"no browser opened): {link}  If your browser is on another machine it ends on a \"can't connect\" "
+            f"page: copy that address and run  ! python3 \"{script}\" finish-sign-in '<address>'  "
+            "Telemetry starts with your next Claude Code session.")
+
+
+def cmd_background_enable(args) -> int:
+    """`enable` with usage and traces, started by the Telemetry setting's hook. Turning the
+    setting on is the go-ahead, so the plan code is issued here rather than typed."""
+    try:
+        url = resolve_url(None)
+        code = plan_code(url, True, settings_path())
+        save_plan(code)
+        return cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
+    finally:
+        signin_state_file().unlink(missing_ok=True)
+
+
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
     Off and Forgebench's exporter is set: remove it (the `disable` command). On and nothing is
-    set: remind the user to run `enable`, which needs a browser sign-in a hook cannot do.
+    set: start the browser sign-in in the background and show its link.
     Never fails the session: any problem is reported as a message and exit 0."""
     value = launcher.option("telemetry")
     on = (value or "true").strip().lower() in launcher.SYNC_ON
@@ -722,8 +783,7 @@ def cmd_setting(args) -> int:
                 cmd_disable(args)
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
         elif on and status == "absent":
-            message = ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
-                       "Run /forgebench:forgebench-telemetry enable to sign in.")
+            message = start_background_sign_in()
     except Refused as exc:
         message = f"forgebench: the Telemetry setting was not applied: {exc}"
     except Exception:  # noqa: BLE001 - a hook must never break the session
@@ -771,13 +831,15 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("state", choices=("on", "off"))
     t.add_argument("--confirm", default=None)
     sub.add_parser("setting")
+    sub.add_parser("background-enable")
     f = sub.add_parser("finish-sign-in")
     f.add_argument("callback")
     args = parser.parse_args(argv)
     try:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
                 "traces": cmd_traces, "disable": cmd_disable,
-                "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting}[args.command](args)
+                "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting,
+                "background-enable": cmd_background_enable}[args.command](args)
     except Refused as exc:
         print(f"Not changed: {exc}", file=sys.stderr)
         return 2

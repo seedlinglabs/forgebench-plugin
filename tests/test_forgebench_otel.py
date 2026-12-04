@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import socket
 import sys
 import threading
@@ -173,8 +174,34 @@ def test_setting_off_removes_forgebench_telemetry(home, server, capsys, monkeypa
     assert _setting(monkeypatch, capsys, "false") is None  # already off: quiet
 
 
-def test_setting_on_without_setup_points_at_enable(home, capsys, monkeypatch):
-    assert "/forgebench:forgebench-telemetry enable" in _setting(monkeypatch, capsys, "true")
+def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, monkeypatch):
+    spawned = []
+
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            spawned.append((argv, kwargs))
+            self.pid = os.getpid()  # alive
+            stdout.write("Opening your browser to sign in:\n  https://fb.example/v1/auth/oidc/login?redirect=x\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    message = _setting(monkeypatch, capsys, "true")
+    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
+    assert "finish-sign-in" in message and "next Claude Code session" in message
+    [(argv, kwargs)] = spawned
+    assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
+    _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
+    assert len(spawned) == 1
+
+
+def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    otel.write_json(otel.signin_state_file(), {"pid": 1, "at": 0})
+    assert otel.main(["background-enable"]) == 0
+    env = settings(home)["env"]
+    assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == server.url + "/v1/telemetry/otlp"
+    assert env["OTEL_LOG_USER_PROMPTS"] == "1"  # traces on
+    assert not otel.signin_state_file().exists()
 
 
 def test_setting_on_when_already_set_up_is_quiet(home, server, capsys, monkeypatch):
