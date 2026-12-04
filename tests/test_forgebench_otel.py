@@ -188,7 +188,7 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     message = _setting(monkeypatch, capsys, "true")
     assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
-    assert "forgebench-telemetry finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
+    assert "/forgebench:telemetry-finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
     [(argv, kwargs)] = spawned
     assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
@@ -227,7 +227,7 @@ def test_switch_on_starts_the_sign_in_and_saves_the_setting(home, capsys, monkey
     spawned = _fake_signin(monkeypatch)
     assert otel.main(["switch", "on"]) == 0
     out = capsys.readouterr().out
-    assert "Turn on Claude Code telemetry" in out and "! forgebench-telemetry finish '<address>'" in out
+    assert "Turn on Claude Code telemetry" in out and "/forgebench:telemetry-finish <address>" in out
     assert len(spawned) == 1
     assert settings(home)["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is True
 
@@ -255,12 +255,15 @@ def test_switch_finish_needs_the_address(capsys):
     assert "give the 'can't connect' address" in capsys.readouterr().err
 
 
-def test_bin_wrapper_runs_the_switch(tmp_path):
-    import subprocess
-    wrapper = Path(otel.__file__).resolve().parent.parent / "bin" / "forgebench-telemetry"
-    assert os.access(wrapper, os.X_OK)
-    r = subprocess.run([str(wrapper), "finish"], capture_output=True, text=True, timeout=30)
-    assert r.returncode == 2 and "give the 'can't connect' address" in r.stderr
+def test_telemetry_slash_commands_run_the_switch_before_the_model():
+    """Each command's action is a !`...` line Claude Code runs when the command is invoked, so the
+    switch itself is deterministic; the model only shows the output."""
+    root = Path(otel.__file__).resolve().parent.parent / "skills"
+    for name, action in (("telemetry-on", "switch on"), ("telemetry-off", "switch off"),
+                         ("telemetry-finish", "switch finish '$ARGUMENTS'")):
+        text = (root / name / "SKILL.md").read_text()
+        assert "disable-model-invocation: true" in text and "allowed-tools: Bash(python3:*)" in text
+        assert f'!`python3 "${{CLAUDE_PLUGIN_ROOT}}/scripts/forgebench_otel.py" {action} 2>&1`' in text
 
 
 def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):

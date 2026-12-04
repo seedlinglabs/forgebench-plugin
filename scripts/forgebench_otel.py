@@ -744,7 +744,7 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     script = Path(__file__).resolve()
     if os.name != "posix":
         return ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
-                "Run: ! forgebench-telemetry on")
+                "Run: /forgebench:telemetry-on")
     log = state_dir() / "otel-signin.log"
     running = sign_in_running()
     if not running:
@@ -791,7 +791,7 @@ def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> st
                   "  Browser on another machine? It ends on a \"can't connect\" page.",
                   "  Within 2 minutes, copy that page's address and run:",
                   "",
-                  "     ! forgebench-telemetry finish '<address>'"]
+                  "     /forgebench:telemetry-finish <address>"]
     lines += ["", "  Telemetry starts with your next Claude Code session.", rule]
     return "\n".join(lines) + "\n"
 
@@ -855,7 +855,7 @@ def cmd_switch(args) -> int:
         return cmd_status(args)
     if args.action == "finish":
         if not args.address:
-            raise Refused("give the 'can't connect' address: forgebench-telemetry finish '<address>'")
+            raise Refused("give the 'can't connect' address: /forgebench:telemetry-finish <address>")
         args.callback = args.address
         return cmd_finish_sign_in(args)
     if args.action == "off":
@@ -866,7 +866,7 @@ def cmd_switch(args) -> int:
         return cmd_disable(args)
     save_telemetry_setting(True)
     if exporter_status(env_of(read_json(settings_path()))) == "ours":
-        print("Telemetry is already on. `forgebench-telemetry status` shows what Forgebench received.")
+        print("Telemetry is already on. /forgebench:forgebench-telemetry status shows what Forgebench received.")
         return 0
     print(start_background_sign_in())
     return 0
