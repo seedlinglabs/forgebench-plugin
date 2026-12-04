@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -318,3 +319,82 @@ def test_status_reports_span_receipt_separately(home, server, capsys, spans, lin
     assert otel.main(["status", "--url", server.url]) == 0
     out = capsys.readouterr().out
     assert line in out and "usage last at 2026-12-03T10:00:00Z" in out
+
+
+# ----------------------------------------------------------------- sign-in landing page
+
+
+def _run_sign_in(monkeypatch, callback_query: str, extra_paths=()):
+    """Drive the real loopback sign-in: the 'browser' hits the callback port."""
+    import urllib.error
+    import urllib.request
+
+    seen: dict = {}
+
+    def browser(login_url):
+        redirect = urllib.parse.parse_qs(urllib.parse.urlsplit(login_url).query)["redirect"][0]
+
+        def visit():
+            for path in extra_paths:  # stray requests must not end the wait
+                try:
+                    urllib.request.urlopen(redirect.replace("/callback", path), timeout=5)
+                except urllib.error.HTTPError as exc:
+                    seen.setdefault("stray", []).append(exc.code)
+            try:
+                with urllib.request.urlopen(f"{redirect}?{callback_query}", timeout=5) as response:
+                    seen["status"], seen["type"] = response.status, response.headers["Content-Type"]
+                    seen["body"] = response.read().decode()
+            except urllib.error.HTTPError as exc:
+                seen["status"] = exc.code
+        seen["thread"] = threading.Thread(target=visit, daemon=True)
+        seen["thread"].start()
+        return True
+
+    monkeypatch.setattr(otel.webbrowser, "open", browser)
+    monkeypatch.setattr(otel, "http", lambda url, method="GET", body=None, token=None, timeout=15:
+                        seen.setdefault("exchange", body) and {"api_key": "sk_good"})
+    return seen
+
+
+
+def test_sign_in_success_page_matches_the_cli_theme(monkeypatch):
+    seen = _run_sign_in(monkeypatch, "code=abc123", extra_paths=("/favicon.ico",))
+    assert otel.sign_in("https://fb.example", echo=lambda *_: None) == "sk_good"
+    seen["thread"].join(5)
+    assert seen["stray"] == [404]
+    assert seen["status"] == 200 and seen["type"] == "text/html; charset=utf-8"
+    body = seen["body"]
+    assert "You&#x27;re signed in" in body and "fb-alert--success" in body
+    assert "Return to Claude Code to finish setting up telemetry" in body
+    assert "forgebench Claude Code plugin sign-in" in body
+    assert "data:image/png;base64," in body and "__HERO__" not in body  # logo and hero inlined
+    assert seen["exchange"]["code"] == "abc123" and seen["exchange"]["hostname"].endswith("-claude-plugin")
+
+
+def test_sign_in_error_page_escapes_and_stops_the_wait(monkeypatch):
+    seen = _run_sign_in(monkeypatch, "error=" + urllib.parse.quote("<b>access_denied</b>"))
+    with pytest.raises(otel.Refused, match="browser sign-in failed"):
+        otel.sign_in("https://fb.example", echo=lambda *_: None)
+    seen["thread"].join(5)
+    assert seen["status"] == 200 and "fb-alert--error" in seen["body"] and "Sign-in failed" in seen["body"]
+    assert "<b>access_denied</b>" not in seen["body"] and "&lt;b&gt;access_denied&lt;/b&gt;" in seen["body"]
+    assert "exchange" not in seen
+
+
+def test_callback_without_a_code_is_a_400(monkeypatch):
+    monkeypatch.setattr(otel, "LOGIN_TIMEOUT", 2)
+    seen = _run_sign_in(monkeypatch, "state=x")
+    with pytest.raises(otel.Refused, match="did not finish"):
+        otel.sign_in("https://fb.example", echo=lambda *_: None)
+    seen["thread"].join(5)
+    assert seen["status"] == 400
+
+
+def test_compiled_python_is_not_tracked():
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    tracked = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=False).stdout.split()
+    if not tracked:
+        pytest.skip("not a git checkout")
+    assert not [p for p in tracked if "__pycache__" in p or p.endswith(".pyc")]
