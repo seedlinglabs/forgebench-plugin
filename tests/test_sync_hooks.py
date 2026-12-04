@@ -473,6 +473,24 @@ def test_hook_form_uses_a_saved_plugin_config_url_managed_first(fake_cli, tmp_pa
     assert (tmp_path / "argv").read_text().strip() == "sync --quiet --url https://user.test"
 
 
+def test_saved_option_a_managed_drop_in_beats_the_base_file_and_user(tmp_path, monkeypatch):
+    m = _load_launcher()
+    def settings(path, url):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": url}}}}))
+        return path
+    base = settings(tmp_path / "managed" / "managed-settings.json", "https://base.test")
+    settings(tmp_path / "managed" / "managed-settings.d" / "10-team.json", "https://team.test")
+    user = settings(tmp_path / "user.json", "https://user.test")
+    monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(base))
+    monkeypatch.setenv("FORGEBENCH_CLAUDE_SETTINGS", str(user))
+    assert m.saved_option("forgebench_url") == "https://team.test"
+    (tmp_path / "managed" / "managed-settings.d" / "10-team.json").unlink()
+    assert m.saved_option("forgebench_url") == "https://base.test"
+    base.unlink()
+    assert m.saved_option("forgebench_url") == "https://user.test"
+
+
 @posix_only
 def test_hook_form_env_options_are_used(fake_cli, tmp_path):
     r = _run_hook({

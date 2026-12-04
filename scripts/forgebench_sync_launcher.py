@@ -115,13 +115,20 @@ def user_settings_path() -> Path:
     return Path(override) if override else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
 
 
+def settings_lookup_order(managed: list[Path] | None = None, user: Path | None = None) -> list[Path]:
+    """First match wins: managed drop-ins (the last-sorted, most specific, first), then the base
+    managed file, then the user settings. Managed always beats user."""
+    managed = managed_settings_paths() if managed is None else managed
+    return [*reversed(managed), user_settings_path() if user is None else user]
+
+
 def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
-    """``pluginConfigs["forgebench@<any>"].options[key]`` from managed, then user settings.
+    """``pluginConfigs["forgebench@<any>"].options[key]``, in ``settings_lookup_order``.
 
     URL and CLI path are not install-dialog options, so Claude Code does not export them as
     ``CLAUDE_PLUGIN_OPTION_*``; a value a rollout kit or ``claude plugin configure`` saved
     is read here instead, so a self-hosted deployment keeps syncing to itself."""
-    for path in managed_settings_paths() + [user_settings_path()] if paths is None else paths:
+    for path in settings_lookup_order() if paths is None else paths:
         try:
             configs = json.loads(path.read_text()).get("pluginConfigs")
         except (OSError, ValueError, AttributeError):

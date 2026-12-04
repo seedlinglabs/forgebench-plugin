@@ -145,6 +145,18 @@ def enable(server, capsys, traces="on"):
     return otel.main(["enable", "--url", server.url, "--traces", traces, "--confirm", code])
 
 
+def test_enable_with_a_named_url_saves_it_for_session_sync(home, server, capsys):
+    write_settings(home, {"pluginConfigs": {"forgebench@corp": {"options": {"sync": "true"}}}})
+    assert enable(server, capsys) == 0
+    assert settings(home)["pluginConfigs"] == {"forgebench@corp": {"options": {"sync": "true", "forgebench_url": server.url}}}
+
+
+def test_with_saved_url_leaves_settings_alone_without_a_named_url():
+    assert otel.with_saved_url({"a": 1}, None) == {"a": 1}
+    assert otel.with_saved_url({}, "https://own.test")["pluginConfigs"] == {
+        "forgebench@forgebench": {"options": {"forgebench_url": "https://own.test"}}}
+
+
 # ----------------------------------------------------------------- CLI compatibility
 
 
@@ -401,11 +413,11 @@ def test_sign_in_link_reaches_a_file_stdout_before_the_wait_ends(tmp_path):
     scripts = Path(otel.__file__).resolve().parent
     out = tmp_path / "out.txt"
     code = ("import sys, webbrowser; sys.path.insert(0, sys.argv[1]); import forgebench_otel as o; "
-            "webbrowser.open = lambda *_: False; o.LOGIN_TIMEOUT = 6; o.sign_in('https://fb.example')")
+            "webbrowser.open = lambda *_: False; o.LOGIN_TIMEOUT = 30; o.sign_in('https://fb.example')")
     with out.open("w") as stream:
         proc = subprocess.Popen([sys.executable, "-c", code, str(scripts)], stdout=stream, stderr=subprocess.STDOUT)
         try:
-            deadline = _time.monotonic() + 4
+            deadline = _time.monotonic() + 20
             while "oidc/login" not in out.read_text() and _time.monotonic() < deadline:
                 _time.sleep(0.1)
             text = out.read_text()

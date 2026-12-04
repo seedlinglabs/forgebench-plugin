@@ -517,7 +517,7 @@ def configured_url() -> str | None:
     env_value = os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "")
     if not launcher.is_unset(env_value):
         return launcher.unquote(env_value)
-    saved = launcher.saved_option("forgebench_url", [*managed_paths(), settings_path()])
+    saved = launcher.saved_option("forgebench_url", launcher.settings_lookup_order(managed_paths(), settings_path()))
     if saved:
         return saved
     return launcher.manifest_default("forgebench_url")
@@ -596,6 +596,19 @@ def cmd_plan(args) -> int:
     return 0
 
 
+def with_saved_url(settings: dict, url: str | None) -> dict:
+    """Save a URL the user named at `enable` as the plugin's ``forgebench_url``, so session sync
+    follows the same deployment as telemetry (it is not an install question any more)."""
+    if not url:
+        return settings
+    configs = dict(settings.get("pluginConfigs") or {})
+    name = next((n for n in configs if n.split("@", 1)[0] == "forgebench"), "forgebench@forgebench")
+    entry = dict(configs.get(name) or {})
+    entry["options"] = {**(entry.get("options") or {}), "forgebench_url": url}
+    configs[name] = entry
+    return {**settings, "pluginConfigs": configs}
+
+
 def cmd_enable(args) -> int:
     url = resolve_url(args.url)
     path = settings_path()
@@ -623,7 +636,7 @@ def cmd_enable(args) -> int:
     revision, _ = capture_policy(url, key, mode, device)
     try:
         new_env = apply_env(env, url, key, who.get("email"), device, traces)
-        write_json(path, {**settings, "env": new_env})
+        write_json(path, with_saved_url({**settings, "env": new_env}, args.url and url))
         record(new_env)
     except (OSError, Refused):
         ack(url, key, revision, mode, device, "error")
