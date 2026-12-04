@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import select
 import shutil
 import subprocess
@@ -57,6 +58,9 @@ MCP_URL_ENV = "FORGEBENCH_MCP_URL"
 MCP_SUFFIX = "/mcp"
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 MANIFEST = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.json"
+# The edition's URL and CLI defaults. Not install-dialog options (only ``sync`` is asked), so
+# they live beside the manifest; release staging rewrites this file per edition.
+DEFAULTS = MANIFEST.with_name("defaults.json")
 
 
 def manifest_default(key: str) -> str | None:
@@ -66,7 +70,8 @@ def manifest_default(key: str) -> str | None:
     so a broken dev or staging edition can never sync to production.
     """
     try:
-        value = json.loads(MANIFEST.read_text())["userConfig"][key]["default"]
+        config = json.loads(MANIFEST.read_text())["userConfig"]
+        value = config[key]["default"] if key in config else json.loads(DEFAULTS.read_text())[key]
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if isinstance(value, bool):
@@ -88,10 +93,61 @@ def is_unset(value: str) -> bool:
     return not value or value.startswith("${")
 
 
+def managed_settings_paths() -> list[Path]:
+    """Claude Code's managed settings file and its drop-in directory, most specific last."""
+    system = platform.system()
+    if system == "Darwin":
+        base = Path("/Library/Application Support/ClaudeCode")
+    elif system == "Windows":
+        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
+    else:
+        base = Path("/etc/claude-code")
+    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
+    paths = [Path(override)] if override else [base / "managed-settings.json"]
+    drop_in = paths[0].parent / "managed-settings.d"
+    if drop_in.is_dir():
+        paths += sorted(drop_in.glob("*.json"))
+    return paths
+
+
+def user_settings_path() -> Path:
+    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
+    return Path(override) if override else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+def settings_lookup_order(managed: list[Path] | None = None, user: Path | None = None) -> list[Path]:
+    """First match wins: managed drop-ins (the last-sorted, most specific, first), then the base
+    managed file, then the user settings. Managed always beats user."""
+    managed = managed_settings_paths() if managed is None else managed
+    return [*reversed(managed), user_settings_path() if user is None else user]
+
+
+def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
+    """``pluginConfigs["forgebench@<any>"].options[key]``, in ``settings_lookup_order``.
+
+    URL and CLI path are not install-dialog options, so Claude Code does not export them as
+    ``CLAUDE_PLUGIN_OPTION_*``; a value a rollout kit or ``claude plugin configure`` saved
+    is read here instead, so a self-hosted deployment keeps syncing to itself."""
+    for path in settings_lookup_order() if paths is None else paths:
+        try:
+            configs = json.loads(path.read_text()).get("pluginConfigs")
+        except (OSError, ValueError, AttributeError):
+            continue
+        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
+            options = entry.get("options") if isinstance(entry, dict) else None
+            value = options.get(key) if isinstance(options, dict) else None
+            if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not is_unset(value):
+                return unquote(value)
+    return None
+
+
 def option(key: str, env: dict | None = None) -> str | None:
-    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>``, else the manifest default (None if unreadable)."""
+    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>``, else a saved ``pluginConfigs`` value,
+    else the edition default (None if unreadable)."""
     value = (os.environ if env is None else env).get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    return manifest_default(key) if is_unset(value) else unquote(value)
+    if not is_unset(value):
+        return unquote(value)
+    return (saved_option(key) if env is None else None) or manifest_default(key)
 
 
 def read_payload() -> bytes:

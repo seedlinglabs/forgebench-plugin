@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import socket
+import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -117,6 +120,20 @@ def home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def data(home, monkeypatch):
+    """The plugin's data directory, as Claude Code exports it to hooks: helper mode."""
+    path = home / "plugin-data"
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(path))
+    return path
+
+
+def run_helper(home):
+    import subprocess
+    return subprocess.run([str(home / "state" / "forgebench_otel_headers.py")], capture_output=True, text=True,
+                          timeout=20)
+
+
+@pytest.fixture
 def server():
     fake = FakeServer()
     yield fake
@@ -141,6 +158,196 @@ def enable(server, capsys, traces="on"):
     assert otel.main(["plan", "--url", server.url, "--traces", traces]) == 0
     code = plan_code(capsys)
     return otel.main(["enable", "--url", server.url, "--traces", traces, "--confirm", code])
+
+
+def test_enable_with_a_named_url_saves_it_for_session_sync(home, server, capsys):
+    write_settings(home, {"pluginConfigs": {"forgebench@corp": {"options": {"sync": "true"}}}})
+    assert enable(server, capsys) == 0
+    assert settings(home)["pluginConfigs"] == {"forgebench@corp": {"options": {"sync": "true", "forgebench_url": server.url}}}
+
+
+def test_with_saved_url_leaves_settings_alone_without_a_named_url():
+    assert otel.with_saved_url({"a": 1}, None) == {"a": 1}
+    assert otel.with_saved_url({}, "https://own.test")["pluginConfigs"] == {
+        "forgebench@forgebench": {"options": {"forgebench_url": "https://own.test"}}}
+
+
+def _setting(monkeypatch, capsys, value):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", value)
+    assert otel.main(["setting"]) == 0
+    out = capsys.readouterr().out.strip()
+    return json.loads(out)["systemMessage"] if out else None
+
+
+def test_setting_off_removes_forgebench_telemetry(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    message = _setting(monkeypatch, capsys, "false")
+    assert "Telemetry is off in the plugin settings, so it was removed" in message
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings(home).get("env", {})
+    assert "otelHeadersHelper" not in settings(home)
+    assert not (data / "otel-key").exists()  # signed out
+    assert _setting(monkeypatch, capsys, "false") is None  # already off: quiet
+
+
+def test_setting_off_leaves_a_cli_static_exporter_alone(home, server, capsys, monkeypatch):
+    """`forgebench setup --capture otel` writes a static header and the same ownership record.
+    The option is off until the user opts in, so the hook must not delete the CLI's setup."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    assert enable(server, capsys) == 0  # no data dir: the static, CLI-style exporter
+    before = settings(home)
+    assert before["env"]["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=Bearer sk_good"
+    capsys.readouterr()
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])
+    assert otel.main(["setting"]) == 0
+    assert _setting(monkeypatch, capsys, "false") is None
+    assert settings(home) == before
+
+
+def test_setting_unset_is_off_and_starts_no_sign_in(home, capsys, monkeypatch):
+    """Opt-in: a fresh install (no option saved, e.g. a shell install that never prompted)
+    takes the manifest default, off, so no browser opens and nothing is written."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])  # no real managed file
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: pytest.fail("sign-in started"))
+    assert otel.main(["setting"]) == 0
+    assert capsys.readouterr().out.strip() == ""
+    assert "env" not in (settings(home) if (home / "claude" / "settings.json").exists() else {})
+
+
+def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, monkeypatch):
+    spawned = []
+
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            spawned.append((argv, kwargs))
+            self.pid = os.getpid()  # alive
+            stdout.write("Opening your browser to sign in:\n  https://fb.example/v1/auth/oidc/login?redirect=x\n"
+                         + otel.BROWSER_NOT_OPENED + "\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    message = _setting(monkeypatch, capsys, "true")
+    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
+    assert "/forgebench:telemetry finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
+    [(argv, kwargs)] = spawned
+    assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
+    _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
+    assert len(spawned) == 1
+
+
+def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            self.pid = os.getpid()
+            stdout.write("  https://fb.example/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_OPENED + "\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    message = _setting(monkeypatch, capsys, "true")
+    assert "A sign-in tab has opened in your browser" in message
+    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # fallback link (no short link logged)
+    assert "finish-sign-in" not in message
+
+
+def _fake_signin(monkeypatch):
+    spawned = []
+
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            spawned.append(argv)
+            self.pid = os.getpid()
+            stdout.write("  https://fb.example/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_NOT_OPENED + "\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    return spawned
+
+
+def test_switch_on_starts_the_sign_in_and_saves_the_setting(home, capsys, monkeypatch):
+    spawned = _fake_signin(monkeypatch)
+    assert otel.main(["switch", "on"]) == 0
+    out = capsys.readouterr().out
+    assert "Turn on Claude Code telemetry" in out and "/forgebench:telemetry finish <address>" in out
+    assert len(spawned) == 1
+    assert settings(home)["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is True
+
+
+def test_switch_on_when_already_on_says_so(home, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    spawned = _fake_signin(monkeypatch)
+    assert otel.main(["switch", "on"]) == 0
+    assert "already on" in capsys.readouterr().out and not spawned
+
+
+def test_switch_off_disables_and_saves_the_setting(home, server, capsys):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert otel.main(["switch", "off"]) == 0
+    assert "Disabled" in capsys.readouterr().out
+    s = settings(home)
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in s.get("env", {})
+    assert s["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is False
+
+
+def test_switch_finish_needs_the_address(capsys):
+    assert otel.main(["switch", "finish"]) == 2
+    assert "give the 'can't connect' address" in capsys.readouterr().err
+
+
+def test_the_telemetry_command_runs_the_switch_before_the_model():
+    """One command; its action is a !`...` line Claude Code runs when it is invoked, so the switch
+    is deterministic and the model only shows the output. Arguments arrive as one quoted word."""
+    root = Path(otel.__file__).resolve().parent.parent / "skills"
+    assert [p.name for p in sorted(root.iterdir()) if "telemetry" in p.name] == ["telemetry"]
+    text = (root / "telemetry" / "SKILL.md").read_text()
+    assert "disable-model-invocation: true" in text and "allowed-tools: Bash(python3:*)" in text
+    assert """!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" switch --data "${CLAUDE_PLUGIN_DATA}" '$ARGUMENTS' 2>&1 || true`""" in text
+
+
+@pytest.mark.parametrize("typed, action", [("", "status"), ("ON", "on"), ("finish http://127.0.0.1:1/callback?code=x", "finish")])
+def test_switch_splits_the_one_quoted_word(typed, action, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(otel, "cmd_status", lambda a: seen.setdefault("a", a.action) and 0)
+    monkeypatch.setattr(otel, "cmd_finish_sign_in", lambda a: seen.setdefault("a", (a.action, a.callback)) and 0)
+    monkeypatch.setattr(otel, "save_telemetry_setting", lambda on: None)
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda: seen.setdefault("a", "on") or "card")
+    monkeypatch.setattr(otel, "read_json", lambda p: {})
+    otel.main(["switch", typed])
+    got = seen["a"]
+    assert (got[0] if isinstance(got, tuple) else got) == action
+    if action == "finish":
+        assert got[1] == "http://127.0.0.1:1/callback?code=x"
+
+
+def test_switch_rejects_an_unknown_action(capsys):
+    assert otel.main(["switch", "maybe"]) == 2
+    assert "use on, off, status or finish" in capsys.readouterr().err
+
+
+def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    otel.write_json(otel.signin_state_file(), {"pid": 1, "at": 0})
+    assert otel.main(["background-enable"]) == 0
+    env = settings(home)["env"]
+    assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == server.url + "/v1/telemetry/otlp"
+    assert env["OTEL_LOG_USER_PROMPTS"] == "1"  # traces on
+    assert not otel.signin_state_file().exists()
+
+
+def test_setting_on_when_already_set_up_is_quiet(home, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert _setting(monkeypatch, capsys, "true") is None
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" in settings(home)["env"]
+
+
+def test_setting_leaves_another_exporter_alone(home, capsys, monkeypatch):
+    write_settings(home, {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://other.example/otlp"}})
+    assert _setting(monkeypatch, capsys, "false") is None
+    assert settings(home)["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://other.example/otlp"
 
 
 # ----------------------------------------------------------------- CLI compatibility
@@ -365,7 +572,7 @@ def test_sign_in_success_page_matches_the_cli_theme(monkeypatch):
     assert seen["status"] == 200 and seen["type"] == "text/html; charset=utf-8"
     body = seen["body"]
     assert "You&#x27;re signed in" in body and "fb-alert--success" in body
-    assert "Return to Claude Code to finish setting up telemetry" in body
+    assert "Return to Claude Code: it says there when telemetry is set up" in body
     assert "forgebench Claude Code plugin sign-in" in body
     assert "data:image/png;base64," in body and "__HERO__" not in body  # logo and hero inlined
     assert seen["exchange"]["code"] == "abc123" and seen["exchange"]["hostname"].endswith("-claude-plugin")
@@ -390,6 +597,105 @@ def test_callback_without_a_code_is_a_400(monkeypatch):
     assert seen["status"] == 400
 
 
+def test_sign_in_link_reaches_a_file_stdout_before_the_wait_ends(tmp_path):
+    """Under Claude Code stdout is a file: the link must be there while sign-in waits,
+    not only after the timeout (block buffering used to hold it back)."""
+    import subprocess
+    import time as _time
+
+    scripts = Path(otel.__file__).resolve().parent
+    out = tmp_path / "out.txt"
+    code = ("import sys, webbrowser; sys.path.insert(0, sys.argv[1]); import forgebench_otel as o; "
+            "webbrowser.open = lambda *_: False; o.LOGIN_TIMEOUT = 30; o.sign_in('https://fb.example')")
+    with out.open("w") as stream:
+        proc = subprocess.Popen([sys.executable, "-c", code, str(scripts)], stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            deadline = _time.monotonic() + 20
+            while "oidc/login" not in out.read_text() and _time.monotonic() < deadline:
+                _time.sleep(0.1)
+            text = out.read_text()
+            assert proc.poll() is None, "sign-in should still be waiting"
+            assert "oidc/login" in text and "finish-sign-in" in text
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def test_finish_sign_in_hands_a_remote_browser_callback_to_the_wait(monkeypatch, capsys):
+    """A browser on another machine cannot reach the loopback port; the user copies the
+    'can't connect' address and finish-sign-in replays it on this machine."""
+    seen = {}
+
+    def remote_browser(login_url):  # never visits: it is on another machine
+        redirect = urllib.parse.parse_qs(urllib.parse.urlsplit(login_url).query)["redirect"][0]
+        seen["thread"] = threading.Thread(
+            target=lambda: seen.setdefault("rc", otel.main(["finish-sign-in", f"{redirect}?code=abc123"])), daemon=True)
+        seen["thread"].start()
+        return False
+
+    monkeypatch.setattr(otel.webbrowser, "open", remote_browser)
+    monkeypatch.setattr(otel, "http", lambda url, method="GET", body=None, token=None, timeout=15:
+                        seen.setdefault("exchange", body) and {"api_key": "sk_good"})
+    assert otel.sign_in("https://fb.example", echo=lambda *_: None) == "sk_good"
+    seen["thread"].join(5)
+    assert seen["rc"] == 0 and seen["exchange"]["code"] == "abc123"
+    assert "handed to the waiting setup" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("address", [
+    "https://127.0.0.1:5000/callback?code=x",
+    "http://evil.example:5000/callback?code=x",
+    "http://127.0.0.1:5000/other?code=x",
+    "http://127.0.0.1/callback?code=x",
+    "http://127.0.0.1:5000/callback",
+])
+def test_finish_sign_in_accepts_only_the_loopback_callback(address, capsys):
+    assert otel.main(["finish-sign-in", address]) == 2
+    assert "not the sign-in callback address" in capsys.readouterr().err
+
+
+def test_finish_sign_in_without_a_waiting_setup_says_so(capsys):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    assert otel.main(["finish-sign-in", f"http://127.0.0.1:{port}/callback?code=x"]) == 2
+    assert "no sign-in is waiting" in capsys.readouterr().err
+
+
+def test_short_link_redirects_to_the_sign_in_page(monkeypatch):
+    import urllib.request
+
+    seen = {}
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    def browser(login_url):
+        redirect = urllib.parse.parse_qs(urllib.parse.urlsplit(login_url).query)["redirect"][0]
+        root = redirect.removesuffix("/callback") + "/"
+
+        def visit():
+            try:
+                urllib.request.build_opener(NoRedirect).open(root, timeout=5)
+            except urllib.error.HTTPError as exc:
+                seen["status"], seen["location"] = exc.code, exc.headers["Location"]
+            urllib.request.urlopen(f"{redirect}?code=abc", timeout=5).read()
+        seen["thread"] = threading.Thread(target=visit, daemon=True)
+        seen["thread"].start()
+        seen["login"] = login_url
+        return True
+
+    import urllib.error
+    monkeypatch.setattr(otel.webbrowser, "open", browser)
+    monkeypatch.setattr(otel, "http", lambda *a, **k: {"api_key": "sk_good"})
+    lines = []
+    assert otel.sign_in("https://fb.example", echo=lines.append) == "sk_good"
+    seen["thread"].join(5)
+    assert seen["status"] == 302 and seen["location"] == seen["login"]
+    assert any(line.startswith(otel.SHORT_LINK_LABEL) for line in lines)
+
+
 def test_compiled_python_is_not_tracked():
     import subprocess
 
@@ -398,3 +704,176 @@ def test_compiled_python_is_not_tracked():
     if not tracked:
         pytest.skip("not a git checkout")
     assert not [p for p in tracked if "__pycache__" in p or p.endswith(".pyc")]
+
+
+# --------------------------------------------------------------------------- headers helper
+
+
+def test_enable_with_plugin_data_keeps_the_key_out_of_settings(home, data, server, capsys):
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in s["env"]
+    assert s["otelHeadersHelper"] == otel.shlex.quote(str(home / "state" / "forgebench_otel_headers.py"))
+    assert "sk_good" not in json.dumps(s)
+    key = data / "otel-key"
+    assert key.read_text().strip() == "sk_good" and (key.stat().st_mode & 0o777) == 0o600
+    assert otel.owned(s["env"])  # the CLI-compatible ownership record covers the helper setup
+    result = run_helper(home)
+    assert result.returncode == 0 and json.loads(result.stdout) == {"Authorization": "Bearer sk_good"}
+
+
+def test_status_reads_the_key_from_the_helper(home, data, server, capsys):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert otel.main(["status", "--url", server.url]) == 0
+    out = capsys.readouterr().out
+    assert "Key: held by the forgebench plugin (present)" in out and "usage last at" in out
+
+
+@pytest.mark.parametrize("change", ["uninstalled", "disabled", "telemetry_off"])
+def test_helper_stops_and_removes_the_export(home, data, server, capsys, change):
+    write_settings(home, {"enabledPlugins": {"forgebench@forgebench": True}, "theme": "dark",
+                          "env": {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}})
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    if change == "uninstalled":
+        import shutil
+        shutil.rmtree(data)  # Claude Code deletes the data dir on uninstall
+    elif change == "disabled":
+        s["enabledPlugins"]["forgebench@forgebench"] = False
+    else:
+        s["pluginConfigs"] = {"forgebench@forgebench": {"options": {"telemetry": False}}}
+    write_settings(home, s)
+    result = run_helper(home)
+    assert result.returncode == 1 and result.stdout == ""  # never headers: Claude Code then sends nothing
+    assert "telemetry export stopped" in result.stderr
+    after = settings(home)
+    assert "otelHeadersHelper" not in after
+    assert after["env"] == {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}
+    assert after["theme"] == "dark"
+    assert "claude_code" not in (json.loads((home / "state" / "config.json").read_text())
+                                 .get("capture_owned_otel_signatures") or {})
+
+
+def test_helper_never_touches_settings_that_no_longer_name_it(home, data, server, capsys):
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    s["otelHeadersHelper"] = "/opt/other/helper"
+    write_settings(home, s)
+    import shutil
+    shutil.rmtree(data)
+    assert run_helper(home).returncode == 1
+    assert settings(home) == s
+
+
+def test_helper_removes_the_same_keys_as_disable():
+    helper = importlib.util.spec_from_file_location("helper", SCRIPTS / "forgebench_otel_headers.py")
+    module = importlib.util.module_from_spec(helper)
+    helper.loader.exec_module(module)
+    assert set(module.REMOVED_ENV) == {*otel.OTEL_ENV_KEYS, otel.TRACE_BETA_KEY, otel.TOOL_CONTENT_KEY}
+    assert set(module.CONTENT_KEYS) | {"OTEL_LOG_TOOL_CONTENT"} == set(otel.CONTENT_ON)
+    full = otel.apply_env(BASE_ENV, "https://fb.example", "sk", "a@b.c", "dev-1", True)
+    assert module.without_export({"env": full}) == {"env": otel.remove_env(full)}
+
+
+def test_preflight_refuses_another_headers_helper(home, server, capsys):
+    write_settings(home, {"otelHeadersHelper": "/opt/vendor/headers.sh"})
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert "otelHeadersHelper" in capsys.readouterr().err
+
+
+def test_preflight_refuses_a_managed_headers_helper(home, server, capsys):
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir(parents=True)
+    managed.write_text(json.dumps({"otelHeadersHelper": "/opt/corp/headers.sh"}))
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert "managed settings" in capsys.readouterr().err
+
+
+def test_setting_on_signs_in_again_when_the_key_is_gone(home, data, server, capsys, monkeypatch):
+    """Reinstalled: the settings still name the helper, but the new data dir has no key."""
+    assert enable(server, capsys) == 0
+    import shutil
+    shutil.rmtree(data)
+    started = []
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda: started.append(1) or "card")
+    capsys.readouterr()
+    assert _setting(monkeypatch, capsys, "true") == "card"
+    assert started == [1]
+
+
+def test_enable_reuses_the_saved_key_after_a_disable_and_enable(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    s["enabledPlugins"] = {"forgebench@forgebench": False}
+    write_settings(home, s)
+    assert run_helper(home).returncode == 1  # cleaned up; the key stays in the data dir
+    s = settings(home)
+    s["enabledPlugins"]["forgebench@forgebench"] = True
+    write_settings(home, s)
+    monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: pytest.fail("signed in again"))
+    capsys.readouterr()
+    assert enable(server, capsys) == 0
+    assert settings(home)["otelHeadersHelper"]
+
+
+
+# --------------------------------------------------------------------------- sign-in done notice
+
+
+def _background(home, server, monkeypatch, sign_in=None):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    if sign_in:
+        monkeypatch.setattr(otel, "sign_in", sign_in)
+    try:
+        return otel.main(["background-enable"])
+    finally:
+        monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")
+
+
+def test_background_enable_saves_the_outcome_and_announce_shows_it_once(home, data, server, capsys, monkeypatch):
+    assert _background(home, server, monkeypatch) == 0
+    capsys.readouterr()
+    assert otel.main(["announce"]) == 0
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "sign-in complete" in message and "/exit" in message and "next Claude Code session" in message
+    assert otel.main(["announce"]) == 0
+    assert capsys.readouterr().out == ""  # once
+
+
+def test_a_failed_sign_in_is_announced_too(home, data, server, capsys, monkeypatch):
+    def refused(url, echo=print):
+        raise otel.Refused("the browser sign-in did not finish within 5 minutes; nothing was changed")
+    assert _background(home, server, monkeypatch, refused) == 2
+    capsys.readouterr()
+    otel.main(["announce"])
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "not set up" in message and "5 minutes" in message and "/forgebench:telemetry on" in message
+
+
+def test_wait_sign_in_wakes_the_session_when_the_sign_in_ends(home, data, server, capsys, monkeypatch):
+    otel.write_json(otel.signin_state_file(), {"pid": os.getpid(), "at": otel.time.time()})
+    def finish():
+        otel.time.sleep(0.5)
+        _background(home, server, monkeypatch)  # removes the state file, saves the outcome
+    threading.Thread(target=finish).start()
+    assert otel.main(["wait-sign-in"]) == 2
+    err = capsys.readouterr().err
+    assert "sign-in complete" in err and "Show the user this message" in err
+    assert otel.main(["announce"]) == 0 and "systemMessage" not in capsys.readouterr().out  # already shown
+
+
+def test_wait_sign_in_is_quiet_without_a_sign_in(home, capsys):
+    assert otel.main(["wait-sign-in", "--start-wait", "0.3"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_new_sign_in_clears_an_old_outcome(home, monkeypatch):
+    otel.write_json(otel.signin_result_file(), {"ok": True, "message": "old", "announced": False})
+
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            self.pid = os.getpid()
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    otel.start_background_sign_in(wait=0.1)
+    assert not otel.signin_result_file().exists()
