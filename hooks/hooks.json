@@ -12,6 +12,18 @@
             ]
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+            "args": [
+              "setting"
+            ],
+            "timeout": 20
+          }
+        ]
       }
     ],
     "SessionEnd": [

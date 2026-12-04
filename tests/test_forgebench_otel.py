@@ -157,6 +157,39 @@ def test_with_saved_url_leaves_settings_alone_without_a_named_url():
         "forgebench@forgebench": {"options": {"forgebench_url": "https://own.test"}}}
 
 
+def _setting(monkeypatch, capsys, value):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", value)
+    assert otel.main(["setting"]) == 0
+    out = capsys.readouterr().out.strip()
+    return json.loads(out)["systemMessage"] if out else None
+
+
+def test_setting_off_removes_forgebench_telemetry(home, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    message = _setting(monkeypatch, capsys, "false")
+    assert "Telemetry is off in the plugin settings, so it was removed" in message
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings(home).get("env", {})
+    assert _setting(monkeypatch, capsys, "false") is None  # already off: quiet
+
+
+def test_setting_on_without_setup_points_at_enable(home, capsys, monkeypatch):
+    assert "/forgebench:forgebench-telemetry enable" in _setting(monkeypatch, capsys, "true")
+
+
+def test_setting_on_when_already_set_up_is_quiet(home, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert _setting(monkeypatch, capsys, "true") is None
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" in settings(home)["env"]
+
+
+def test_setting_leaves_another_exporter_alone(home, capsys, monkeypatch):
+    write_settings(home, {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://other.example/otlp"}})
+    assert _setting(monkeypatch, capsys, "false") is None
+    assert settings(home)["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://other.example/otlp"
+
+
 # ----------------------------------------------------------------- CLI compatibility
 
 

@@ -704,6 +704,35 @@ def cmd_disable(args) -> int:
     return 0
 
 
+def cmd_setting(args) -> int:
+    """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
+
+    Off and Forgebench's exporter is set: remove it (the `disable` command). On and nothing is
+    set: remind the user to run `enable`, which needs a browser sign-in a hook cannot do.
+    Never fails the session: any problem is reported as a message and exit 0."""
+    value = launcher.option("telemetry")
+    on = (value or "true").strip().lower() in launcher.SYNC_ON
+    message = None
+    try:
+        status = exporter_status(env_of(read_json(settings_path())))
+        if not on and status == "ours":
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_disable(args)
+            message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
+        elif on and status == "absent":
+            message = ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
+                       "Run /forgebench:forgebench-telemetry enable to sign in.")
+    except Refused as exc:
+        message = f"forgebench: the Telemetry setting was not applied: {exc}"
+    except Exception:  # noqa: BLE001 - a hook must never break the session
+        return 0
+    if message:
+        print(json.dumps({"systemMessage": message}))
+    return 0
+
+
 def cmd_finish_sign_in(args) -> int:
     """Hand a browser's sign-in callback to the `enable` waiting on this machine.
 
@@ -741,13 +770,14 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("traces")
     t.add_argument("state", choices=("on", "off"))
     t.add_argument("--confirm", default=None)
+    sub.add_parser("setting")
     f = sub.add_parser("finish-sign-in")
     f.add_argument("callback")
     args = parser.parse_args(argv)
     try:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
                 "traces": cmd_traces, "disable": cmd_disable,
-                "finish-sign-in": cmd_finish_sign_in}[args.command](args)
+                "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting}[args.command](args)
     except Refused as exc:
         print(f"Not changed: {exc}", file=sys.stderr)
         return 2

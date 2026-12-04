@@ -43,14 +43,29 @@ def _json(rel: str) -> dict:
     return json.loads((PLUGIN / rel).read_text(encoding="utf-8"))
 
 
+SETTING_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+                "args": ["setting"], "timeout": 20}
+
+
 def _hook_entries() -> dict[str, list[dict]]:
-    """event -> flat list of {matcher, hook} for every hook in hooks.json."""
+    """event -> flat list of {matcher, hook} for every sync hook in hooks.json (the Telemetry
+    setting hook is checked on its own)."""
     out: dict[str, list[dict]] = {}
     for event, groups in _json("hooks/hooks.json")["hooks"].items():
         out[event] = [
             {"matcher": group.get("matcher"), "hook": hook} for group in groups for hook in group["hooks"]
+            if hook != SETTING_HOOK
         ]
     return out
+
+
+def test_session_start_applies_the_telemetry_setting():
+    groups = _json("hooks/hooks.json")["hooks"]
+    hooks = [hook for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == SETTING_HOOK]
+    assert hooks == [SETTING_HOOK]
+    assert SETTING_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
+    script = PLUGIN / "scripts" / "forgebench_otel.py"
+    assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 
 
 # --- manifests -----------------------------------------------------------------------------------
@@ -83,7 +98,8 @@ def test_hooks_are_exec_form_and_call_the_launcher():
 def test_install_dialog_asks_only_sync_and_url_defaults_live_beside_the_manifest():
     plugin = _json(".claude-plugin/plugin.json")
     config = plugin["userConfig"]
-    assert set(config) == {"sync"}  # the install dialog asks one thing; URLs are not install questions
+    assert set(config) == {"sync", "telemetry"}  # on/off rows only; URLs are not install questions
+    assert config["telemetry"]["type"] == "boolean" and config["telemetry"]["default"] is True
     assert config["sync"]["type"] == "boolean" and config["sync"]["default"] is True  # D15: on for compatibility
     defaults = _json(".claude-plugin/defaults.json")
     assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp"}

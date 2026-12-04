@@ -25,6 +25,13 @@
       "description": "Upload this tool's coding sessions to Forgebench. Off: the hooks exit before reading a transcript or starting the CLI. MCP is unaffected.",
       "default": true,
       "required": false
+    },
+    "telemetry": {
+      "type": "boolean",
+      "title": "Telemetry",
+      "description": "Send Claude Code usage and traces (prompts, model and tool calls) to Forgebench. On: the first session asks you to run /forgebench:forgebench-telemetry enable to sign in. Off: telemetry is removed at the next session start.",
+      "default": true,
+      "required": false
     }
   }
 }
