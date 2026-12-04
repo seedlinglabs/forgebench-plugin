@@ -54,21 +54,6 @@
           }
         ]
       }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
-            "args": [
-              "setting",
-              "--on-prompt"
-            ],
-            "timeout": 20
-          }
-        ]
-      }
     ]
   }
 }

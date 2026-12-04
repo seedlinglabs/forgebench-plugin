@@ -744,7 +744,7 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     script = Path(__file__).resolve()
     if os.name != "posix":
         return ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
-                f"Run: python3 \"{script}\" enable")
+                "Run: ! forgebench-telemetry on")
     log = state_dir() / "otel-signin.log"
     running = sign_in_running()
     if not running:
@@ -791,7 +791,7 @@ def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> st
                   "  Browser on another machine? It ends on a \"can't connect\" page.",
                   "  Within 2 minutes, copy that page's address and run:",
                   "",
-                  f"     ! python3 \"{script}\" finish-sign-in '<address>'"]
+                  "     ! forgebench-telemetry finish '<address>'"]
     lines += ["", "  Telemetry starts with your next Claude Code session.", rule]
     return "\n".join(lines) + "\n"
 
@@ -826,15 +826,49 @@ def cmd_setting(args) -> int:
                 cmd_disable(args)
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
         elif on and status == "absent":
-            # On a prompt (right after install, before any restart) speak only when a sign-in starts.
-            if not (getattr(args, "on_prompt", False) and sign_in_running()):
-                message = start_background_sign_in()
+            message = start_background_sign_in()
     except Refused as exc:
         message = f"forgebench: the Telemetry setting was not applied: {exc}"
     except Exception:  # noqa: BLE001 - a hook must never break the session
         return 0
     if message:
         print(json.dumps({"systemMessage": message}))
+    return 0
+
+
+def save_telemetry_setting(on: bool) -> None:
+    """Keep the plugin's Telemetry setting (what /config shows) in step with the switch, so the
+    session-start hook does not undo it."""
+    path = settings_path()
+    settings = read_json(path)
+    configs = dict(settings.get("pluginConfigs") or {})
+    name = next((n for n in configs if n.split("@", 1)[0] == "forgebench"), "forgebench@forgebench")
+    entry = dict(configs.get(name) or {})
+    entry["options"] = {**(entry.get("options") or {}), "telemetry": on}
+    configs[name] = entry
+    write_json(path, {**settings, "pluginConfigs": configs})
+
+
+def cmd_switch(args) -> int:
+    """`forgebench-telemetry on|off|status|finish ADDRESS`: the deterministic switch."""
+    if args.action == "status":
+        return cmd_status(args)
+    if args.action == "finish":
+        if not args.address:
+            raise Refused("give the 'can't connect' address: forgebench-telemetry finish '<address>'")
+        args.callback = args.address
+        return cmd_finish_sign_in(args)
+    if args.action == "off":
+        save_telemetry_setting(False)
+        if exporter_status(env_of(read_json(settings_path()))) == "absent":
+            print("Telemetry is off.")
+            return 0
+        return cmd_disable(args)
+    save_telemetry_setting(True)
+    if exporter_status(env_of(read_json(settings_path()))) == "ours":
+        print("Telemetry is already on. `forgebench-telemetry status` shows what Forgebench received.")
+        return 0
+    print(start_background_sign_in())
     return 0
 
 
@@ -875,9 +909,12 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("traces")
     t.add_argument("state", choices=("on", "off"))
     t.add_argument("--confirm", default=None)
-    s = sub.add_parser("setting")
-    s.add_argument("--on-prompt", action="store_true")
+    sub.add_parser("setting")
     sub.add_parser("background-enable")
+    w = sub.add_parser("switch")
+    w.add_argument("action", choices=("on", "off", "status", "finish"))
+    w.add_argument("address", nargs="?")
+    w.add_argument("--url", default=None)
     f = sub.add_parser("finish-sign-in")
     f.add_argument("callback")
     args = parser.parse_args(argv)
@@ -885,7 +922,7 @@ def main(argv: list[str] | None = None) -> int:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
                 "traces": cmd_traces, "disable": cmd_disable,
                 "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting,
-                "background-enable": cmd_background_enable}[args.command](args)
+                "background-enable": cmd_background_enable, "switch": cmd_switch}[args.command](args)
     except Refused as exc:
         print(f"Not changed: {exc}", file=sys.stderr)
         return 2

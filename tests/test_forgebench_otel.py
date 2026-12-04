@@ -188,13 +188,11 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     message = _setting(monkeypatch, capsys, "true")
     assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
-    assert "finish-sign-in" in message and "next Claude Code session" in message and "Within 2 minutes" in message
+    assert "forgebench-telemetry finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
     [(argv, kwargs)] = spawned
     assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
     assert len(spawned) == 1
-    assert otel.main(["setting", "--on-prompt"]) == 0  # on a prompt, a waiting sign-in stays quiet
-    assert capsys.readouterr().out == "" and len(spawned) == 1
 
 
 def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
@@ -209,6 +207,60 @@ def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
     assert "A sign-in tab has opened in your browser" in message
     assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # fallback link (no short link logged)
     assert "finish-sign-in" not in message
+
+
+def _fake_signin(monkeypatch):
+    spawned = []
+
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            spawned.append(argv)
+            self.pid = os.getpid()
+            stdout.write("  https://fb.example/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_NOT_OPENED + "\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    return spawned
+
+
+def test_switch_on_starts_the_sign_in_and_saves_the_setting(home, capsys, monkeypatch):
+    spawned = _fake_signin(monkeypatch)
+    assert otel.main(["switch", "on"]) == 0
+    out = capsys.readouterr().out
+    assert "Turn on Claude Code telemetry" in out and "! forgebench-telemetry finish '<address>'" in out
+    assert len(spawned) == 1
+    assert settings(home)["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is True
+
+
+def test_switch_on_when_already_on_says_so(home, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    spawned = _fake_signin(monkeypatch)
+    assert otel.main(["switch", "on"]) == 0
+    assert "already on" in capsys.readouterr().out and not spawned
+
+
+def test_switch_off_disables_and_saves_the_setting(home, server, capsys):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert otel.main(["switch", "off"]) == 0
+    assert "Disabled" in capsys.readouterr().out
+    s = settings(home)
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in s.get("env", {})
+    assert s["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is False
+
+
+def test_switch_finish_needs_the_address(capsys):
+    assert otel.main(["switch", "finish"]) == 2
+    assert "give the 'can't connect' address" in capsys.readouterr().err
+
+
+def test_bin_wrapper_runs_the_switch(tmp_path):
+    import subprocess
+    wrapper = Path(otel.__file__).resolve().parent.parent / "bin" / "forgebench-telemetry"
+    assert os.access(wrapper, os.X_OK)
+    r = subprocess.run([str(wrapper), "finish"], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 2 and "give the 'can't connect' address" in r.stderr
 
 
 def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):

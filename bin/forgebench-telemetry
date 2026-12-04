@@ -1,0 +1,5 @@
+#!/bin/sh
+# Deterministic telemetry switch for `! forgebench-telemetry <on|off|status|finish ADDRESS>` in
+# Claude Code (the plugin's bin/ is on the PATH of `!` commands; no model is involved).
+here=$(cd "$(dirname "$0")" && pwd)
+exec python3 "$here/../scripts/forgebench_otel.py" switch "$@"
