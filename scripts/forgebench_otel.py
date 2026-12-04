@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import html
 import json
 import os
 import platform
@@ -363,17 +364,41 @@ def sign_in(url: str, echo=print) -> str:
     challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
     result: dict = {}
 
+    import forgebench_login_page as page  # the CLI's themed landing page; loaded only here
+
     class Handler(BaseHTTPRequestHandler):
+        """The loopback callback, answered with the same screens as ``forgebench login``:
+        a themed success or error page on /callback, 404 for anything else (a stray
+        favicon request must not end the wait)."""
+
         def do_GET(self):  # noqa: N802 - http.server API
-            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            if urllib.parse.urlsplit(self.path).path == "/callback" and query.get("code"):
-                result["code"] = query["code"][0]
-                body = b"<h1>Signed in to Forgebench.</h1><p>You can close this tab and return to Claude Code.</p>"
-                self.send_response(200)
-            else:
-                body = b"Waiting for the Forgebench sign-in."
-                self.send_response(400)
+            parts = urllib.parse.urlsplit(self.path)
+            if parts.path != "/callback":
+                self.send_error(404)
+                return
+            query = urllib.parse.parse_qs(parts.query)
+            error = (query.get("error") or [None])[0]
+            if error:
+                result["error"] = error
+                self._respond(page.themed_page(
+                    title="Sign-in failed", kind="error",
+                    message=html.escape(error) + ". Return to Claude Code and run the command again."))
+                return
+            code = (query.get("code") or [None])[0]
+            if not code:
+                self.send_error(400, "missing code")
+                return
+            result["code"] = code
+            self._respond(page.themed_page(
+                title="You're signed in", kind="success",
+                message="Return to Claude Code to finish setting up telemetry. You can close this tab."))
+
+        def _respond(self, text: str) -> None:
+            body = text.encode("utf-8")
+            self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -391,10 +416,12 @@ def sign_in(url: str, echo=print) -> str:
         except Exception:  # noqa: BLE001 - the URL above is the fallback
             pass
         deadline = time.monotonic() + LOGIN_TIMEOUT
-        while "code" not in result and time.monotonic() < deadline:
+        while "code" not in result and "error" not in result and time.monotonic() < deadline:
             server.handle_request()
     finally:
         server.server_close()
+    if "error" in result:
+        raise Refused(f"the browser sign-in failed ({result['error']}); nothing was changed")
     if "code" not in result:
         raise Refused("the browser sign-in did not finish within 5 minutes; nothing was changed")
     label = (socket.gethostname() or "device")[:40] + DEVICE_LABEL_SUFFIX
