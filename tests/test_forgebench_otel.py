@@ -572,7 +572,7 @@ def test_sign_in_success_page_matches_the_cli_theme(monkeypatch):
     assert seen["status"] == 200 and seen["type"] == "text/html; charset=utf-8"
     body = seen["body"]
     assert "You&#x27;re signed in" in body and "fb-alert--success" in body
-    assert "Return to Claude Code to finish setting up telemetry" in body
+    assert "Return to Claude Code: it says there when telemetry is set up" in body
     assert "forgebench Claude Code plugin sign-in" in body
     assert "data:image/png;base64," in body and "__HERO__" not in body  # logo and hero inlined
     assert seen["exchange"]["code"] == "abc123" and seen["exchange"]["hostname"].endswith("-claude-plugin")
@@ -816,3 +816,64 @@ def test_enable_reuses_the_saved_key_after_a_disable_and_enable(home, data, serv
     assert enable(server, capsys) == 0
     assert settings(home)["otelHeadersHelper"]
 
+
+
+# --------------------------------------------------------------------------- sign-in done notice
+
+
+def _background(home, server, monkeypatch, sign_in=None):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    if sign_in:
+        monkeypatch.setattr(otel, "sign_in", sign_in)
+    try:
+        return otel.main(["background-enable"])
+    finally:
+        monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")
+
+
+def test_background_enable_saves_the_outcome_and_announce_shows_it_once(home, data, server, capsys, monkeypatch):
+    assert _background(home, server, monkeypatch) == 0
+    capsys.readouterr()
+    assert otel.main(["announce"]) == 0
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "sign-in complete" in message and "/exit" in message and "next Claude Code session" in message
+    assert otel.main(["announce"]) == 0
+    assert capsys.readouterr().out == ""  # once
+
+
+def test_a_failed_sign_in_is_announced_too(home, data, server, capsys, monkeypatch):
+    def refused(url, echo=print):
+        raise otel.Refused("the browser sign-in did not finish within 5 minutes; nothing was changed")
+    assert _background(home, server, monkeypatch, refused) == 2
+    capsys.readouterr()
+    otel.main(["announce"])
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "not set up" in message and "5 minutes" in message and "/forgebench:telemetry on" in message
+
+
+def test_wait_sign_in_wakes_the_session_when_the_sign_in_ends(home, data, server, capsys, monkeypatch):
+    otel.write_json(otel.signin_state_file(), {"pid": os.getpid(), "at": otel.time.time()})
+    def finish():
+        otel.time.sleep(0.5)
+        _background(home, server, monkeypatch)  # removes the state file, saves the outcome
+    threading.Thread(target=finish).start()
+    assert otel.main(["wait-sign-in"]) == 2
+    err = capsys.readouterr().err
+    assert "sign-in complete" in err and "Show the user this message" in err
+    assert otel.main(["announce"]) == 0 and "systemMessage" not in capsys.readouterr().out  # already shown
+
+
+def test_wait_sign_in_is_quiet_without_a_sign_in(home, capsys):
+    assert otel.main(["wait-sign-in", "--start-wait", "0.3"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_new_sign_in_clears_an_old_outcome(home, monkeypatch):
+    otel.write_json(otel.signin_result_file(), {"ok": True, "message": "old", "announced": False})
+
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            self.pid = os.getpid()
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    otel.start_background_sign_in(wait=0.1)
+    assert not otel.signin_result_file().exists()

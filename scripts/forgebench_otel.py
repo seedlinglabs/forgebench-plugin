@@ -507,7 +507,7 @@ def sign_in(url: str, echo=print) -> str:
             result["code"] = code
             self._respond(page.themed_page(
                 title="You're signed in", kind="success",
-                message="Return to Claude Code to finish setting up telemetry. You can close this tab."))
+                message="Return to Claude Code: it says there when telemetry is set up. You can close this tab."))
 
         def _respond(self, text: str) -> None:
             body = text.encode("utf-8")
@@ -882,6 +882,7 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     running = sign_in_running()
     if not running:
         state_dir().mkdir(parents=True, exist_ok=True)
+        signin_result_file().unlink(missing_ok=True)
         env = dict(os.environ)
         if plugin_data():
             env["FORGEBENCH_PLUGIN_DATA"] = str(plugin_data())
@@ -935,16 +936,78 @@ def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> st
     return "\n".join(lines) + "\n"
 
 
+SIGNED_IN = ("forgebench: sign-in complete. Telemetry is set up and starts with your next Claude Code "
+             "session: type /exit, then run claude again.")
+
+
+def signin_result_file() -> Path:
+    return state_dir() / "otel-signin-result.json"
+
+
 def cmd_background_enable(args) -> int:
     """`enable` with usage and traces, started by the Telemetry setting's hook. Turning the
-    setting on is the go-ahead, so the plan code is issued here rather than typed."""
+    setting on is the go-ahead, so the plan code is issued here rather than typed. The outcome
+    is saved for `wait-sign-in` and `announce`, which tell the user in Claude Code."""
+    result = {"ok": False, "message": "forgebench: telemetry was not set up; run /forgebench:telemetry on to try again."}
     try:
         url = resolve_url(None)
         code = plan_code(url, True, settings_path())
         save_plan(code)
-        return cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
+        status = cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
+        if status == 0:
+            result = {"ok": True, "message": SIGNED_IN}
+        return status
+    except Refused as exc:
+        result["message"] = f"forgebench: telemetry was not set up: {exc}. Run /forgebench:telemetry on to try again."
+        raise
     finally:
+        write_json(signin_result_file(), {**result, "at": time.time(), "announced": False})
         signin_state_file().unlink(missing_ok=True)
+
+
+def take_result() -> str | None:
+    """The sign-in outcome's message, once: it is marked announced as it is taken."""
+    path = signin_result_file()
+    try:
+        result = read_json(path)
+    except Refused:
+        return None
+    if not result or result.get("announced"):
+        return None
+    write_json(path, {**result, "announced": True})
+    return result.get("message") or None
+
+
+def cmd_wait_sign_in(args) -> int:
+    """SessionStart hook with ``asyncRewake``: runs in the background while a sign-in the
+    session started is waiting, and when it ends exits 2 with the outcome on stderr. Claude
+    Code then wakes the session and shows it: the user learns sign-in is done without
+    typing anything. Exits 0 (nothing to say) when no sign-in is running."""
+    deadline = time.monotonic() + args.start_wait  # the setting hook starts it in parallel
+    while not sign_in_running():
+        if time.monotonic() > deadline:
+            return 0
+        time.sleep(0.2)
+    deadline = time.monotonic() + LOGIN_TIMEOUT + 30
+    while sign_in_running() and time.monotonic() < deadline:
+        time.sleep(1)
+    message = take_result()
+    if not message:
+        return 0
+    print(message + " Show the user this message as it is, and nothing else.", file=sys.stderr)
+    return 2
+
+
+def cmd_announce(args) -> int:
+    """UserPromptSubmit hook: a sign-in outcome nobody has been told yet (one started by
+    `/forgebench:telemetry on`, or a session that ended first), shown once. No network."""
+    try:
+        message = take_result()
+    except Exception:  # noqa: BLE001 - a hook must never break the session
+        return 0
+    if message:
+        print(json.dumps({"systemMessage": message}))
+    return 0
 
 
 def cmd_setting(args) -> int:
@@ -1069,6 +1132,9 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--confirm", default=None)
     sub.add_parser("setting")
     sub.add_parser("background-enable")
+    ws = sub.add_parser("wait-sign-in")
+    ws.add_argument("--start-wait", type=float, default=8.0)
+    sub.add_parser("announce")
     w = sub.add_parser("switch")
     w.add_argument("words", nargs="*")
     w.add_argument("--url", default=None)
@@ -1080,7 +1146,8 @@ def main(argv: list[str] | None = None) -> int:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
                 "traces": cmd_traces, "disable": cmd_disable,
                 "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting,
-                "background-enable": cmd_background_enable, "switch": cmd_switch}[args.command](args)
+                "background-enable": cmd_background_enable, "switch": cmd_switch,
+                "wait-sign-in": cmd_wait_sign_in, "announce": cmd_announce}[args.command](args)
     except Refused as exc:
         print(f"Not changed: {exc}", file=sys.stderr)
         return 2

@@ -45,6 +45,11 @@ def _json(rel: str) -> dict:
 
 SETTING_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
                 "args": ["setting"], "timeout": 20}
+WAIT_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+             "args": ["wait-sign-in"], "asyncRewake": True, "timeout": 360}
+ANNOUNCE_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+                 "args": ["announce"], "timeout": 10}
+TELEMETRY_HOOKS = (SETTING_HOOK, WAIT_HOOK, ANNOUNCE_HOOK)
 
 
 
@@ -55,7 +60,7 @@ def _hook_entries() -> dict[str, list[dict]]:
     for event, groups in _json("hooks/hooks.json")["hooks"].items():
         out[event] = [
             {"matcher": group.get("matcher"), "hook": hook} for group in groups for hook in group["hooks"]
-            if hook != SETTING_HOOK
+            if hook not in TELEMETRY_HOOKS
         ]
         if not out[event]:
             del out[event]
@@ -67,7 +72,10 @@ def test_session_start_applies_the_telemetry_setting():
     hooks = [hook for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == SETTING_HOOK]
     assert hooks == [SETTING_HOOK]
     assert SETTING_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
-    assert "UserPromptSubmit" not in groups  # a prompt never triggers sign-in; `/forgebench:telemetry on` does
+    # Sign-in done: a background SessionStart hook wakes the session with the outcome; a prompt
+    # only ever shows an outcome not yet shown (it never starts a sign-in).
+    assert WAIT_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
+    assert [h for g in groups["UserPromptSubmit"] for h in g["hooks"]] == [ANNOUNCE_HOOK]
     script = PLUGIN / "scripts" / "forgebench_otel.py"
     assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 

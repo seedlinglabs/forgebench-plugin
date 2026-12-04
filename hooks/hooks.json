@@ -24,6 +24,19 @@
             "timeout": 20
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+            "args": [
+              "wait-sign-in"
+            ],
+            "asyncRewake": true,
+            "timeout": 360
+          }
+        ]
       }
     ],
     "SessionEnd": [
@@ -51,6 +64,20 @@
               "sync",
               "--quiet"
             ]
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
+            "args": [
+              "announce"
+            ],
+            "timeout": 10
           }
         ]
       }
