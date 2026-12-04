@@ -120,6 +120,20 @@ def home(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def data(home, monkeypatch):
+    """The plugin's data directory, as Claude Code exports it to hooks: helper mode."""
+    path = home / "plugin-data"
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(path))
+    return path
+
+
+def run_helper(home):
+    import subprocess
+    return subprocess.run([str(home / "state" / "forgebench_otel_headers.py")], capture_output=True, text=True,
+                          timeout=20)
+
+
+@pytest.fixture
 def server():
     fake = FakeServer()
     yield fake
@@ -165,13 +179,30 @@ def _setting(monkeypatch, capsys, value):
     return json.loads(out)["systemMessage"] if out else None
 
 
-def test_setting_off_removes_forgebench_telemetry(home, server, capsys, monkeypatch):
+def test_setting_off_removes_forgebench_telemetry(home, data, server, capsys, monkeypatch):
     assert enable(server, capsys) == 0
     capsys.readouterr()
     message = _setting(monkeypatch, capsys, "false")
     assert "Telemetry is off in the plugin settings, so it was removed" in message
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings(home).get("env", {})
+    assert "otelHeadersHelper" not in settings(home)
+    assert not (data / "otel-key").exists()  # signed out
     assert _setting(monkeypatch, capsys, "false") is None  # already off: quiet
+
+
+def test_setting_off_leaves_a_cli_static_exporter_alone(home, server, capsys, monkeypatch):
+    """`forgebench setup --capture otel` writes a static header and the same ownership record.
+    The option is off until the user opts in, so the hook must not delete the CLI's setup."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    assert enable(server, capsys) == 0  # no data dir: the static, CLI-style exporter
+    before = settings(home)
+    assert before["env"]["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=Bearer sk_good"
+    capsys.readouterr()
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])
+    assert otel.main(["setting"]) == 0
+    assert _setting(monkeypatch, capsys, "false") is None
+    assert settings(home) == before
 
 
 def test_setting_unset_is_off_and_starts_no_sign_in(home, capsys, monkeypatch):
@@ -273,7 +304,7 @@ def test_the_telemetry_command_runs_the_switch_before_the_model():
     assert [p.name for p in sorted(root.iterdir()) if "telemetry" in p.name] == ["telemetry"]
     text = (root / "telemetry" / "SKILL.md").read_text()
     assert "disable-model-invocation: true" in text and "allowed-tools: Bash(python3:*)" in text
-    assert """!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" switch '$ARGUMENTS' 2>&1 || true`""" in text
+    assert """!`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py" switch --data "${CLAUDE_PLUGIN_DATA}" '$ARGUMENTS' 2>&1 || true`""" in text
 
 
 @pytest.mark.parametrize("typed, action", [("", "status"), ("ON", "on"), ("finish http://127.0.0.1:1/callback?code=x", "finish")])
@@ -673,3 +704,115 @@ def test_compiled_python_is_not_tracked():
     if not tracked:
         pytest.skip("not a git checkout")
     assert not [p for p in tracked if "__pycache__" in p or p.endswith(".pyc")]
+
+
+# --------------------------------------------------------------------------- headers helper
+
+
+def test_enable_with_plugin_data_keeps_the_key_out_of_settings(home, data, server, capsys):
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in s["env"]
+    assert s["otelHeadersHelper"] == otel.shlex.quote(str(home / "state" / "forgebench_otel_headers.py"))
+    assert "sk_good" not in json.dumps(s)
+    key = data / "otel-key"
+    assert key.read_text().strip() == "sk_good" and (key.stat().st_mode & 0o777) == 0o600
+    assert otel.owned(s["env"])  # the CLI-compatible ownership record covers the helper setup
+    result = run_helper(home)
+    assert result.returncode == 0 and json.loads(result.stdout) == {"Authorization": "Bearer sk_good"}
+
+
+def test_status_reads_the_key_from_the_helper(home, data, server, capsys):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert otel.main(["status", "--url", server.url]) == 0
+    out = capsys.readouterr().out
+    assert "Key: held by the forgebench plugin (present)" in out and "usage last at" in out
+
+
+@pytest.mark.parametrize("change", ["uninstalled", "disabled", "telemetry_off"])
+def test_helper_stops_and_removes_the_export(home, data, server, capsys, change):
+    write_settings(home, {"enabledPlugins": {"forgebench@forgebench": True}, "theme": "dark",
+                          "env": {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}})
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    if change == "uninstalled":
+        import shutil
+        shutil.rmtree(data)  # Claude Code deletes the data dir on uninstall
+    elif change == "disabled":
+        s["enabledPlugins"]["forgebench@forgebench"] = False
+    else:
+        s["pluginConfigs"] = {"forgebench@forgebench": {"options": {"telemetry": False}}}
+    write_settings(home, s)
+    result = run_helper(home)
+    assert result.returncode == 1 and result.stdout == ""  # never headers: Claude Code then sends nothing
+    assert "telemetry export stopped" in result.stderr
+    after = settings(home)
+    assert "otelHeadersHelper" not in after
+    assert after["env"] == {"FOO": "1", "OTEL_RESOURCE_ATTRIBUTES": "team=pay"}
+    assert after["theme"] == "dark"
+    assert "claude_code" not in (json.loads((home / "state" / "config.json").read_text())
+                                 .get("capture_owned_otel_signatures") or {})
+
+
+def test_helper_never_touches_settings_that_no_longer_name_it(home, data, server, capsys):
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    s["otelHeadersHelper"] = "/opt/other/helper"
+    write_settings(home, s)
+    import shutil
+    shutil.rmtree(data)
+    assert run_helper(home).returncode == 1
+    assert settings(home) == s
+
+
+def test_helper_removes_the_same_keys_as_disable():
+    helper = importlib.util.spec_from_file_location("helper", SCRIPTS / "forgebench_otel_headers.py")
+    module = importlib.util.module_from_spec(helper)
+    helper.loader.exec_module(module)
+    assert set(module.REMOVED_ENV) == {*otel.OTEL_ENV_KEYS, otel.TRACE_BETA_KEY, otel.TOOL_CONTENT_KEY}
+    assert set(module.CONTENT_KEYS) | {"OTEL_LOG_TOOL_CONTENT"} == set(otel.CONTENT_ON)
+    full = otel.apply_env(BASE_ENV, "https://fb.example", "sk", "a@b.c", "dev-1", True)
+    assert module.without_export({"env": full}) == {"env": otel.remove_env(full)}
+
+
+def test_preflight_refuses_another_headers_helper(home, server, capsys):
+    write_settings(home, {"otelHeadersHelper": "/opt/vendor/headers.sh"})
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert "otelHeadersHelper" in capsys.readouterr().err
+
+
+def test_preflight_refuses_a_managed_headers_helper(home, server, capsys):
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir(parents=True)
+    managed.write_text(json.dumps({"otelHeadersHelper": "/opt/corp/headers.sh"}))
+    assert otel.main(["plan", "--url", server.url]) == 2
+    assert "managed settings" in capsys.readouterr().err
+
+
+def test_setting_on_signs_in_again_when_the_key_is_gone(home, data, server, capsys, monkeypatch):
+    """Reinstalled: the settings still name the helper, but the new data dir has no key."""
+    assert enable(server, capsys) == 0
+    import shutil
+    shutil.rmtree(data)
+    started = []
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda: started.append(1) or "card")
+    capsys.readouterr()
+    assert _setting(monkeypatch, capsys, "true") == "card"
+    assert started == [1]
+
+
+def test_enable_reuses_the_saved_key_after_a_disable_and_enable(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    s = settings(home)
+    s["enabledPlugins"] = {"forgebench@forgebench": False}
+    write_settings(home, s)
+    assert run_helper(home).returncode == 1  # cleaned up; the key stays in the data dir
+    s = settings(home)
+    s["enabledPlugins"]["forgebench@forgebench"] = True
+    write_settings(home, s)
+    monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: pytest.fail("signed in again"))
+    capsys.readouterr()
+    assert enable(server, capsys) == 0
+    assert settings(home)["otelHeadersHelper"]
+
