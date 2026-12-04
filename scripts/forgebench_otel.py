@@ -81,6 +81,8 @@ MANAGED_TELEMETRY_KEYS = (*OTEL_ENV_KEYS, TRACE_BETA_KEY, *CONTENT_ON, RESOURCE_
 OWNED_KEY = "capture_owned_otel_signatures"  # the CLI's ownership record
 PLAN_TTL = 15 * 60
 LOGIN_TIMEOUT = 300
+BROWSER_OPENED = "Browser: opened the sign-in page."
+BROWSER_NOT_OPENED = "Browser: none could be opened here; open the link yourself."
 DEVICE_LABEL_SUFFIX = "-claude-plugin"  # a key of its own: never rotates the CLI's
 FIELDS_SENT = (
     "Usage (always): model requests, token counts, cost estimate, durations, session id,"
@@ -417,9 +419,11 @@ def sign_in(url: str, echo=print) -> str:
              "address and pass it to `finish-sign-in` on this machine while this command waits.")
         sys.stdout.flush()  # under Claude Code stdout is a file: the link must not wait for exit
         try:
-            webbrowser.open(login)
+            opened = bool(webbrowser.open(login))
         except Exception:  # noqa: BLE001 - the URL above is the fallback
-            pass
+            opened = False
+        echo(BROWSER_OPENED if opened else BROWSER_NOT_OPENED)
+        sys.stdout.flush()
         deadline = time.monotonic() + LOGIN_TIMEOUT
         while "code" not in result and "error" not in result and time.monotonic() < deadline:
             server.handle_request()
@@ -736,17 +740,35 @@ def start_background_sign_in(wait: float = 5.0) -> str:
             proc = subprocess.Popen([sys.executable, str(script), "background-enable"], stdin=subprocess.DEVNULL,
                                     stdout=out, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         write_json(signin_state_file(), {"pid": proc.pid, "at": time.time()})
-    link = None
+    link, text = None, ""
     deadline = time.monotonic() + wait
-    while link is None and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
         try:
-            link = next((w for w in log.read_text().split() if "/v1/auth/oidc/login?" in w), None)
+            text = log.read_text()
         except OSError:
-            pass
-        if link is None:
-            time.sleep(0.1)
+            text = ""
+        link = next((w for w in text.split() if "/v1/auth/oidc/login?" in w), None)
+        if link and (BROWSER_OPENED in text or BROWSER_NOT_OPENED in text):
+            break
+        time.sleep(0.1)
+    opened = BROWSER_OPENED in text and not running  # a sign-in already waiting opened its tab earlier
     if not link:
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
+    remote = ("   Browser on another machine? It ends on a \"can't connect\" page.\n"
+              "   Copy that page's address and run this here:\n"
+              "\n"
+              f"   ! python3 \"{script}\" finish-sign-in '<address>'\n"
+              "\n")
+    if opened:
+        return ("\n"
+                "forgebench telemetry: finish signing in in the browser tab that just opened\n"
+                "\n"
+                "   Switch to your browser, sign in and choose the workspace.\n"
+                "   No tab? Open this link instead:\n"
+                "\n"
+                f"   {link}\n"
+                "\n"
+                "   Telemetry starts with your next Claude Code session.\n")
     return ("\n"
             "forgebench telemetry: sign in to finish turning it on\n"
             "\n"
@@ -754,11 +776,7 @@ def start_background_sign_in(wait: float = 5.0) -> str:
             "\n"
             f"   {link}\n"
             "\n"
-            "   Browser on another machine? It ends on a \"can't connect\" page.\n"
-            "   Copy that page's address and run this here:\n"
-            "\n"
-            f"   ! python3 \"{script}\" finish-sign-in '<address>'\n"
-            "\n"
+            + remote +
             "   Telemetry starts with your next Claude Code session.\n")
 
 

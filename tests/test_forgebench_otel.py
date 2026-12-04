@@ -181,7 +181,8 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
         def __init__(self, argv, stdout, **kwargs):
             spawned.append((argv, kwargs))
             self.pid = os.getpid()  # alive
-            stdout.write("Opening your browser to sign in:\n  https://fb.example/v1/auth/oidc/login?redirect=x\n")
+            stdout.write("Opening your browser to sign in:\n  https://fb.example/v1/auth/oidc/login?redirect=x\n"
+                         + otel.BROWSER_NOT_OPENED + "\n")
             stdout.flush()
 
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
@@ -192,6 +193,20 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
     assert len(spawned) == 1
+
+
+def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            self.pid = os.getpid()
+            stdout.write("  https://fb.example/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_OPENED + "\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    message = _setting(monkeypatch, capsys, "true")
+    assert "browser tab that just opened" in message and "Switch to your browser" in message
+    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # fallback link
+    assert "finish-sign-in" not in message
 
 
 def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):
