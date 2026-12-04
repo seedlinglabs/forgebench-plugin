@@ -45,6 +45,7 @@ def _json(rel: str) -> dict:
 
 SETTING_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
                 "args": ["setting"], "timeout": 20}
+PROMPT_SETTING_HOOK = {**SETTING_HOOK, "args": ["setting", "--on-prompt"]}
 
 
 def _hook_entries() -> dict[str, list[dict]]:
@@ -54,8 +55,10 @@ def _hook_entries() -> dict[str, list[dict]]:
     for event, groups in _json("hooks/hooks.json")["hooks"].items():
         out[event] = [
             {"matcher": group.get("matcher"), "hook": hook} for group in groups for hook in group["hooks"]
-            if hook != SETTING_HOOK
+            if hook not in (SETTING_HOOK, PROMPT_SETTING_HOOK)
         ]
+        if not out[event]:
+            del out[event]
     return out
 
 
@@ -64,6 +67,8 @@ def test_session_start_applies_the_telemetry_setting():
     hooks = [hook for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == SETTING_HOOK]
     assert hooks == [SETTING_HOOK]
     assert SETTING_HOOK in [h for g in groups["SessionStart"] for h in g["hooks"]]
+    # Right after install there is no session start until a restart: the first prompt applies it.
+    assert [h for g in groups["UserPromptSubmit"] for h in g["hooks"]] == [PROMPT_SETTING_HOOK]
     script = PLUGIN / "scripts" / "forgebench_otel.py"
     assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 

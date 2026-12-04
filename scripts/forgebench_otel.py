@@ -721,6 +721,14 @@ def _alive(pid) -> bool:
     return True
 
 
+def sign_in_running() -> bool:
+    try:
+        current = json.loads(signin_state_file().read_text())
+    except (OSError, ValueError):
+        return False
+    return time.time() - float(current.get("at") or 0) < LOGIN_TIMEOUT and _alive(current.get("pid"))
+
+
 def start_background_sign_in(wait: float = 5.0) -> str:
     """Start `background-enable` detached (one at a time) and return the message for the user,
     with the sign-in link. Deterministic: the hook does this, not the model."""
@@ -729,11 +737,7 @@ def start_background_sign_in(wait: float = 5.0) -> str:
         return ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
                 f"Run: python3 \"{script}\" enable")
     log = state_dir() / "otel-signin.log"
-    try:
-        current = json.loads(signin_state_file().read_text())
-    except (OSError, ValueError):
-        current = {}
-    running = time.time() - float(current.get("at") or 0) < LOGIN_TIMEOUT and _alive(current.get("pid"))
+    running = sign_in_running()
     if not running:
         state_dir().mkdir(parents=True, exist_ok=True)
         with open(log, "w") as out:
@@ -810,7 +814,9 @@ def cmd_setting(args) -> int:
                 cmd_disable(args)
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
         elif on and status == "absent":
-            message = start_background_sign_in()
+            # On a prompt (right after install, before any restart) speak only when a sign-in starts.
+            if not (getattr(args, "on_prompt", False) and sign_in_running()):
+                message = start_background_sign_in()
     except Refused as exc:
         message = f"forgebench: the Telemetry setting was not applied: {exc}"
     except Exception:  # noqa: BLE001 - a hook must never break the session
@@ -857,7 +863,8 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("traces")
     t.add_argument("state", choices=("on", "off"))
     t.add_argument("--confirm", default=None)
-    sub.add_parser("setting")
+    s = sub.add_parser("setting")
+    s.add_argument("--on-prompt", action="store_true")
     sub.add_parser("background-enable")
     f = sub.add_parser("finish-sign-in")
     f.add_argument("callback")

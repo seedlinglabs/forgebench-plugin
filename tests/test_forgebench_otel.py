@@ -193,6 +193,8 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
     assert len(spawned) == 1
+    assert otel.main(["setting", "--on-prompt"]) == 0  # on a prompt, a waiting sign-in stays quiet
+    assert capsys.readouterr().out == "" and len(spawned) == 1
 
 
 def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
