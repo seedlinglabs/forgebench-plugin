@@ -263,7 +263,7 @@ def test_telemetry_slash_commands_run_the_switch_before_the_model():
                          ("telemetry-finish", "switch finish '$ARGUMENTS'")):
         text = (root / name / "SKILL.md").read_text()
         assert "disable-model-invocation: true" in text and "allowed-tools: Bash(python3:*)" in text
-        assert f'!`python3 "${{CLAUDE_PLUGIN_ROOT}}/scripts/forgebench_otel.py" {action} 2>&1`' in text
+        assert f'!`python3 "${{CLAUDE_PLUGIN_ROOT}}/scripts/forgebench_otel.py" {action} 2>&1 || true`' in text
 
 
 def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):
@@ -598,7 +598,7 @@ def test_finish_sign_in_without_a_waiting_setup_says_so(capsys):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     assert otel.main(["finish-sign-in", f"http://127.0.0.1:{port}/callback?code=x"]) == 2
-    assert "no setup is waiting" in capsys.readouterr().err
+    assert "no sign-in is waiting" in capsys.readouterr().err
 
 
 def test_short_link_redirects_to_the_sign_in_page(monkeypatch):

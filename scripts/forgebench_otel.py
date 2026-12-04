@@ -889,7 +889,7 @@ def cmd_finish_sign_in(args) -> int:
     except urllib.error.HTTPError as exc:
         raise Refused(f"the waiting setup did not accept it (HTTP {exc.code})") from exc
     except OSError as exc:
-        raise Refused("no setup is waiting for this sign-in on this machine; run `enable` again") from exc
+        raise Refused("no sign-in is waiting on this machine (it expired or already finished); run /forgebench:telemetry-on again") from exc
     print("Sign-in handed to the waiting setup; it finishes in a moment.")
     return 0
 
