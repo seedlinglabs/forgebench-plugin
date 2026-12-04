@@ -748,9 +748,9 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     if not link:
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
     return ("\n"
-            "🔐 forgebench telemetry: sign in to finish turning it on\n"
+            "forgebench telemetry: sign in to finish turning it on\n"
             "\n"
-            "   👉 Open this link (Cmd/Ctrl-click):\n"
+            "   Open this link (Cmd/Ctrl-click):\n"
             "\n"
             f"   {link}\n"
             "\n"
