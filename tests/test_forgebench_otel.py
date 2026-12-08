@@ -197,6 +197,8 @@ def test_setting_off_leaves_a_cli_static_exporter_alone(home, server, capsys, mo
     assert enable(server, capsys) == 0  # no data dir: the static, CLI-style exporter
     before = settings(home)
     assert before["env"]["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=Bearer sk_good"
+    # the CLI's own key (the plugin's sign-in never writes it there) is what marks it as the CLI's
+    (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
     capsys.readouterr()
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
     monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])
@@ -877,3 +879,90 @@ def test_a_new_sign_in_clears_an_old_outcome(home, monkeypatch):
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     otel.start_background_sign_in(wait=0.1)
     assert not otel.signin_result_file().exists()
+
+
+# --------------------------------------------------------------------------- FB-1313: off stays off
+
+
+def test_off_during_a_pending_sign_in_stays_off(home, data, server, capsys, monkeypatch):
+    """Off while the background sign-in waits: when the sign-in completes, enable re-reads the
+    settings, sees Telemetry off and writes nothing (no exporter, no key, no capture-policy change),
+    and keeps whatever else changed during the wait."""
+    otel.save_telemetry_setting(True)  # as `switch on` / the Telemetry setting does
+
+    def sign_in_then_off(url, echo=print):
+        s = settings(home)
+        s["theme"] = "dark"  # an unrelated change made while the browser was open
+        write_settings(home, s)
+        assert otel.main(["switch", "off"]) == 0
+        return "sk_good"
+
+    assert _background(home, server, monkeypatch, sign_in_then_off) == 2
+    s = settings(home)
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in s.get("env", {}) and "otelHeadersHelper" not in s
+    assert s["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is False
+    assert s["theme"] == "dark"
+    assert not (data / "otel-key").exists()
+    assert not [c for c in server.calls if c[0] == "PATCH"]
+    capsys.readouterr()
+    otel.main(["announce"])
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "turned off" in message and "try again" not in message
+
+
+@pytest.mark.parametrize("how", ["switch", "setting"])
+def test_off_stops_a_waiting_sign_in(home, capsys, monkeypatch, how):
+    import subprocess
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    waiting = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        otel.write_json(otel.signin_state_file(), {"pid": waiting.pid, "at": otel.time.time()})
+        if how == "switch":
+            assert otel.main(["switch", "off"]) == 0
+        else:
+            _setting(monkeypatch, capsys, "false")
+        assert waiting.wait(timeout=5) is not None
+        assert not otel.signin_state_file().exists()
+    finally:
+        waiting.kill()
+        waiting.wait()
+
+
+def test_off_never_kills_this_process(home, capsys):
+    otel.write_json(otel.signin_state_file(), {"pid": os.getpid(), "at": otel.time.time()})
+    assert otel.main(["switch", "off"]) == 0  # still here
+
+
+def _legacy_exporter(home, server, traces=True):
+    """What plugin 0.3.1 (the old pin, 33e175d) wrote: a static header, no headers helper,
+    and the shared ownership record."""
+    env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", traces)
+    write_settings(home, {"theme": "dark", "env": env})
+    otel.record(env)
+    server.mode = "both"
+    return env
+
+
+@pytest.mark.parametrize("option", [None, "false"])
+def test_setting_off_removes_the_static_exporter_an_older_plugin_wrote(home, server, capsys, monkeypatch, option):
+    """Upgrade from 0.3.1: Telemetry shows off (unset is off), so the old static exporter goes."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    _legacy_exporter(home, server)
+    if option is None:
+        monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+        assert otel.main(["setting"]) == 0
+        message = json.loads(capsys.readouterr().out)["systemMessage"]
+    else:
+        message = _setting(monkeypatch, capsys, option)
+    assert "Telemetry is off in the plugin settings, so it was removed" in message
+    assert settings(home) == {"theme": "dark", "env": {"FOO": "1"}}
+    assert "capture_owned_otel_signatures" not in json.loads((home / "state" / "config.json").read_text())
+    assert server.mode == "local"
+
+
+def test_setting_on_keeps_the_static_exporter_an_older_plugin_wrote(home, server, capsys, monkeypatch):
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    env = _legacy_exporter(home, server)
+    assert _setting(monkeypatch, capsys, "true") is None
+    assert settings(home)["env"] == env

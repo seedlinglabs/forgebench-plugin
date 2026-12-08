@@ -40,6 +40,7 @@ import platform
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -108,6 +109,10 @@ FIELDS_SENT = (
 
 class Refused(Exception):
     """A stop with a reason the person should read. Nothing was written."""
+
+
+class StayedOff(Refused):
+    """Telemetry was switched off while a sign-in waited: nothing to try again."""
 
 
 # --------------------------------------------------------------------------- paths
@@ -318,6 +323,30 @@ def bearer(env: dict) -> str | None:
 def our_helper(settings: dict) -> bool:
     command = settings.get(HELPER_SETTING)
     return isinstance(command, str) and HELPER_SOURCE.name in command
+
+
+def cli_key(key: str) -> bool:
+    """The forgebench CLI's own key (its credentials.json, or FORGEBENCH_API_KEY), the one
+    `forgebench setup --capture otel` writes as a static header. The plugin signs in under its own
+    device label, so a static header with any other key was written by an older plugin (0.3.1,
+    before the headers helper)."""
+    if key == os.environ.get("FORGEBENCH_API_KEY", "").strip():
+        return True
+    try:
+        return key in read_json(state_dir() / "credentials.json").values()
+    except Refused:
+        return True  # unreadable: assume the CLI's and leave it alone
+
+
+def telemetry_switched_off(settings: dict) -> bool:
+    """The Telemetry setting saved off in these settings (/config or `switch off`). Read from the
+    file: a background sign-in's CLAUDE_PLUGIN_OPTION_TELEMETRY is the value when it started."""
+    configs = settings.get("pluginConfigs")
+    for name, entry in (configs.items() if isinstance(configs, dict) else ()):
+        options = entry.get("options") if isinstance(entry, dict) and name.split("@", 1)[0] == "forgebench" else None
+        if isinstance(options, dict) and "telemetry" in options:
+            return str(options["telemetry"]).strip().strip("'\"").lower() not in launcher.SYNC_ON
+    return False
 
 
 def helper_key_file() -> Path | None:
@@ -742,6 +771,15 @@ def with_saved_url(settings: dict, url: str | None) -> dict:
     return {**settings, "pluginConfigs": configs}
 
 
+def fresh_settings(path: Path) -> dict:
+    """Settings re-read before enable changes anything; refuses if Telemetry was switched off."""
+    settings = read_json(path)
+    if telemetry_switched_off(settings):
+        raise StayedOff("Telemetry was turned off in the plugin settings, so it stays off; nothing was changed")
+    preflight(settings)
+    return settings
+
+
 def cmd_enable(args) -> int:
     url = resolve_url(args.url)
     path = settings_path()
@@ -763,6 +801,7 @@ def cmd_enable(args) -> int:
         who = whoami(url, key)
         if not reporting_key_ok(who):
             raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
+    settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
     device = device_id()
     previous = None
     try:
@@ -774,6 +813,7 @@ def cmd_enable(args) -> int:
     mode = "both" if previous in ("local", "both") else "otel"  # keep local sync where it already runs
     revision, _ = capture_policy(url, key, mode, device)
     try:
+        settings = fresh_settings(path)  # and once more after the capture-policy calls
         if helper:
             install_helper(key)
         new_settings = exporter_settings(settings, url, key, who.get("email"), device, traces, helper)
@@ -871,6 +911,21 @@ def sign_in_running() -> bool:
     return time.time() - float(current.get("at") or 0) < LOGIN_TIMEOUT and _alive(current.get("pid"))
 
 
+def cancel_sign_in() -> None:
+    """Off stops a sign-in still waiting in the background: its loopback listener closes, so no
+    key is exchanged. Enable re-checks the setting after the wait as well, in case this misses."""
+    try:
+        pid = int(json.loads(signin_state_file().read_text()).get("pid"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return
+    if pid != os.getpid() and sign_in_running():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    signin_state_file().unlink(missing_ok=True)  # SIGTERM skips background-enable's own clean-up
+
+
 def start_background_sign_in(wait: float = 5.0) -> str:
     """Start `background-enable` detached (one at a time) and return the message for the user,
     with the sign-in link. Deterministic: the hook does this, not the model."""
@@ -958,7 +1013,8 @@ def cmd_background_enable(args) -> int:
             result = {"ok": True, "message": SIGNED_IN}
         return status
     except Refused as exc:
-        result["message"] = f"forgebench: telemetry was not set up: {exc}. Run /forgebench:telemetry on to try again."
+        retry = "" if isinstance(exc, StayedOff) else " Run /forgebench:telemetry on to try again."
+        result["message"] = f"forgebench: telemetry was not set up: {exc}.{retry}"
         raise
     finally:
         write_json(signin_result_file(), {**result, "at": time.time(), "announced": False})
@@ -1013,9 +1069,11 @@ def cmd_announce(args) -> int:
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
-    Off and the plugin's own exporter (the one using its headers helper) is set: remove it. An
-    exporter `forgebench setup --capture otel` wrote (a static header) is not the setting's to
-    remove: the option is off until the user opts in, so it would delete the CLI's setup.
+    Off: stop a sign-in still waiting, and remove the plugin's own exporter: the one using its
+    headers helper, or a static header an older plugin (0.3.1) wrote, which an upgrade leaves
+    behind with the setting showing off. An exporter `forgebench setup --capture otel` wrote (a
+    static header with the CLI's own key) is not the setting's to remove: the option is off until
+    the user opts in, so it would delete the CLI's setup.
     On and nothing is set, or the plugin's key is gone (reinstalled): start the browser sign-in
     in the background and show its link.
     Never fails the session: any problem is reported as a message and exit 0."""
@@ -1026,9 +1084,13 @@ def cmd_setting(args) -> int:
         settings = read_json(settings_path())
         status = exporter_status(env_of(settings))
         mine = status == "ours" and our_helper(settings)
+        key = bearer(env_of(settings))
+        legacy = status == "ours" and not mine and bool(key) and not cli_key(key)
         if mine:
             refresh_helper()  # this plugin version's helper
-        if not on and mine:
+        if not on:
+            cancel_sign_in()
+        if not on and (mine or legacy):
             import contextlib
             import io
             with contextlib.redirect_stdout(io.StringIO()):
@@ -1080,6 +1142,7 @@ def cmd_switch(args) -> int:
         return cmd_finish_sign_in(args)
     if args.action == "off":
         save_telemetry_setting(False)
+        cancel_sign_in()
         if exporter_status(env_of(read_json(settings_path()))) == "absent":
             print("Telemetry is off.")
             return 0
