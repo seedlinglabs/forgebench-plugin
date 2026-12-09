@@ -1096,3 +1096,16 @@ def test_setting_on_keeps_the_static_exporter_an_older_plugin_wrote(home, server
     env = _legacy_exporter(home, server)
     assert _setting(monkeypatch, capsys, "true") is None
     assert settings(home)["env"] == env
+
+
+def test_command_line_is_the_full_argv_even_when_long():
+    """A long argv (a venv or hostedtoolcache python path) must not be cut: the nonce is at its end."""
+    import subprocess
+    long_arg = "x" * 300
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", long_arg, "--nonce", "n0nce"])
+    try:
+        command = otel._command_line(proc.pid)
+        assert command.strip().endswith(f"{long_arg} --nonce n0nce")
+    finally:
+        proc.kill()
+        proc.wait()

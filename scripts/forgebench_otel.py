@@ -959,12 +959,22 @@ def sign_in_running() -> bool:
 def _is_sign_in(pid: int, nonce: str) -> bool:
     """The pid is still the background-enable we started (its argv carries the state file's
     nonce), not a pid reused after a SIGKILL, OOM or reboot."""
-    try:
-        command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                                 timeout=5, check=False).stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
+    command = _command_line(pid)
     return "background-enable" in command and f"--nonce {nonce}" in command
+
+
+def _command_line(pid: int) -> str:
+    """The process's full argv as one string. /proc first (Linux): ``ps`` may truncate a long
+    command line or not exist on a minimal image, which would hide the nonce. ``ps -ww`` elsewhere."""
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        pass
+    try:
+        return subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def cancel_sign_in() -> None:
