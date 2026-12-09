@@ -115,6 +115,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(tmp_path / "managed" / "managed-settings.json"))
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", raising=False)
     monkeypatch.delenv("FORGEBENCH_MCP_URL", raising=False)
+    monkeypatch.delenv("FORGEBENCH_API_KEY", raising=False)
     monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: "sk_good")
     return tmp_path
 
@@ -194,9 +195,12 @@ def test_setting_off_leaves_a_cli_static_exporter_alone(home, server, capsys, mo
     """`forgebench setup --capture otel` writes a static header and the same ownership record.
     The option is off until the user opts in, so the hook must not delete the CLI's setup."""
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
-    assert enable(server, capsys) == 0  # no data dir: the static, CLI-style exporter
+    # no data dir: the static exporter, in the CLI's usage-only shape (the CLI never writes traces)
+    assert enable(server, capsys, traces="off") == 0
     before = settings(home)
     assert before["env"]["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=Bearer sk_good"
+    # the CLI's own key (the plugin's sign-in never writes it there) is what marks it as the CLI's
+    (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
     capsys.readouterr()
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
     monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])
@@ -232,7 +236,8 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message
     assert "/forgebench:telemetry finish" in message and "next Claude Code session" in message and "Within 2 minutes" in message
     [(argv, kwargs)] = spawned
-    assert argv[-1] == "background-enable" and kwargs["start_new_session"] is True
+    assert argv[2:4] == ["background-enable", "--nonce"] and kwargs["start_new_session"] is True
+    assert json.loads(otel.signin_state_file().read_text())["nonce"] == argv[4]  # names this process only
     _setting(monkeypatch, capsys, "true")  # the first sign-in is still waiting: no second one
     assert len(spawned) == 1
 
@@ -877,3 +882,230 @@ def test_a_new_sign_in_clears_an_old_outcome(home, monkeypatch):
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     otel.start_background_sign_in(wait=0.1)
     assert not otel.signin_result_file().exists()
+
+
+# --------------------------------------------------------------------------- FB-1313: off stays off
+
+
+def test_off_during_a_pending_sign_in_stays_off(home, data, server, capsys, monkeypatch):
+    """Off while the background sign-in waits: when the sign-in completes, enable re-reads the
+    settings, sees Telemetry off and writes nothing (no exporter, no key, no capture-policy change),
+    and keeps whatever else changed during the wait."""
+    otel.save_telemetry_setting(True)  # as `switch on` / the Telemetry setting does
+
+    def sign_in_then_off(url, echo=print):
+        s = settings(home)
+        s["theme"] = "dark"  # an unrelated change made while the browser was open
+        write_settings(home, s)
+        assert otel.main(["switch", "off"]) == 0
+        return "sk_good"
+
+    assert _background(home, server, monkeypatch, sign_in_then_off) == 2
+    s = settings(home)
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in s.get("env", {}) and "otelHeadersHelper" not in s
+    assert s["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is False
+    assert s["theme"] == "dark"
+    assert not (data / "otel-key").exists()
+    assert not [c for c in server.calls if c[0] == "PATCH"]
+    capsys.readouterr()
+    otel.main(["announce"])
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "turned off" in message and "try again" not in message
+
+
+@pytest.mark.parametrize("how", ["switch", "setting"])
+def test_off_stops_a_waiting_sign_in(home, capsys, monkeypatch, how):
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    waiting = _fake_background_enable("n0nce")
+    try:
+        otel.write_json(otel.signin_state_file(), {"pid": waiting.pid, "at": otel.time.time(), "nonce": "n0nce"})
+        if how == "switch":
+            assert otel.main(["switch", "off"]) == 0
+        else:
+            _setting(monkeypatch, capsys, "false")
+        assert waiting.wait(timeout=5) is not None
+        assert not otel.signin_state_file().exists()
+    finally:
+        waiting.kill()
+        waiting.wait()
+
+
+def _fake_background_enable(nonce):
+    """A process whose command line is what start_background_sign_in starts."""
+    import subprocess
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "background-enable", "--nonce", nonce])
+
+
+def test_off_never_kills_a_process_that_is_not_the_sign_in(home, capsys):
+    """A stale state file (SIGKILL, OOM, reboot) can name a reused pid: only a process carrying the
+    sign-in's nonce is stopped."""
+    import subprocess
+    victim = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        otel.write_json(otel.signin_state_file(), {"pid": victim.pid, "at": otel.time.time(), "nonce": "n0nce"})
+        assert otel.main(["switch", "off"]) == 0
+        with pytest.raises(subprocess.TimeoutExpired):
+            victim.wait(timeout=1)
+        assert not otel.signin_state_file().exists()  # stale either way
+    finally:
+        victim.kill()
+        victim.wait()
+
+
+def test_setting_off_with_a_stale_option_keeps_a_sign_in_the_settings_say_on(home, capsys, monkeypatch):
+    """SessionStart also fires on resume, /clear and compact; CLAUDE_PLUGIN_OPTION_TELEMETRY can
+    still say off after `/forgebench:telemetry on` saved it on. That sign-in must keep running."""
+    import subprocess
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    otel.save_telemetry_setting(True)
+    waiting = _fake_background_enable("n0nce")
+    try:
+        otel.write_json(otel.signin_state_file(), {"pid": waiting.pid, "at": otel.time.time(), "nonce": "n0nce"})
+        _setting(monkeypatch, capsys, "false")
+        with pytest.raises(subprocess.TimeoutExpired):
+            waiting.wait(timeout=1)
+        assert otel.signin_state_file().exists()
+    finally:
+        waiting.kill()
+        waiting.wait()
+
+
+def test_alive_never_signals_on_windows(monkeypatch):
+    """os.kill(pid, 0) terminates the process on Windows."""
+    monkeypatch.setattr(otel.os, "kill", lambda *a: pytest.fail("os.kill called"))
+    monkeypatch.setattr(otel.os, "name", "nt")
+    assert otel._alive(12345) is False
+
+
+def test_telemetry_is_off_when_any_edition_saves_it_off():
+    """Prod and dev editions install side by side; the headers helper stops on any entry off."""
+    configs = {"forgebench@forgebench": {"options": {"telemetry": True}},
+               "forgebench@forgebench-dev": {"options": {"telemetry": "false"}}}
+    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is True
+    assert otel.telemetry_switched_off({"pluginConfigs": {"forgebench@forgebench": {"options": {"telemetry": True}}}}) is False
+    assert otel.telemetry_switched_off({}) is False
+
+
+def test_off_during_the_capture_policy_call_puts_the_server_mode_back(home, data, server, capsys, monkeypatch):
+    otel.save_telemetry_setting(True)
+    server.mode = "off"
+    real = otel.capture_policy
+
+    def off_lands_during_the_patch(url, key, mode, device):
+        result = real(url, key, mode, device)
+        otel.save_telemetry_setting(False)
+        return result
+
+    monkeypatch.setattr(otel, "capture_policy", off_lands_during_the_patch)
+    assert _background(home, server, monkeypatch) == 2
+    assert server.mode == "off"
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings(home).get("env", {})
+
+
+def test_switch_off_waits_for_an_enable_write_in_progress(home, monkeypatch):
+    """enable's last check, write and record run under the settings lock that `switch off` saves
+    under, so an off cannot be overwritten by an enable that read the settings just before it."""
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    otel.save_telemetry_setting(True)
+    held = threading.Event()
+
+    def enable_write():
+        with otel.settings_lock():
+            stale = settings(home)  # read before the off
+            held.set()
+            otel.time.sleep(0.5)
+            write_settings(home, {**stale, "theme": "dark"})
+
+    writer = threading.Thread(target=enable_write)
+    writer.start()
+    held.wait(5)
+    assert otel.main(["switch", "off"]) == 0
+    writer.join()
+    s = settings(home)
+    assert s["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is False and s["theme"] == "dark"
+
+
+def test_setting_off_strips_traces_an_older_plugin_added_to_the_cli_export(home, server, capsys, monkeypatch):
+    """`forgebench setup --capture otel`, then plugin 0.3.1 `enable`: 0.3.1 reused the CLI's static key
+    and added traces and prompt content, which the CLI never writes. With Telemetry off those go;
+    the CLI's usage-only export stays, recorded as the CLI's."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
+    write_settings(home, {"env": env})
+    otel.record(env)
+    (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
+    message = _setting(monkeypatch, capsys, "false")
+    assert "traces" in message
+    after = settings(home)["env"]
+    assert after == otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", otel.device_id(), False)
+    assert after["OTEL_LOG_USER_PROMPTS"] == "false" and after["OTEL_TRACES_EXPORTER"] == "none"
+    assert otel.owned(after)  # still the CLI's to change
+    assert not [c for c in server.calls if c[0] == "PATCH"]  # the CLI's capture mode is untouched
+    assert _setting(monkeypatch, capsys, "false") is None  # usage-only now: quiet
+
+
+def test_setting_off_names_an_unrecorded_exporter_on_the_telemetry_path(home, capsys, monkeypatch):
+    """A hand-made exporter on the */v1/telemetry/otlp path that no setup recorded is left alone;
+    every session start says so, since it may still be exporting."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    env = otel.apply_env({}, "https://collector.example.com", "sk_mine", None, "d", False)
+    write_settings(home, {"env": env})
+    for _ in range(2):
+        message = _setting(monkeypatch, capsys, "false")
+        assert "an exporter on the Forgebench telemetry path" in message and "by hand" in message
+    assert settings(home) == {"env": env}
+
+
+def test_off_never_kills_this_process(home, capsys):
+    otel.write_json(otel.signin_state_file(), {"pid": os.getpid(), "at": otel.time.time()})
+    assert otel.main(["switch", "off"]) == 0  # still here
+
+
+def _legacy_exporter(home, server, traces=True):
+    """What plugin 0.3.1 (the old pin, 33e175d) wrote: a static header, no headers helper,
+    and the shared ownership record."""
+    env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", traces)
+    write_settings(home, {"theme": "dark", "env": env})
+    otel.record(env)
+    server.mode = "both"
+    return env
+
+
+@pytest.mark.parametrize("option", [None, "false"])
+def test_setting_off_removes_the_static_exporter_an_older_plugin_wrote(home, server, capsys, monkeypatch, option):
+    """Upgrade from 0.3.1: Telemetry shows off (unset is off), so the old static exporter goes."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    _legacy_exporter(home, server)
+    if option is None:
+        monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+        assert otel.main(["setting"]) == 0
+        message = json.loads(capsys.readouterr().out)["systemMessage"]
+    else:
+        message = _setting(monkeypatch, capsys, option)
+    assert "Telemetry is off in the plugin settings, so it was removed" in message
+    assert settings(home) == {"theme": "dark", "env": {"FOO": "1"}}
+    assert "capture_owned_otel_signatures" not in json.loads((home / "state" / "config.json").read_text())
+    assert server.mode == "local"
+
+
+def test_setting_on_keeps_the_static_exporter_an_older_plugin_wrote(home, server, capsys, monkeypatch):
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    env = _legacy_exporter(home, server)
+    assert _setting(monkeypatch, capsys, "true") is None
+    assert settings(home)["env"] == env
+
+
+def test_command_line_is_the_full_argv_even_when_long():
+    """A long argv (a venv or hostedtoolcache python path) must not be cut: the nonce is at its end."""
+    import subprocess
+    long_arg = "x" * 300
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", long_arg, "--nonce", "n0nce"])
+    try:
+        command = otel._command_line(proc.pid)
+        assert command.strip().endswith(f"{long_arg} --nonce n0nce")
+    finally:
+        proc.kill()
+        proc.wait()
