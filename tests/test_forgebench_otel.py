@@ -1025,24 +1025,23 @@ def test_switch_off_waits_for_an_enable_write_in_progress(home, monkeypatch):
     assert s["pluginConfigs"]["forgebench@forgebench"]["options"]["telemetry"] is False and s["theme"] == "dark"
 
 
-def test_setting_off_strips_traces_an_older_plugin_added_to_the_cli_export(home, server, capsys, monkeypatch):
-    """`forgebench setup --capture otel`, then plugin 0.3.1 `enable`: 0.3.1 reused the CLI's static key
-    and added traces and prompt content, which the CLI never writes. With Telemetry off those go;
-    the CLI's usage-only export stays, recorded as the CLI's."""
+def test_setting_off_keeps_the_traces_the_cli_setup_wrote(home, server, capsys, monkeypatch):
+    """`forgebench setup --capture both --traces on` records an exporter with traces and prompt
+    content on. With Telemetry off (the default) the hook must not turn them back off: that
+    exporter is the CLI's, not the plugin's."""
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
     env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
     write_settings(home, {"env": env})
     otel.record(env)
     (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
-    message = _setting(monkeypatch, capsys, "false")
-    assert "traces" in message
-    after = settings(home)["env"]
-    assert after == otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", otel.device_id(), False)
-    assert after["OTEL_LOG_USER_PROMPTS"] == "false" and after["OTEL_TRACES_EXPORTER"] == "none"
-    assert otel.owned(after)  # still the CLI's to change
-    assert not [c for c in server.calls if c[0] == "PATCH"]  # the CLI's capture mode is untouched
-    assert _setting(monkeypatch, capsys, "false") is None  # usage-only now: quiet
+    for _ in range(2):
+        assert _setting(monkeypatch, capsys, "false") is None
+        assert settings(home) == {"env": env}
+        assert settings(home)["env"]["OTEL_TRACES_EXPORTER"] == "otlp"
+        assert settings(home)["env"]["OTEL_LOG_USER_PROMPTS"] == "1"
+    assert otel.owned(settings(home)["env"])
+    assert not [c for c in server.calls if c[0] == "PATCH"]
 
 
 def test_setting_off_names_an_unrecorded_exporter_on_the_telemetry_path(home, capsys, monkeypatch):
