@@ -1192,3 +1192,275 @@ def test_command_line_is_the_full_argv_even_when_long():
     finally:
         proc.kill()
         proc.wait()
+
+
+# --------------------------------------------------------------------------- reuse the CLI's key
+
+
+def cli_credentials(home, entries: dict) -> Path:
+    """What `forgebench login` leaves behind: ``{base_url: key}`` in the shared state dir, 0600."""
+    path = home / "state" / "credentials.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries))
+    path.chmod(0o600)
+    return path
+
+
+def fingerprint(path: Path) -> tuple:
+    stat = path.stat()
+    return path.read_bytes(), stat.st_mtime_ns, stat.st_mode & 0o777
+
+
+@pytest.fixture
+def spies(monkeypatch):
+    """Counts sign-ins and records which keys were sent to whoami (never printed)."""
+    seen = {"sign_in": 0, "whoami": []}
+    real = otel.whoami
+
+    def whoami(url, key):
+        seen["whoami"].append(key)
+        return real(url, key)
+
+    def sign_in(url, echo=print):
+        seen["sign_in"] += 1
+        return "sk_good"
+
+    monkeypatch.setattr(otel, "whoami", whoami)
+    monkeypatch.setattr(otel, "sign_in", sign_in)
+    return seen
+
+
+def test_enable_reuses_the_cli_key_for_this_host_without_a_browser(home, data, server, spies, capsys):
+    credentials = cli_credentials(home, {server.url: "sk_good", "https://other.example": "sk_other"})
+    before = fingerprint(credentials)
+    assert enable(server, capsys) == 0
+    captured = capsys.readouterr()
+    assert spies["sign_in"] == 0  # no browser, no second key
+    assert otel.CLI_KEY_NOTE in captured.out and "Configured: Claude Code exports usage and traces" in captured.out
+    assert "sk_good" not in captured.out + captured.err and "sk_other" not in captured.out + captured.err
+    assert (data / "otel-key").read_text().strip() == "sk_good"
+    assert "sk_good" not in json.dumps(settings(home))  # still via the headers helper, never settings.json
+    assert json.loads(run_helper(home).stdout) == {"Authorization": "Bearer sk_good"}
+    assert json.loads(otel.status_file().read_text()) == {"workspace": "acme", "key_source": "cli"}
+    assert [m for m, p, _ in server.calls if p.startswith("/v1/auth/") and m != "GET"] == []  # no exchange
+    assert fingerprint(credentials) == before  # the CLI's file was only read
+
+
+def test_status_line_says_the_key_comes_from_the_cli(home, data, server, spies, capsys, monkeypatch):
+    cli_credentials(home, {server.url: "sk_good"})
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    calls = len(server.calls)
+    message = _setting(monkeypatch, capsys, "true")
+    assert message == (f"forgebench · telemetry on → {server.url.removeprefix('http://')} · traces on · acme"
+                       " · key from forgebench CLI")
+    assert "sk_" not in message and "\n" not in message and len(server.calls) == calls
+
+
+def test_status_line_marks_the_cli_key_on_the_traces_off_warning_too(home, data, server, spies, capsys, monkeypatch):
+    cli_credentials(home, {server.url: "sk_good"})
+    assert enable(server, capsys, traces="off") == 0
+    capsys.readouterr()
+    message = _setting(monkeypatch, capsys, "true")
+    assert message.startswith("forgebench · warning: traces off, usage only → ")
+    assert " · acme · key from forgebench CLI; run /forgebench:telemetry off, then on" in message
+
+
+def test_a_signed_in_plugin_has_no_cli_mark(home, data, server, spies, capsys, monkeypatch):
+    assert enable(server, capsys) == 0  # no CLI credentials: the browser sign-in
+    capsys.readouterr()
+    assert spies["sign_in"] == 1
+    assert json.loads(otel.status_file().read_text()) == {"workspace": "acme"}
+    assert "key from forgebench CLI" not in _setting(monkeypatch, capsys, "true")
+
+
+def test_a_cli_key_for_another_host_is_ignored(home, data, server, spies, capsys):
+    credentials = cli_credentials(home, {"https://other.example": "sk_other", "http://127.0.0.1:1": "sk_far"})
+    before = fingerprint(credentials)
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1  # today's browser sign-in
+    assert "sk_other" not in spies["whoami"] and "sk_far" not in spies["whoami"]  # never sent here
+    assert "key_source" not in json.loads(otel.status_file().read_text())
+    assert fingerprint(credentials) == before
+
+
+def test_a_url_with_a_trailing_slash_is_not_the_same_host_entry(home, data, server, spies, capsys):
+    """Exactly this url: the CLI keys credentials.json by its base URL, and so does the match."""
+    cli_credentials(home, {server.url + "/": "sk_good"})
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1 and spies["whoami"] == ["sk_good"]  # only the sign-in's own check
+
+
+def test_a_rejected_cli_key_falls_back_to_the_browser_sign_in(home, data, server, spies, capsys):
+    credentials = cli_credentials(home, {server.url: "sk_stale"})  # the server answers 401
+    before = fingerprint(credentials)
+    assert enable(server, capsys) == 0
+    assert spies["whoami"][0] == "sk_stale" and spies["sign_in"] == 1
+    assert (data / "otel-key").read_text().strip() == "sk_good"  # the new sign-in's key, not the CLI's
+    assert "key_source" not in json.loads(otel.status_file().read_text())
+    assert fingerprint(credentials) == before  # the rejected key is the CLI's to deal with
+
+
+def test_a_cli_key_that_cannot_report_sessions_is_not_used(home, data, server, spies, capsys, monkeypatch):
+    """A telemetry-ingest or workspace-admin style key passes whoami but fails ``reporting_key_ok``."""
+    cli_credentials(home, {server.url: "sk_good"})
+    real = otel.whoami
+
+    def admin_only(url, key):
+        who = real(url, key)
+        return {**who, "scopes": ["telemetry:ingest"]} if who and key == "sk_good" and not spies["sign_in"] else who
+
+    monkeypatch.setattr(otel, "whoami", admin_only)
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1
+    assert "key_source" not in json.loads(otel.status_file().read_text())
+
+
+@pytest.mark.parametrize("problem", ["unreachable", "bad_json"])
+def test_an_unusable_cli_credential_falls_back_without_touching_the_file(home, data, server, spies, capsys,
+                                                                        monkeypatch, problem):
+    credentials = cli_credentials(home, {server.url: "sk_good"})
+    if problem == "bad_json":
+        credentials.write_text("{not json")
+    else:
+        real = otel.whoami
+
+        def unreachable(url, key):
+            if key == "sk_good" and not spies["sign_in"]:
+                raise otel.Refused(f"could not reach {url}: timed out")
+            return real(url, key)
+
+        monkeypatch.setattr(otel, "whoami", unreachable)
+    before = fingerprint(credentials)
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1
+    assert fingerprint(credentials) == before
+
+
+def test_the_cli_env_var_wins_over_the_credentials_file(home, data, server, spies, capsys, monkeypatch):
+    """The CLI's own order (`load_token`): FORGEBENCH_API_KEY, then credentials.json for the base URL."""
+    cli_credentials(home, {server.url: "sk_stale"})
+    monkeypatch.setenv("FORGEBENCH_API_KEY", " sk_good \n")
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 0
+    assert "sk_stale" not in spies["whoami"]  # the file entry was never consulted
+    assert (data / "otel-key").read_text().strip() == "sk_good"
+    assert json.loads(otel.status_file().read_text())["key_source"] == "cli"
+
+
+def test_a_rejected_env_key_is_not_replaced_by_the_file_entry(home, data, server, spies, capsys, monkeypatch):
+    """The env var is the CLI's key when set, so the CLI would fail with it too: sign in instead of
+    quietly using a different credential than the CLI does."""
+    cli_credentials(home, {server.url: "sk_good"})
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "sk_stale")
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1 and spies["whoami"][0] == "sk_stale"
+    assert "key_source" not in json.loads(otel.status_file().read_text())
+
+
+def test_the_plugins_own_valid_key_is_kept_over_the_cli_key(home, data, server, spies, capsys):
+    assert enable(server, capsys) == 0  # signs in: the plugin's own key
+    cli_credentials(home, {server.url: "sk_good"})
+    spies["whoami"].clear()
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1 and "key_source" not in json.loads(otel.status_file().read_text())
+
+
+def test_a_kept_cli_key_keeps_its_mark_when_enable_runs_again(home, data, server, spies, capsys):
+    credentials = cli_credentials(home, {server.url: "sk_good"})
+    assert enable(server, capsys) == 0
+    credentials.unlink()  # the CLI signed out: the plugin's copy is still its key
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 0
+    assert json.loads(otel.status_file().read_text())["key_source"] == "cli"
+
+
+def test_the_cli_key_copy_is_private_even_over_a_loose_file(home, data, server, spies, capsys):
+    cli_credentials(home, {server.url: "sk_good"})
+    data.mkdir(parents=True)
+    key_file = data / "otel-key"
+    key_file.write_text("sk_old\n")
+    key_file.chmod(0o644)
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 0 and key_file.read_text().strip() == "sk_good"
+    assert key_file.stat().st_mode & 0o777 == 0o600
+    assert (home / "state" / "credentials.json").stat().st_mode & 0o777 == 0o600  # untouched too
+
+
+def test_without_a_data_dir_the_cli_key_is_not_copied_into_settings(home, server, spies, capsys, monkeypatch):
+    """Without the headers helper the key would be a static header in settings.json, which reads as
+    the CLI's own setup (`forgebench setup --capture otel`); keep today's sign-in there."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.delenv("FORGEBENCH_PLUGIN_DATA", raising=False)
+    cli_credentials(home, {server.url: "sk_good"})
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 1 and spies["whoami"] == ["sk_good"]  # only the sign-in's own check
+
+
+def test_disable_never_touches_the_cli_credentials(home, data, server, spies, capsys):
+    credentials = cli_credentials(home, {server.url: "sk_good"})
+    before = fingerprint(credentials)
+    assert enable(server, capsys) == 0
+    assert (data / "otel-key").exists()
+    assert otel.main(["disable"]) == 0
+    assert not (data / "otel-key").exists() and not otel.status_file().exists()  # only the plugin's copy
+    assert fingerprint(credentials) == before
+    assert not [p for m, p, _ in server.calls if m != "GET" and p.startswith("/v1/auth/")]  # no rotation
+    assert spies["sign_in"] == 0
+
+
+@pytest.mark.parametrize("off", ["switch", "setting"])
+def test_telemetry_off_never_touches_the_cli_credentials(home, data, server, spies, capsys, monkeypatch, off):
+    credentials = cli_credentials(home, {server.url: "sk_good", "https://other.example": "sk_other"})
+    before = fingerprint(credentials)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    if off == "switch":
+        assert otel.main(["switch", "off"]) == 0
+    else:
+        assert "so it was removed" in _setting(monkeypatch, capsys, "false")
+    assert not (data / "otel-key").exists()
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings(home).get("env", {})
+    assert fingerprint(credentials) == before
+    assert json.loads(credentials.read_text()) == {server.url: "sk_good", "https://other.example": "sk_other"}
+
+
+def test_disable_leaves_the_cli_env_var_key_alone(home, data, server, spies, capsys, monkeypatch):
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "sk_good")
+    assert enable(server, capsys) == 0
+    assert otel.main(["disable"]) == 0
+    assert otel.os.environ["FORGEBENCH_API_KEY"] == "sk_good"
+    assert not (home / "state" / "credentials.json").exists()  # nothing was written for the CLI either
+
+
+def test_background_enable_tells_the_user_no_browser_was_needed(home, data, server, spies, capsys, monkeypatch):
+    cli_credentials(home, {server.url: "sk_good"})
+    assert _background(home, server, monkeypatch) == 0
+    capsys.readouterr()
+    assert otel.main(["announce"]) == 0
+    message = json.loads(capsys.readouterr().out)["systemMessage"]
+    assert "forgebench CLI sign-in" in message and "no browser needed" in message and "sk_" not in message
+
+
+def test_session_start_says_so_when_the_cli_sign_in_was_reused(home, capsys, monkeypatch):
+    class FakeProc:
+        def __init__(self, argv, stdout, **kwargs):
+            self.pid = os.getpid()
+            stdout.write(otel.CLI_KEY_NOTE + "\n" + otel.CONFIGURED + " usage and traces to https://fb.example as a@b.c.\n")
+            stdout.flush()
+
+    monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
+    assert _setting(monkeypatch, capsys, "true") == (
+        "forgebench: Telemetry is on with your forgebench CLI sign-in; it starts with your next Claude Code session.")
+
+
+def test_off_then_on_copies_the_cli_key_again(home, data, server, spies, capsys):
+    cli_credentials(home, {server.url: "sk_good"})
+    assert enable(server, capsys) == 0
+    assert otel.main(["switch", "off"]) == 0
+    assert not (data / "otel-key").exists()
+    otel.save_telemetry_setting(True)  # what `switch on` saves before it starts the enable
+    assert enable(server, capsys) == 0
+    assert spies["sign_in"] == 0 and (data / "otel-key").read_text().strip() == "sk_good"
+    assert json.loads(otel.status_file().read_text())["key_source"] == "cli"
