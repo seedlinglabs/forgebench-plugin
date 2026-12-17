@@ -359,13 +359,6 @@ def telemetry_switched_off(settings: dict) -> bool:
     return saved_telemetry(settings) is False
 
 
-def plugin_only_flags(env: dict) -> bool:
-    """Traces or prompt content: the CLI writes neither (traces ``none``, prompts and details
-    ``false``), so on a CLI-keyed exporter only a plugin added them."""
-    return (TRACE_BETA_KEY in env or env.get("OTEL_TRACES_EXPORTER") == "otlp"
-            or any(env.get(k) == "1" for k in CONTENT_ON))
-
-
 @contextlib.contextmanager
 def settings_lock():
     """Serialises enable's last check and write with `switch off` saving the setting, so neither
@@ -1146,8 +1139,8 @@ def cmd_setting(args) -> int:
     helper, or a static header an older plugin (0.3.1) wrote, which an upgrade leaves behind with
     the setting showing off. An exporter `forgebench setup --capture otel` wrote (a static header
     with the CLI's own key) is not the setting's to remove: the option is off until the user opts
-    in, so it would delete the CLI's setup. Only traces and prompt content an older plugin added
-    to it are taken off, back to the CLI's usage-only shape.
+    in, so it would delete the CLI's setup. Its traces and prompt content are the CLI's too
+    (`forgebench setup --traces on` writes them), so they are left as they are.
     On and nothing is set, or the plugin's key is gone (reinstalled): start the browser sign-in
     in the background and show its link.
     Never fails the session: any problem is reported as a message and exit 0."""
@@ -1175,13 +1168,6 @@ def cmd_setting(args) -> int:
             with contextlib.redirect_stdout(io.StringIO()):
                 cmd_disable(args)
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
-        elif not on and static and plugin_only_flags(env) and owned(env):
-            import io
-            with contextlib.redirect_stdout(io.StringIO()):
-                cmd_traces(argparse.Namespace(state="off", confirm=None))
-            message = ("forgebench: Telemetry is off in the plugin settings, so the traces and prompt content an "
-                       "older plugin version added to the forgebench CLI's export were removed; the CLI's usage "
-                       "export continues. Restart Claude Code to apply.")
         elif on and (status == "absent" or (mine and not current_key(settings))):
             message = start_background_sign_in()
     except Refused as exc:
