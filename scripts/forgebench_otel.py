@@ -89,11 +89,11 @@ HELPER_SETTING = "otelHeadersHelper"
 HELPER_SOURCE = Path(__file__).resolve().parent / "forgebench_otel_headers.py"
 HELPER_CONFIG = "otel-helper.json"
 KEY_FILE = "otel-key"
+STATUS_FILE = "otel-status.json"  # what the session-start status line names; no secrets
 DATA_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # hooks; the command passes --data
 CONFIGURED = "Configured: Claude Code exports"
 PLAN_TTL = 15 * 60
 LOGIN_TIMEOUT = 300
-SHORT_LINK_LABEL = "Short link (this machine's browser only):"
 BROWSER_OPENED = "Browser: opened the sign-in page."
 BROWSER_NOT_OPENED = "Browser: none could be opened here; open the link yourself."
 DEVICE_LABEL_SUFFIX = "-claude-plugin"  # a key of its own: never rotates the CLI's
@@ -537,12 +537,6 @@ def sign_in(url: str, echo=print) -> str:
 
         def do_GET(self):  # noqa: N802 - http.server API
             parts = urllib.parse.urlsplit(self.path)
-            if parts.path == "/" and result.get("login"):  # the short link: on to the IdP
-                self.send_response(302)
-                self.send_header("Location", result["login"])
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                return
             if parts.path != "/callback":
                 self.send_error(404)
                 return
@@ -580,8 +574,6 @@ def sign_in(url: str, echo=print) -> str:
     try:
         params = {"redirect": f"http://127.0.0.1:{server.server_address[1]}/callback", "cli_challenge": challenge}
         login = f"{url}/v1/auth/oidc/login?{urllib.parse.urlencode(params)}"
-        result["login"] = login
-        echo(f"{SHORT_LINK_LABEL} http://127.0.0.1:{server.server_address[1]}/")
         echo(f"Opening your browser to sign in to Forgebench and choose a workspace:\n  {login}")
         echo("If the browser cannot reach this machine (SSH, a container or a remote dev box), it ends on a\n"
              f"'can't connect' page at http://127.0.0.1:{server.server_address[1]}/callback?... Copy that whole\n"
@@ -860,6 +852,8 @@ def cmd_enable(args) -> int:
         raise
     ack(url, key, revision, mode, device, "applied")
     plan_file().unlink(missing_ok=True)
+    with contextlib.suppress(OSError):  # only the status line reads it: never fail a finished enable
+        write_json(status_file(), {"workspace": who.get("slug") or None})
     print(f"{CONFIGURED} usage{' and traces' if traces else ''} to {url} as {who.get('email')}.")
     print("Restart Claude Code, send one prompt, then run `status` to see whether Forgebench received it.")
     return 0
@@ -908,6 +902,7 @@ def cmd_disable(args) -> int:
         new_settings.pop(HELPER_SETTING)
     write_json(path, new_settings)
     record(None)
+    status_file().unlink(missing_ok=True)
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
             current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
@@ -1027,20 +1022,22 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     opened = BROWSER_OPENED in text and not running  # a sign-in already waiting opened its tab earlier
     if not link:
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
-    short = next((line.split()[-1] for line in text.splitlines() if line.startswith(SHORT_LINK_LABEL)), None)
-    return sign_in_card(link, short, opened, script)
+    return sign_in_card(link, opened)
 
 
-def sign_in_card(link: str, short: str | None, opened: bool, script: Path) -> str:
+def sign_in_card(link: str, opened: bool) -> str:
     """The sign-in message as a small card: rules, a title, numbered steps, one link per line
-    (so terminals make it clickable), no emoji."""
+    (so terminals make it clickable), no emoji. The link is the https sign-in page on the
+    Forgebench host; the loopback listener is only its redirect target and is never shown."""
     rule = "─" * 64
     lines = ["", rule, "  forgebench  ·  Turn on Claude Code telemetry", rule]
     if opened:
         lines += ["  A sign-in tab has opened in your browser.",
                   "  Sign in there and choose your workspace.",
                   "",
-                  "  No tab?  " + (short or link)]
+                  "  No tab? Open this link:",
+                  "",
+                  "     " + link]
     else:
         lines += ["  1  Open this link and sign in:",
                   "",
@@ -1131,6 +1128,53 @@ def cmd_announce(args) -> int:
     return 0
 
 
+def status_file() -> Path:
+    return state_dir() / STATUS_FILE
+
+
+def _host(endpoint: object) -> str:
+    """Host (and port) of the exporter endpoint only: never its path, query or credentials."""
+    try:
+        parts = urllib.parse.urlsplit(endpoint if isinstance(endpoint, str) else "")
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "an unreadable endpoint"
+    return (f"{host}:{port}" if port else host) if host else "an unreadable endpoint"
+
+
+def status_line(settings: dict, on: bool) -> str | None:
+    """The one line SessionStart shows when nothing needs doing: what Claude Code exports and
+    where, from local files only (no network on session start), and never a header or key.
+    None when there is nothing to say (the setting is off and nothing exports)."""
+    env = env_of(settings)
+    status = exporter_status(env)
+    if on and managed_telemetry():
+        return ("forgebench · warning: telemetry not set up by Forgebench: your organisation's managed "
+                "settings configure Claude Code telemetry and take precedence")
+    if status == "other":
+        return (f"forgebench · warning: telemetry not sent to Forgebench: Claude Code exports to "
+                f"{_host(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; remove that exporter to use Forgebench") if on else None
+    if status != "ours":
+        return None
+    host = _host(env.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    if not current_key(settings):
+        return None if not on else (f"forgebench · warning: telemetry to {host} has no reporting key, so nothing is sent; "
+                "run /forgebench:telemetry off, then on")
+    try:
+        workspace = read_json(status_file()).get("workspace")
+    except Refused:
+        workspace = None
+    suffix = f" · {workspace}" if isinstance(workspace, str) and workspace else ""
+    traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    if not on:  # the forgebench CLI's own setup (the hook leaves it alone): report it, no advice
+        return (f"forgebench · telemetry on → {host} · traces {'on' if traces else 'off'}{suffix}"
+                " (set up by the forgebench CLI)")
+    if traces:
+        return f"forgebench · telemetry on → {host} · traces on{suffix}"
+    return (f"forgebench · warning: traces off, usage only → {host}{suffix}; "
+            "run /forgebench:telemetry off, then on, to send traces")
+
+
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
@@ -1143,6 +1187,7 @@ def cmd_setting(args) -> int:
     (`forgebench setup --traces on` writes them), so they are left as they are.
     On and nothing is set, or the plugin's key is gone (reinstalled): start the browser sign-in
     in the background and show its link.
+    Otherwise: one status line (``status_line``) when something exports, from local files only.
     Never fails the session: any problem is reported as a message and exit 0."""
     value = launcher.option("telemetry")
     on = (value or "false").strip().lower() in launcher.SYNC_ON  # opt-in: unset or unreadable is off
@@ -1170,6 +1215,8 @@ def cmd_setting(args) -> int:
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
         elif on and (status == "absent" or (mine and not current_key(settings))):
             message = start_background_sign_in()
+        else:
+            message = status_line(settings, on)
     except Refused as exc:
         message = f"forgebench: the Telemetry setting was not applied: {exc}"
     except Exception:  # noqa: BLE001 - a hook must never break the session

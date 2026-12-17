@@ -89,7 +89,7 @@ class FakeServer:
                 if self.headers.get("Authorization") != "Bearer sk_good":
                     return self._send(401, {})
                 if self.path.startswith("/v1/auth/whoami"):
-                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"]})
+                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"], "slug": "acme"})
                 if self.path.startswith("/v1/sessions/capture-policy"):
                     return self._send(200, {"revision": fake.revision,
                                             "effective": {"mode": fake.mode, "revision": fake.revision}})
@@ -222,7 +222,10 @@ def test_setting_off_leaves_a_cli_static_exporter_alone(home, server, capsys, mo
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
     monkeypatch.setattr(otel.launcher, "managed_settings_paths", lambda: [])
     assert otel.main(["setting"]) == 0
-    assert _setting(monkeypatch, capsys, "false") is None
+    capsys.readouterr()
+    host = server.url.removeprefix("http://")
+    assert _setting(monkeypatch, capsys, "false") == (
+        f"forgebench · telemetry on → {host} · traces off · acme (set up by the forgebench CLI)")
     assert settings(home) == before
 
 
@@ -269,7 +272,7 @@ def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
     message = _setting(monkeypatch, capsys, "true")
     assert "A sign-in tab has opened in your browser" in message
-    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # fallback link (no short link logged)
+    assert "https://fb.example/v1/auth/oidc/login?redirect=x" in message  # the https sign-in link is the fallback
     assert "finish-sign-in" not in message
 
 
@@ -356,14 +359,69 @@ def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server,
     env = settings(home)["env"]
     assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == server.url + "/v1/telemetry/otlp"
     assert env["OTEL_LOG_USER_PROMPTS"] == "1"  # traces on
+    # traces are on by default when the plugin turns telemetry on, not only usage
+    assert env["OTEL_TRACES_EXPORTER"] == "otlp" and env["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] == "1"
     assert not otel.signin_state_file().exists()
 
 
-def test_setting_on_when_already_set_up_is_quiet(home, server, capsys, monkeypatch):
+def test_setting_on_when_already_set_up_shows_one_status_line(home, data, server, capsys, monkeypatch):
+    """Set up: no sign-in, one line naming the host, traces and workspace (whoami's slug, saved
+    at enable). Local files only: SessionStart makes no network call for it."""
     assert enable(server, capsys) == 0
     capsys.readouterr()
-    assert _setting(monkeypatch, capsys, "true") is None
+    calls = len(server.calls)
+    message = _setting(monkeypatch, capsys, "true")
+    assert message == f"forgebench · telemetry on → {server.url.removeprefix('http://')} · traces on · acme"
+    assert "\n" not in message and "sk_" not in message and "Bearer" not in message
+    assert len(server.calls) == calls  # no network on the hot path
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" in settings(home)["env"]
+
+
+def test_status_line_names_only_the_host_never_the_path_or_credentials(home, monkeypatch, capsys):
+    env = otel.apply_env({}, "https://user:pw@api.staging.forgebench.ai", "sk_secret", None, "d", True)
+    write_settings(home, {"env": env})
+    otel.write_json(otel.status_file(), {"workspace": "acme"})
+    message = _setting(monkeypatch, capsys, "true")
+    assert message == "forgebench · telemetry on → api.staging.forgebench.ai · traces on · acme"
+    assert "sk_secret" not in message and "pw" not in message and "/v1/telemetry" not in message
+
+
+def test_status_line_without_a_saved_workspace_leaves_it_out(home, monkeypatch, capsys):
+    write_settings(home, {"env": otel.apply_env({}, "https://fb.example", "sk_x", None, "d", True)})
+    assert _setting(monkeypatch, capsys, "true") == "forgebench · telemetry on → fb.example · traces on"
+
+
+def test_status_line_warns_when_traces_are_off(home, server, capsys, monkeypatch):
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    assert enable(server, capsys, traces="off") == 0
+    capsys.readouterr()
+    message = _setting(monkeypatch, capsys, "true")
+    assert message.startswith("forgebench · warning: traces off, usage only → ")
+    assert "/forgebench:telemetry off, then on" in message and "\n" not in message
+
+
+def test_status_line_warns_when_another_exporter_is_set(home, capsys, monkeypatch):
+    write_settings(home, {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://other.example/otlp?token=abc"}})
+    message = _setting(monkeypatch, capsys, "true")
+    assert message == ("forgebench · warning: telemetry not sent to Forgebench: Claude Code exports to "
+                       "other.example; remove that exporter to use Forgebench")
+
+
+def test_status_line_warns_when_managed_settings_own_telemetry(home, capsys, monkeypatch):
+    write_settings(home, {"env": otel.apply_env({}, "https://fb.example", "sk_x", None, "d", True)})
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir(parents=True)
+    managed.write_text(json.dumps({"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://corp.example"}}))
+    message = _setting(monkeypatch, capsys, "true")
+    assert message.startswith("forgebench · warning: telemetry not set up by Forgebench: your organisation's managed")
+    assert str(managed) not in message
+
+
+def test_disable_forgets_the_saved_workspace(home, server, capsys):
+    assert enable(server, capsys) == 0
+    assert json.loads(otel.status_file().read_text()) == {"workspace": "acme"}
+    assert otel.main(["disable"]) == 0
+    assert not otel.status_file().exists()
 
 
 def test_setting_leaves_another_exporter_alone(home, capsys, monkeypatch):
@@ -684,14 +742,13 @@ def test_finish_sign_in_without_a_waiting_setup_says_so(capsys):
     assert "no sign-in is waiting" in capsys.readouterr().err
 
 
-def test_short_link_redirects_to_the_sign_in_page(monkeypatch):
+def test_sign_in_shows_the_https_sign_in_link_not_a_loopback_one(monkeypatch):
+    """The loopback listener is only the OAuth redirect target: its root is not a page to open
+    (404, no redirect), and the link printed first is the https sign-in page on the host."""
+    import urllib.error
     import urllib.request
 
     seen = {}
-
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
 
     def browser(login_url):
         redirect = urllib.parse.parse_qs(urllib.parse.urlsplit(login_url).query)["redirect"][0]
@@ -699,23 +756,33 @@ def test_short_link_redirects_to_the_sign_in_page(monkeypatch):
 
         def visit():
             try:
-                urllib.request.build_opener(NoRedirect).open(root, timeout=5)
+                urllib.request.urlopen(root, timeout=5)
             except urllib.error.HTTPError as exc:
-                seen["status"], seen["location"] = exc.code, exc.headers["Location"]
+                seen["status"] = exc.code
             urllib.request.urlopen(f"{redirect}?code=abc", timeout=5).read()
         seen["thread"] = threading.Thread(target=visit, daemon=True)
         seen["thread"].start()
         seen["login"] = login_url
         return True
 
-    import urllib.error
     monkeypatch.setattr(otel.webbrowser, "open", browser)
     monkeypatch.setattr(otel, "http", lambda *a, **k: {"api_key": "sk_good"})
     lines = []
     assert otel.sign_in("https://fb.example", echo=lines.append) == "sk_good"
     seen["thread"].join(5)
-    assert seen["status"] == 302 and seen["location"] == seen["login"]
-    assert any(line.startswith(otel.SHORT_LINK_LABEL) for line in lines)
+    assert seen["status"] == 404
+    assert seen["login"].startswith("https://fb.example/v1/auth/oidc/login?")
+    assert lines[0].split()[-1] == seen["login"]
+    assert not hasattr(otel, "SHORT_LINK_LABEL")
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_sign_in_card_shows_no_loopback_address(opened):
+    link = ("https://api.staging.forgebench.ai/v1/auth/oidc/login?"
+            + urllib.parse.urlencode({"redirect": "http://127.0.0.1:53265/callback", "cli_challenge": "c" * 43}))
+    card = otel.sign_in_card(link, opened)
+    assert "http://127.0.0.1" not in card
+    assert any(line.strip() == link for line in card.splitlines())  # on its own line: clickable
 
 
 def test_compiled_python_is_not_tracked():
@@ -1053,7 +1120,7 @@ def test_setting_off_keeps_the_traces_the_cli_setup_wrote(home, server, capsys, 
     otel.record(env)
     (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
     for _ in range(2):
-        assert _setting(monkeypatch, capsys, "false") is None
+        assert _setting(monkeypatch, capsys, "false").endswith("traces on (set up by the forgebench CLI)")
         assert settings(home) == {"env": env}
         assert settings(home)["env"]["OTEL_TRACES_EXPORTER"] == "otlp"
         assert settings(home)["env"]["OTEL_LOG_USER_PROMPTS"] == "1"
@@ -1110,7 +1177,7 @@ def test_setting_off_removes_the_static_exporter_an_older_plugin_wrote(home, ser
 def test_setting_on_keeps_the_static_exporter_an_older_plugin_wrote(home, server, capsys, monkeypatch):
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     env = _legacy_exporter(home, server)
-    assert _setting(monkeypatch, capsys, "true") is None
+    assert _setting(monkeypatch, capsys, "true").startswith("forgebench · telemetry on → ")
     assert settings(home)["env"] == env
 
 
