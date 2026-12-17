@@ -1266,6 +1266,10 @@ def cmd_finish_sign_in(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    # Copilot's Claude hook adapter omits the declared arguments.
+    if not argv and os.environ.get("COPILOT_HOOK_DIR"):
+        return 0
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # each line reaches Claude Code as it is printed
     parser = argparse.ArgumentParser(prog="forgebench_otel.py", description=__doc__.split("\n\n")[0])

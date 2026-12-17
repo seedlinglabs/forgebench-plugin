@@ -38,6 +38,23 @@ def _load():
 
 
 otel = _load()
+
+
+def test_copilot_hook_without_arguments_is_quiet(monkeypatch, capsys):
+    monkeypatch.setenv("COPILOT_HOOK_DIR", "/copilot/hooks")
+    assert otel.main([]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
+def test_command_line_without_arguments_reports_error(monkeypatch, capsys):
+    monkeypatch.delenv("COPILOT_HOOK_DIR", raising=False)
+    with pytest.raises(SystemExit) as error:
+        otel.main([])
+    assert error.value.code == 2
+    assert "arguments are required" in capsys.readouterr().err
+
+
 BASE_ENV = {"OTEL_RESOURCE_ATTRIBUTES": "team=pay", "FOO": "1"}
 CLI_DIGEST_TRACES_ON = "6ceca9914ce09e58326c43a4ee67cf7d42e85d85e68700b97f105bfba1a064ee"
 CLI_DIGEST_TRACES_OFF = "d4135cc42eff24a7d898d0a5b4e37c7d533df81b95e32d2119409c1c81360532"
