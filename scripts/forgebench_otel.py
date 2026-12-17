@@ -97,6 +97,11 @@ LOGIN_TIMEOUT = 300
 BROWSER_OPENED = "Browser: opened the sign-in page."
 BROWSER_NOT_OPENED = "Browser: none could be opened here; open the link yourself."
 DEVICE_LABEL_SUFFIX = "-claude-plugin"  # a key of its own: never rotates the CLI's
+CLI_ENV_KEY = "FORGEBENCH_API_KEY"  # the CLI's own override, read before its credentials file
+KEY_SOURCE = "key_source"  # in the status file: "cli" when the reporting key is the CLI's sign-in
+FROM_CLI = "cli"
+KEY_FROM_CLI = " · key from forgebench CLI"  # the status line's mark
+CLI_KEY_NOTE = "Key: reusing the forgebench CLI's sign-in for this host; no browser needed."
 FIELDS_SENT = (
     "Usage (always): model requests, token counts, cost estimate, durations, session id,"
     " your email, this device's id.",
@@ -331,12 +336,41 @@ def cli_key(key: str) -> bool:
     `forgebench setup --capture otel` writes as a static header. The plugin signs in under its own
     device label, so a static header with any other key was written by an older plugin (0.3.1,
     before the headers helper)."""
-    if key == os.environ.get("FORGEBENCH_API_KEY", "").strip():
+    if key == os.environ.get(CLI_ENV_KEY, "").strip():
         return True
     try:
         return key in read_json(state_dir() / "credentials.json").values()
     except Refused:
         return True  # unreadable: assume the CLI's and leave it alone
+
+
+def cli_credential(url: str) -> str | None:
+    """The key the forgebench CLI itself would use for exactly ``url``, as its ``load_token`` does:
+    ``FORGEBENCH_API_KEY`` when set, else the ``credentials.json`` entry for this base URL (a key
+    stored for another host is never offered here). A missing or unreadable file is None. The key
+    is only read: nothing here writes, rotates or deletes the CLI's credentials."""
+    from_env = os.environ.get(CLI_ENV_KEY, "").strip()
+    if from_env:
+        return from_env
+    try:
+        stored = read_json(state_dir() / "credentials.json").get(url)
+    except Refused:
+        return None
+    return stored.strip() or None if isinstance(stored, str) else None
+
+
+def cli_reporting_key(url: str) -> tuple[str, dict] | None:
+    """``(key, whoami)`` when the CLI is signed in to ``url`` with a key that can report this
+    developer's own sessions (``reporting_key_ok``); None when there is no CLI key for this host,
+    the host rejects it, or it cannot be checked, so the caller signs in as before."""
+    key = cli_credential(url)
+    if not key:
+        return None
+    try:
+        who = whoami(url, key)
+    except Refused:
+        return None
+    return (key, who) if reporting_key_ok(who) else None
 
 
 def saved_telemetry(settings: dict) -> bool | None:
@@ -813,11 +847,21 @@ def cmd_enable(args) -> int:
         except OSError:
             key = None
     who = whoami(url, key) if key else None
+    from_cli = reporting_key_ok(who) and key_source() == FROM_CLI  # a kept key keeps its origin
     if not reporting_key_ok(who):
-        key = sign_in(url)
-        who = whoami(url, key)
-        if not reporting_key_ok(who):
-            raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
+        # The CLI may already be signed in to this host: reuse that key instead of a second browser
+        # sign-in. The copy goes to the plugin's data folder, so it needs helper mode (a static
+        # header in settings.json would pass for the CLI's own setup).
+        reused = cli_reporting_key(url) if helper else None
+        if reused:
+            (key, who), from_cli = reused, True
+            print(CLI_KEY_NOTE)
+        else:
+            from_cli = False
+            key = sign_in(url)
+            who = whoami(url, key)
+            if not reporting_key_ok(who):
+                raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
     settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
     device = device_id()
     previous = None
@@ -853,7 +897,7 @@ def cmd_enable(args) -> int:
     ack(url, key, revision, mode, device, "applied")
     plan_file().unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # only the status line reads it: never fail a finished enable
-        write_json(status_file(), {"workspace": who.get("slug") or None})
+        write_json(status_file(), {"workspace": who.get("slug") or None, **({KEY_SOURCE: FROM_CLI} if from_cli else {})})
     print(f"{CONFIGURED} usage{' and traces' if traces else ''} to {url} as {who.get('email')}.")
     print("Restart Claude Code, send one prompt, then run `status` to see whether Forgebench received it.")
     return 0
@@ -1016,6 +1060,8 @@ def start_background_sign_in(wait: float = 5.0) -> str:
         link = next((w for w in text.split() if "/v1/auth/oidc/login?" in w), None)
         if link and (BROWSER_OPENED in text or BROWSER_NOT_OPENED in text):
             break
+        if CONFIGURED in text and CLI_KEY_NOTE in text:  # the CLI's sign-in was reused
+            return "forgebench: Telemetry is on with your forgebench CLI sign-in; it starts with your next Claude Code session."
         if CONFIGURED in text:  # a saved sign-in was still valid: no browser needed
             return "forgebench: Telemetry is on again with your saved sign-in; it starts with your next Claude Code session."
         time.sleep(0.1)
@@ -1057,6 +1103,10 @@ SIGNED_IN = ("forgebench: sign-in complete. Telemetry is set up and starts with 
              "session: type /exit, then run claude again.")
 
 
+SIGNED_IN_CLI = ("forgebench: telemetry is set up with your forgebench CLI sign-in (no browser needed) and "
+                 "starts with your next Claude Code session: type /exit, then run claude again.")
+
+
 def signin_result_file() -> Path:
     return state_dir() / "otel-signin-result.json"
 
@@ -1072,7 +1122,7 @@ def cmd_background_enable(args) -> int:
         save_plan(code)
         status = cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
         if status == 0:
-            result = {"ok": True, "message": SIGNED_IN}
+            result = {"ok": True, "message": SIGNED_IN_CLI if key_source() == FROM_CLI else SIGNED_IN}
         return status
     except Refused as exc:
         retry = "" if isinstance(exc, StayedOff) else " Run /forgebench:telemetry on to try again."
@@ -1132,6 +1182,15 @@ def status_file() -> Path:
     return state_dir() / STATUS_FILE
 
 
+def key_source() -> str | None:
+    """``"cli"`` when the plugin's reporting key is a copy of the forgebench CLI's sign-in."""
+    try:
+        value = read_json(status_file()).get(KEY_SOURCE)
+    except Refused:
+        return None
+    return value if isinstance(value, str) else None
+
+
 def _host(endpoint: object) -> str:
     """Host (and port) of the exporter endpoint only: never its path, query or credentials."""
     try:
@@ -1169,6 +1228,8 @@ def status_line(settings: dict, on: bool) -> str | None:
     if not on:  # the forgebench CLI's own setup (the hook leaves it alone): report it, no advice
         return (f"forgebench · telemetry on → {host} · traces {'on' if traces else 'off'}{suffix}"
                 " (set up by the forgebench CLI)")
+    if on and key_source() == FROM_CLI:
+        suffix += KEY_FROM_CLI
     if traces:
         return f"forgebench · telemetry on → {host} · traces on{suffix}"
     return (f"forgebench · warning: traces off, usage only → {host}{suffix}; "
