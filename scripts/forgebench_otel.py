@@ -514,7 +514,14 @@ def record(env: dict | None) -> None:
 
 
 def _context() -> ssl.SSLContext:
-    return ssl.create_default_context()
+    """The CLI's rule: the OS trust store plus FORGEBENCH_CA_BUNDLE. Verification stays on."""
+    vendor = Path(__file__).resolve().parent / "_vendor"  # truststore/ and the scanner's ssl_context
+    for entry in (vendor, vendor / "agent_harness_explorer"):
+        if str(entry) not in sys.path:
+            sys.path.append(str(entry))
+    from mcp_discovery_common import ssl_context
+
+    return ssl_context()
 
 
 def http(url: str, method: str = "GET", body: dict | None = None, token: str | None = None,

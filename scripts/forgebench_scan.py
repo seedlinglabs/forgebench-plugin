@@ -89,6 +89,7 @@ VENDORED_FILES = (
     "inspect_java_mcp_source.py",
 )
 sys.path.insert(0, str(VENDOR_DIR))
+sys.path.append(str(VENDOR_DIR.parent))  # truststore, so ssl_context() reads the OS trust store
 
 import inspect_java_mcp_source as java_scan  # noqa: E402
 import inspect_mcp_configs as config_scan  # noqa: E402
@@ -682,7 +683,7 @@ def upload(url: str, ticket: str, body: bytes) -> tuple[int, dict[str, Any]]:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT_S) as resp:  # noqa: S310 - URL checked above
+        with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT_S, context=common.ssl_context()) as resp:  # noqa: S310
             return resp.status, _json(resp.read())
     except urllib.error.HTTPError as exc:
         return exc.code, _json(exc.read())
