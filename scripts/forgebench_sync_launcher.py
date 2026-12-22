@@ -28,6 +28,12 @@ descendant of the hook). This process forks and returns at once; the
 grandchild reads the hook payload from stdin, then runs the CLI with it on
 stdin, detached from the hook's stdout and stderr.
 
+A workspace with its own deployment has two addresses (FB-2191): sign-in stays on the
+control plane (``forgebench_url``) and uploads go to the data plane (the ``data_plane_url``
+option, the administrator's pin, ``FORGEBENCH_DATA_PLANE_URL`` or the CLI's saved profile).
+A CLI that knows about planes gets the control URL and applies those rules itself; an older
+one sends everything to ``--url``, so it gets the data plane's, or is not started.
+
 It never fails the hook: whatever goes wrong (CLI missing, bad arguments) the
 exit status is 0 and nothing is printed. The ``--url`` value loses a trailing
 slash, and plain ``http://`` is refused unless the host is loopback. POSIX only: without ``os.fork`` and
@@ -289,6 +295,66 @@ def with_url(args: list[str], env_mcp_url: str = "") -> list[str] | None:
     return checked
 
 
+def url_argument(args: list[str]) -> tuple[int, str, str] | None:
+    """``(index, prefix, url)`` of the last ``--url`` value, as argparse reads it."""
+    found = None
+    for index, arg in enumerate(args):
+        flag = url_flag(arg)
+        if flag and flag[1] is not None:
+            found = (index, f"{flag[0]}=", flag[1])
+        elif flag and index + 1 < len(args):
+            found = (index + 1, "", args[index + 1])
+    return found
+
+
+def knows_planes(executable: str) -> bool:
+    try:
+        shown = subprocess.run([executable, "sync", "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=60, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"--data-plane-url" in shown
+
+
+def route(args: list[str], executable: str) -> tuple[list[str], dict | None] | None:
+    """``(args, environment)`` for the CLI, or None to send nothing. Without a plane both are
+    what they were, and the CLI is not asked anything."""
+    found = url_argument(args)
+    if found is None:
+        return args, None
+    import forgebench_otel_headers as rules  # same directory; only a sync that runs needs it
+
+    index, prefix, url = found
+    paths = managed_settings_paths()
+    control = rules.control_of(url, paths)
+    plane = option(rules.PLANE_OPTION)
+    if not (plane or rules.pin(paths)[1] or os.environ.get(rules.PLANE_ENV, "").strip()
+            or rules.state_of(rules.profile(control)) not in (None, "none")):
+        return args, None
+    args = list(args)
+    if knows_planes(executable):
+        args[index] = prefix + control
+        return args, {**os.environ, rules.PLANE_ENV: plane} if plane else None
+    # An older CLI cannot tell whose workspace an exported key belongs to.
+    if os.environ.get("FORGEBENCH_API_KEY", "").strip():
+        return None
+    try:
+        target, _ = rules.destination(control, plane, paths)
+    except rules.Held:
+        return None
+    args[index] = prefix + target
+    return args, None
+
+
+def with_pinned_control(url: str) -> str:
+    """The administrator's control URL, when a plane is pinned and ``url`` is only the default."""
+    if not (is_unset(url) or unquote(url).rstrip("/") == PRODUCTION_URL):
+        return url
+    import forgebench_otel_headers as rules
+
+    return rules.pin(managed_settings_paths())[0] or url
+
+
 def can_detach() -> bool:
     return hasattr(os, "fork") and hasattr(os, "setsid")
 
@@ -304,6 +370,8 @@ def main(argv: list[str]) -> int:
         sync, cli, url = option("sync"), option("forgebench_cli_path"), option("forgebench_url")
         if None in (sync, cli, url):
             return 0  # manifest missing or corrupt: never guess (a broken dev edition must not hit prod)
+        if sync_enabled(sync):
+            url = with_pinned_control(url)
         rest = [*argv, "--url", url]
     elif len(argv) >= 2:
         sync, cli, *rest = argv  # legacy positional form: <sync> <cli> sync ...
@@ -325,9 +393,12 @@ def main(argv: list[str]) -> int:
     try:
         payload = read_payload()
         executable = resolve(cli)
-        if executable is not None:
+        routed = route(rest, executable) if executable is not None else None
+        if routed is not None:
+            rest, environment = routed
             subprocess.run(
                 [executable, *rest],
+                env=environment,
                 input=payload,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

@@ -69,6 +69,7 @@ class FakeServer:
         self.revision = 1
         self.override = override
         self.spans: str | None | bool = False  # False: an older server without the field
+        self.who: dict = {}  # extra whoami fields: tenant_id, data_plane, own_data_plane
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,7 +90,8 @@ class FakeServer:
                 if self.headers.get("Authorization") != "Bearer sk_good":
                     return self._send(401, {})
                 if self.path.startswith("/v1/auth/whoami"):
-                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"], "slug": "acme"})
+                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"], "slug": "acme",
+                                            **fake.who})
                 if self.path.startswith("/v1/sessions/capture-policy"):
                     return self._send(200, {"revision": fake.revision,
                                             "effective": {"mode": fake.mode, "revision": fake.revision}})

@@ -436,7 +436,8 @@ def test_empty_url_in_a_staged_dev_edition_uses_the_dev_url_not_prod(fake_cli, t
     defaults = _json(".claude-plugin/defaults.json")
     defaults["forgebench_url"] = "https://api.dev.forgebench.ai"
     (plugin / ".claude-plugin/defaults.json").write_text(json.dumps(defaults))
-    (plugin / "scripts/forgebench_sync_launcher.py").write_text(LAUNCHER.read_text())
+    for name in ("forgebench_sync_launcher.py", "forgebench_otel_headers.py"):  # it imports the address rules
+        (plugin / "scripts" / name).write_text((LAUNCHER.parent / name).read_text())
     monkeypatch.setattr(sys.modules[__name__], "LAUNCHER", plugin / "scripts/forgebench_sync_launcher.py")
     _run_launcher(fake_cli.as_posix(), url="")
     assert _wait_for(tmp_path / "started", 5)
@@ -644,7 +645,8 @@ def _dev_edition(tmp_path: Path, manifest: str | None) -> Path:
     plugin = tmp_path / "edition"
     (plugin / ".claude-plugin").mkdir(parents=True)
     (plugin / "scripts").mkdir()
-    (plugin / "scripts/forgebench_sync_launcher.py").write_text(LAUNCHER.read_text())
+    for name in ("forgebench_sync_launcher.py", "forgebench_otel_headers.py"):  # it imports the address rules
+        (plugin / "scripts" / name).write_text((LAUNCHER.parent / name).read_text())
     if manifest is not None:
         (plugin / ".claude-plugin/plugin.json").write_text(manifest)
     return plugin / "scripts/forgebench_sync_launcher.py"

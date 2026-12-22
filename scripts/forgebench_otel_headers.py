@@ -10,20 +10,26 @@ exporter's HTTP headers. It prints the reporting key only while the plugin may e
 - the user settings do not disable the plugin (``enabledPlugins["forgebench@…"]: false``),
 - the plugin's Telemetry option is not switched off there.
 
+A workspace with its own deployment has two addresses (FB-2191): while the exporter does not
+point where the workspace's data goes, it prints no key and exits 1 without removing anything.
+
 Otherwise it removes forgebench's exporter from the user settings (so the next session starts
 without it), drops the ownership record, and exits 1. Claude Code sends nothing while a headers
 helper fails, and shows the failure once, in the session that ran it.
 
-Standalone on purpose: the plugin may be gone when this runs. Python 3.10+, stdlib only.
+Standalone on purpose: the plugin may be gone when this runs. The launcher and
+forgebench_otel.py import the address rules from here, so there is one copy. Python 3.10+, stdlib only.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 CONFIG_NAME = "otel-helper.json"  # {"settings": <settings.json>, "key_file": <path>}
 HELPER_SETTING = "otelHeadersHelper"
@@ -41,6 +47,227 @@ REMOVED_ENV = (
 CONTENT_KEYS = ("OTEL_LOG_USER_PROMPTS", "OTEL_LOG_TOOL_DETAILS")
 RESOURCE_KEY = "OTEL_RESOURCE_ATTRIBUTES"
 OWN_ATTRS = ("enduser.id", "forgebench.device.id")
+
+
+# --------------------------------------------------------------------------- where data goes
+# The forgebench CLI's rules (its endpoints.py) for the parts of the plugin that run without the
+# CLI. The saved profile is config.json's ``data_planes``; only ``forgebench login`` confirms an
+# address, so the plugin reads that entry and never writes it.
+
+OTEL_SUFFIX = "/v1/telemetry/otlp"
+PLANE_ENV = "FORGEBENCH_DATA_PLANE_URL"
+URL_ENV = "FORGEBENCH_URL"
+PLANE_OPTION = "data_plane_url"
+LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class Held(Exception):
+    """Nothing may be sent; the message says why and what to do."""
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("FORGEBENCH_STATE_DIR") or Path.home() / ".forgebench-session-reviewer")
+
+
+def canonical(url: str) -> str:
+    """Scheme and host lower-cased, no default port, no trailing slash."""
+    try:
+        parts = urlsplit(url.strip().rstrip("/"))
+        port = parts.port
+    except ValueError:
+        return url
+    host = parts.hostname
+    if not host:
+        return url
+    scheme = parts.scheme.lower()
+    host = f"[{host}]" if ":" in host else host
+    if port is not None and port != {"http": 80, "https": 443}.get(scheme):
+        host = f"{host}:{port}"
+    return urlunsplit((scheme, host, parts.path, parts.query, ""))
+
+
+def same(left: str | None, right: str | None) -> bool:
+    return bool(left) and bool(right) and canonical(left) == canonical(right)
+
+
+def origin(value: object) -> str | None:
+    """``https://host[:port]`` (http only for loopback) with nothing else, or None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().rstrip("/")
+    if any(ch.isspace() for ch in text) or set("*?#@\\") & set(text):
+        return None
+    try:
+        parts = urlsplit(text)
+        parts.port  # noqa: B018 - raises on a port that is not a number
+    except ValueError:
+        return None
+    host = parts.hostname
+    if not host or parts.path or parts.netloc.endswith(":"):
+        return None
+    if parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK):
+        return canonical(text)
+    return None
+
+
+def profiles() -> dict:
+    try:
+        value = _read(state_dir() / "config.json").get("data_planes")
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+
+
+def profile(control: str) -> dict | None:
+    return profiles().get(canonical(control))
+
+
+def state_of(record: dict | None) -> str | None:
+    if record is None:
+        return None
+    if record.get("state"):
+        return record["state"]
+    if record.get("origin"):
+        return "confirmed"
+    return "unconfirmed" if record.get("reason") == "unconfirmed" else "unknown"
+
+
+def managed_paths() -> list[Path]:
+    """forgebench_sync_launcher.managed_settings_paths (tests hold the two equal)."""
+    system = platform.system()
+    if system == "Darwin":
+        base = Path("/Library/Application Support/ClaudeCode")
+    elif system == "Windows":
+        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
+    else:
+        base = Path("/etc/claude-code")
+    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")
+    paths = [Path(override)] if override else [base / "managed-settings.json"]
+    drop_in = paths[0].parent / "managed-settings.d"
+    if drop_in.is_dir():
+        paths += sorted(drop_in.glob("*.json"))
+    return paths
+
+
+def pin(paths: list[Path]) -> tuple[str | None, str | None, list[str]]:
+    """``(control, plane, unreadable files)`` from ``env`` in the managed settings: the
+    administrator's pin. A control URL counts only beside a plane."""
+    env: dict = {}
+    broken: list[str] = []
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            document = json.loads(text) if text.strip() else {}
+            if not isinstance(document, dict):
+                raise ValueError(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            broken.append(str(path))
+            continue
+        if isinstance(document.get("env"), dict):
+            env.update(document["env"])
+    plane = str(env.get(PLANE_ENV) or "").strip()
+    control = str(env.get(URL_ENV) or "").strip().rstrip("/") if plane else ""
+    return control or None, plane or None, broken
+
+
+def control_of(url: str, paths: list[Path]) -> str:
+    """The control plane of ``url``: itself, unless it is a data plane this machine uses or used."""
+    known = profiles()
+    if canonical(url) in known:
+        return url
+    for control, record in known.items():
+        if any(same(address, url) for address in (record.get("origin"), *(record.get("previous") or []))):
+            return control
+    pinned_control, pinned, _ = pin(paths)
+    if pinned_control and same(origin(pinned), url):
+        return pinned_control
+    return url
+
+
+def destination(control: str, option: str | None, paths: list[Path]) -> tuple[str, str]:
+    """``(address, source)``: where sessions and telemetry go for ``control``; source is
+    "none" (no plane), "admin", "option", "env" or "saved". Raises Held when unknown."""
+    record = profile(control)
+    state = state_of(record)
+    pinned_control, pinned, broken = pin(paths)
+    again = f"run `forgebench login --url {control}`"
+    if broken and not pinned and state != "confirmed":
+        raise Held(f"your administrator's settings file can't be read ({', '.join(broken)})")
+    if pinned_control and not same(control, pinned_control):
+        raise Held(f"your administrator pinned ForgeBench to {pinned_control}, not {control}")
+    named = [(name, value.strip()) for name, value in
+             (("the data_plane_url option", option), (PLANE_ENV, os.environ.get(PLANE_ENV)))
+             if value and value.strip()]
+    if pinned:
+        address, source = origin(pinned), "admin"
+        if address is None:
+            raise Held(f"the administrator's {PLANE_ENV} ({pinned}) is not an https origin")
+        for name, value in named:
+            if not same(origin(value), address):
+                raise Held(f"{name} is {value}, but your administrator pinned the data plane to {address}")
+    elif named:
+        name, value = named[0]
+        address, source = origin(value), "env" if name == PLANE_ENV else "option"
+        if address is None:
+            raise Held(f"{name} must be https://host[:port] with no path; got {value}")
+    elif state in (None, "none"):
+        return control, "none"
+    elif state == "confirmed" and record.get("origin"):
+        return record["origin"], "saved"
+    elif (record.get("reason") or state) == "unconfirmed":
+        raise Held(f"your workspace's data goes to its own ForgeBench deployment ({record.get('pending')}), "
+                   f"which is not confirmed on this machine; {again}")
+    else:
+        raise Held(f"your workspace's ForgeBench deployment cannot be used right now "
+                   f"({record.get('reason') or state}); {again}")
+    listed = (state not in (None, "none") and record.get("reason") not in ("removed", "lookup", "tenant")
+              and not same(record.get("pending") or record.get("origin"), control))
+    if same(address, control) and listed:
+        raise Held(f"the data plane is set to {address}, the control plane itself, but ForgeBench lists a "
+                   "separate deployment for this workspace")
+    return address, source
+
+
+def plugin_option(settings: dict, paths: list[Path], key: str) -> str | None:
+    """``pluginConfigs["forgebench@…"].options[key]``, managed (last file first) before user."""
+    documents = []
+    for path in reversed(paths):
+        try:
+            documents.append(_read(path))
+        except (OSError, ValueError):
+            continue
+    for document in (*documents, settings):
+        configs = document.get("pluginConfigs")
+        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
+            options = entry.get("options") if isinstance(entry, dict) and name.startswith(PLUGIN_PREFIX) else None
+            value = options.get(key) if isinstance(options, dict) else None
+            if isinstance(value, str) and value.strip() and not value.strip().startswith("${"):
+                return value.strip().strip("'\"").strip()
+    return None
+
+
+def hold_reason(settings: dict, control: str | None) -> str | None:
+    """Why the configured exporter must get no key now, or None. ``control``: recorded at setup
+    when it differs from the exporter's address."""
+    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    endpoint = str(env.get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").rstrip("/")
+    if not endpoint.endswith(OTEL_SUFFIX):
+        return None
+    base = endpoint.removesuffix(OTEL_SUFFIX)
+    paths = managed_paths()
+    control = control or control_of(base, paths)
+    try:
+        address, _ = destination(control, plugin_option(settings, paths, PLANE_OPTION), paths)
+    except Held as exc:
+        return str(exc)
+    if canonical(address) != canonical(base):
+        return f"this workspace's data now goes to {address}, not {base}; run /forgebench:telemetry off, then on"
+    return None
+
+
+# --------------------------------------------------------------------------- the helper
 
 
 def _read(path: Path) -> dict:
@@ -148,6 +375,10 @@ def main() -> int:
             pass
         print(f"forgebench: telemetry export stopped: {reason}; it was removed from {settings_path}",
               file=sys.stderr)
+        return 1
+    held = hold_reason(settings, config.get("control"))
+    if held:  # temporary: the key is withheld, the exporter stays
+        print(f"forgebench: telemetry is held, nothing is sent: {held}", file=sys.stderr)
         return 1
     print(json.dumps({"Authorization": "Bearer " + key_file.read_text().strip()}))
     return 0

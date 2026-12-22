@@ -126,6 +126,32 @@ the same way), a fallback in case Claude Code does not honour the managed
 on `PATH` and `~/.local/bin`) or an absolute path; a relative path with a separator
 is refused.
 
+### A workspace with its own deployment (two addresses)
+
+A workspace can keep its data on its own ForgeBench deployment (a data plane). Then:
+
+| What | Where |
+|---|---|
+| MCP server, browser sign-in, workspace capture policy, telemetry status | control plane (`forgebench_url`, `.mcp.json`) |
+| Session sync and telemetry (OTLP) | your deployment |
+
+The plugin learns the deployment's address from, in order: the administrator's pin (`env.FORGEBENCH_DATA_PLANE_URL`
+in Claude Code's managed settings, which the other two must match), the `data_plane_url` option (in `pluginConfigs`,
+like `forgebench_url`), `FORGEBENCH_DATA_PLANE_URL`, and last the address `forgebench login` confirmed on this
+machine. It never takes one from the server by itself. While the address is unknown, unconfirmed or different from
+what ForgeBench lists for the workspace, nothing is sent: `/forgebench:telemetry status` says why, and the headers
+helper withholds the reporting key.
+
+Session sync runs the `forgebench` CLI. A CLI that knows about deployments (`forgebench sync --help` lists
+`--data-plane-url`) is given the control URL and applies the same rules itself. An older CLI sends everything to the
+URL it is given, so it gets the deployment's address, and is not started at all while the address is unknown or
+`FORGEBENCH_API_KEY` is exported.
+
+A machine with neither a CLI profile, a pin nor the option cannot know that its workspace moved to a deployment
+after telemetry was set up; ForgeBench refuses that telemetry on the control plane.
+
+Without a deployment nothing changes.
+
 ### Turn sync off
 
 The `sync` option (default on) controls session sync. It is ON for `true`, `1`,
