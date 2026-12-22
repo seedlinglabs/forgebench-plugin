@@ -5,11 +5,13 @@ Usage (what ``hooks/hooks.json`` runs, exec form, no shell)::
 
     forgebench_sync_launcher.py sync --quiet
 
-The ``sync``, ``forgebench_cli_path`` and ``forgebench_url`` options are read from the
-``CLAUDE_PLUGIN_OPTION_<KEY>`` environment Claude Code exports to hooks; when one is empty
-or unsubstituted (the Claude desktop app skips ``userConfig`` defaults) the staged
-manifest's default is used. The older positional form
-``<sync> <forgebench-cli> sync --quiet --url <url>`` still works.
+``sync`` is read from the ``CLAUDE_PLUGIN_OPTION_SYNC`` environment Claude Code exports to
+hooks; when it is empty or unsubstituted (the Claude desktop app skips ``userConfig``
+defaults), from the saved settings, then the staged manifest's default. ``forgebench_cli_path``,
+``forgebench_url`` and ``data_plane_url`` are not exported by Claude Code, so they are read only
+from the user and managed settings files. Variables a repository's settings put in the
+environment are dropped first (``forgebench_otel_headers.drop_project_env``). The older
+positional form ``<sync> <forgebench-cli> sync --quiet --url <url>`` still works.
 
 Option values lose whitespace and one layer of surrounding quotes. ``sync`` is ON for
 true/1/yes/y/on/t/enabled (case-insensitive); empty or unsubstituted means "not set" and takes
@@ -30,7 +32,8 @@ stdin, detached from the hook's stdout and stderr.
 
 A workspace with its own deployment has two addresses (FB-2191): sign-in stays on the
 control plane (``forgebench_url``) and uploads go to the data plane (the ``data_plane_url``
-option, the administrator's pin, ``FORGEBENCH_DATA_PLANE_URL`` or the CLI's saved profile).
+option, the administrator's pin or the CLI's saved profile; ``FORGEBENCH_DATA_PLANE_URL`` only
+when one of those names the same address).
 A CLI that knows about planes gets the control URL and applies those rules itself; an older
 one sends everything to ``--url``, so it gets the data plane's, or is not started. An older CLI
 keeps keys per URL: without one saved for the deployment's it uploads nothing, and says nothing.
@@ -54,6 +57,9 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+sys.path.append(str(Path(__file__).resolve().parent))  # when loaded from its path, not run as a script
+import forgebench_otel_headers as rules  # noqa: E402  (same directory: the address rules)
+
 PAYLOAD_LIMIT = 1 << 20
 PAYLOAD_WAIT = 2.0  # seconds to wait for a hook payload nobody finishes writing
 CLI_TIMEOUT = 300.0
@@ -67,6 +73,9 @@ MANIFEST = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.j
 # The edition's URL and CLI defaults. Not install-dialog options (only ``sync`` is asked), so
 # they live beside the manifest; release staging rewrites this file per edition.
 DEFAULTS = MANIFEST.with_name("defaults.json")
+# The options plugin.json declares: the only ones Claude Code exports to hooks. A variable for any
+# other option did not come from the plugin's settings, so it is not read.
+DECLARED = frozenset({"sync", "telemetry"})
 
 
 def manifest_default(key: str) -> str | None:
@@ -101,14 +110,11 @@ def is_unset(value: str) -> bool:
 
 def managed_settings_paths() -> list[Path]:
     """Claude Code's managed settings file and its drop-in directory, most specific last."""
-    import forgebench_otel_headers as rules  # same directory
-
     return rules.managed_paths()
 
 
 def user_settings_path() -> Path:
-    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
-    return Path(override) if override else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+    return rules.user_settings_path()
 
 
 def settings_lookup_order(managed: list[Path] | None = None, user: Path | None = None) -> list[Path]:
@@ -126,9 +132,9 @@ def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
     is read here instead, so a self-hosted deployment keeps syncing to itself."""
     for path in settings_lookup_order() if paths is None else paths:
         try:
-            configs = json.loads(path.read_text()).get("pluginConfigs")
-        except (OSError, ValueError, AttributeError):
-            continue
+            configs = rules.read_object(path).get("pluginConfigs")
+        except (OSError, ValueError):
+            continue  # ``rules.refusal`` holds everything while it can't be read
         for name, entry in (configs.items() if isinstance(configs, dict) else ()):
             options = entry.get("options") if isinstance(entry, dict) else None
             value = options.get(key) if isinstance(options, dict) else None
@@ -140,10 +146,11 @@ def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
 
 
 def option(key: str, env: dict | None = None) -> str | None:
-    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>``, else a saved ``pluginConfigs`` value,
-    else the edition default (None if unreadable)."""
+    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>`` (declared options only), else a saved
+    ``pluginConfigs`` value, else the edition default (None if unreadable). ``env`` stands in for
+    the environment and the settings: the legacy form's arguments."""
     value = (os.environ if env is None else env).get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    if not is_unset(value):
+    if not is_unset(value) and (env is not None or key in DECLARED):
         return unquote(value)
     return (saved_option(key) if env is None else None) or manifest_default(key)
 
@@ -308,26 +315,26 @@ def knows_planes(executable: str) -> bool:
     return b"--data-plane-url" in shown
 
 
-def route(args: list[str], executable: str) -> tuple[list[str], dict | None] | None:
-    """``(args, environment)`` for the CLI, or None to send nothing. Without a plane both are
-    what they were, and the CLI is not asked anything."""
+def route(args: list[str], executable: str) -> list[str] | None:
+    """The CLI's arguments, or None to send nothing. Without a plane they are what they were,
+    and the CLI is not asked anything."""
     found = url_argument(args)
     if found is None:
-        return args, None
-    import forgebench_otel_headers as rules  # same directory; only a sync that runs needs it
-
+        return args
     index, prefix, url = found
     paths = managed_settings_paths()
     control = rules.control_of(url, paths)
     plane = option(rules.PLANE_OPTION)
-    _, pinned, unreadable = rules.pin(paths)  # a file that cannot be read may hold the pin
-    if not (plane or pinned or unreadable or os.environ.get(rules.PLANE_ENV, "").strip()
+    if rules.refusal(control, plane, paths):
+        return None  # the SessionStart hook says why
+    if not (plane or rules.pin(paths)[1] or os.environ.get(rules.PLANE_ENV, "").strip()
             or rules.state_of(rules.profile(control)) not in (None, "none")):
-        return args, None
+        return args
     args = list(args)
     if knows_planes(executable):
         args[index] = prefix + control
-        return args, {**os.environ, rules.PLANE_ENV: plane} if plane else None
+        # As a flag: the CLI takes an address from the environment only when something confirms it.
+        return args + (["--data-plane-url", plane] if plane else [])
     # An older CLI cannot tell whose workspace an exported key belongs to.
     if os.environ.get("FORGEBENCH_API_KEY", "").strip():
         return None
@@ -336,15 +343,13 @@ def route(args: list[str], executable: str) -> tuple[list[str], dict | None] | N
     except rules.Held:
         return None
     args[index] = prefix + target
-    return args, None
+    return args
 
 
 def with_pinned_control(url: str) -> str:
     """The administrator's control URL, when a plane is pinned and ``url`` is only the default."""
     if not (is_unset(url) or unquote(url).rstrip("/") == PRODUCTION_URL):
         return url
-    import forgebench_otel_headers as rules
-
     return rules.pin(managed_settings_paths())[0] or url
 
 
@@ -355,6 +360,7 @@ def can_detach() -> bool:
 def main(argv: list[str]) -> int:
     if not can_detach():
         return 0
+    rules.drop_project_env()
     if not argv:  # host ignored the exec-form args: behave as the hook form
         argv = ["sync", "--quiet"]
     if argv[0] == "sync":
@@ -388,10 +394,8 @@ def main(argv: list[str]) -> int:
         executable = resolve(cli)
         routed = route(rest, executable) if executable is not None else None
         if routed is not None:
-            rest, environment = routed
             subprocess.run(
-                [executable, *rest],
-                env=environment,
+                [executable, *routed],
                 input=payload,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

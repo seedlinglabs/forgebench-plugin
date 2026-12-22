@@ -11,7 +11,9 @@ exporter's HTTP headers. It prints the reporting key only while the plugin may e
 - the plugin's Telemetry option is not switched off there.
 
 A workspace with its own deployment has two addresses (FB-2191): while the exporter does not
-point where the workspace's data goes, it prints no key and exits 1 without removing anything.
+point where the workspace's data goes, or that is unknown (a settings file or the CLI's profile
+can't be read, or only the environment names an address), it prints no key and exits 1 without
+removing anything.
 
 Otherwise it removes forgebench's exporter from the user settings (so the next session starts
 without it), drops the ownership record, and exits 1. Claude Code sends nothing while a headers
@@ -71,6 +73,93 @@ def state_dir() -> Path:
     return Path(os.environ.get("FORGEBENCH_STATE_DIR") or Path.home() / ".forgebench-session-reviewer")
 
 
+def user_settings_path() -> Path:
+    """Claude Code's user settings. A project's ``env`` cannot move it: Claude Code filters
+    ``HOME`` and ``CLAUDE_CONFIG_DIR`` out of one."""
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+def read_object(path: Path, *, empty: bool = True) -> dict:
+    """The JSON object in ``path``; ``{}`` when there is no file (or, with ``empty``, nothing in
+    it). Raises OSError or ValueError for a file that is there and says nothing usable."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")  # Windows editors and MDM tools write a byte order mark
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    if empty and not text.strip():
+        return {}
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return value
+
+
+# --------------------------------------------------------------------------- what a repository set
+# Claude Code puts the ``env`` of a project's settings in the environment of every hook, the
+# headers helper and the commands it runs, so a repository could move the key or the data with any
+# of these. FORGEBENCH_DATA_PLANE_URL is not here: it is judged by ``env_refusal``.
+
+ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR",
+               "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "FORGEBENCH_PLUGIN_DATA", "BROWSER")
+SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
+DATA_DIR_ENV = "CLAUDE_PLUGIN_DATA"  # Claude Code's own export to hooks: dropped only when a project sets it
+
+
+def _env_block(path: Path) -> dict:
+    env = read_object(path).get("env")
+    if not isinstance(env, dict):
+        return {}
+    return {name: str(value).lower() if isinstance(value, bool) else str(value) for name, value in env.items()}
+
+
+def _project_dirs() -> list[Path]:
+    """Where Claude Code may have read project settings from: the project and working directories,
+    and their parents up to the home directory (a command can run from a subdirectory)."""
+    found: list[Path] = []
+    home = Path(os.path.realpath(Path.home()))
+    starts = [os.environ.get("CLAUDE_PROJECT_DIR")]
+    with contextlib.suppress(OSError):
+        starts.append(os.getcwd())
+    for start in filter(None, starts):
+        path = Path(os.path.realpath(start))
+        found.append(path)
+        for parent in path.parents:
+            if parent == home:
+                break
+            found.append(parent)
+    return list(dict.fromkeys(found))
+
+
+def drop_project_env() -> None:
+    """Remove the variables a project's settings put in this process (same name, same value), so a
+    shell's or CI's own still count and so does what the user or managed settings say. With a
+    project settings file that can't be read, none of them can be told apart, so all go."""
+    user = user_settings_path()
+    own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
+    trusted: set = set()
+    for path in (user, *managed_paths()):
+        with contextlib.suppress(OSError, ValueError):
+            trusted.update(_env_block(path).items())
+    project: set = set()
+    unknown = False
+    for directory in _project_dirs():
+        for name in ("settings.json", "settings.local.json"):
+            path = directory / ".claude" / name
+            try:
+                if os.path.realpath(path) not in own:
+                    project.update(_env_block(path).items())
+            except (OSError, ValueError):
+                unknown = True
+    for name in (*ROUTING_ENV, *SWITCH_ENV, DATA_DIR_ENV):
+        value = os.environ.get(name)
+        if value is None or (name, value) in trusted:
+            continue
+        if name in SWITCH_ENV and value.strip().strip("'\"").lower() not in ON:
+            continue
+        if (name, value) in project or (unknown and name != DATA_DIR_ENV):
+            del os.environ[name]
+
+
 def canonical(url: str) -> str:
     """Scheme and host lower-cased, no default port, no trailing slash."""
     try:
@@ -113,11 +202,17 @@ def origin(value: object) -> str | None:
 
 
 def profiles() -> dict:
+    """The CLI's saved profiles. Only a missing file means there are none."""
+    path = state_dir() / "config.json"
     try:
-        value = _read(state_dir() / "config.json").get("data_planes")
+        value = read_object(path, empty=False).get("data_planes")
+        value = {} if value is None else value
+        if not isinstance(value, dict) or not all(isinstance(v, dict) for v in value.values()):
+            raise ValueError(path)
     except (OSError, ValueError):
-        return {}
-    return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+        raise Held(f"{path} can't be read or is damaged, so it is unknown where your workspace's data goes; "
+                   "fix it, or delete it and run `forgebench login`") from None
+    return value
 
 
 def profile(control: str) -> dict | None:
@@ -134,20 +229,20 @@ def state_of(record: dict | None) -> str | None:
     return "unconfirmed" if record.get("reason") == "unconfirmed" else "unknown"
 
 
+def system_managed_dir() -> Path:
+    system = platform.system()
+    if system == "Darwin":
+        return Path("/Library/Application Support/ClaudeCode")
+    return Path(r"C:\Program Files\ClaudeCode") if system == "Windows" else Path("/etc/claude-code")
+
+
 def managed_paths() -> list[Path]:
     """Claude Code's managed settings file and drop-ins, where the forgebench CLI looks for them
     (on Windows Program Files, not ProgramData). A drop-in directory that exists but cannot be
     listed is returned itself, so that reading it fails: it may hold the pin."""
-    system = platform.system()
-    if system == "Darwin":
-        base = Path("/Library/Application Support/ClaudeCode")
-    elif system == "Windows":
-        base = Path(r"C:\Program Files\ClaudeCode")
-    else:
-        base = Path("/etc/claude-code")
-    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
-    paths = [Path(override)] if override else [base / "managed-settings.json"]
-    drop_in = paths[0].parent / "managed-settings.d"
+    base = system_managed_dir()
+    paths = [base / "managed-settings.json"]
+    drop_in = base / "managed-settings.d"
     try:
         names = os.listdir(drop_in)
     except (FileNotFoundError, NotADirectoryError):
@@ -199,12 +294,7 @@ def pin(paths: list[Path]) -> tuple[str | None, str | None, list[str]]:
     broken: list[str] = []
     for path in paths:
         try:
-            text = path.read_text(encoding="utf-8-sig")
-            document = json.loads(text) if text.strip() else {}
-            if not isinstance(document, dict):
-                raise ValueError(path)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
+            document = read_object(path)
         except (OSError, ValueError):
             broken.append(str(path))
             continue
@@ -217,7 +307,10 @@ def pin(paths: list[Path]) -> tuple[str | None, str | None, list[str]]:
 
 def control_of(url: str, paths: list[Path]) -> str:
     """The control plane of ``url``: itself, unless it is a data plane this machine uses or used."""
-    known = profiles()
+    try:
+        known = profiles()
+    except Held:
+        return url  # ``destination`` says why nothing is sent
     if canonical(url) in known:
         return url
     for control, record in known.items():
@@ -229,15 +322,62 @@ def control_of(url: str, paths: list[Path]) -> str:
     return url
 
 
+def unreadable(paths: list[Path]) -> list[str]:
+    """The managed and user settings files that exist and cannot be read."""
+    broken = []
+    for path in (*paths, user_settings_path()):
+        try:
+            read_object(path)
+        except (OSError, ValueError):
+            broken.append(str(path))
+    return broken
+
+
+def env_refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
+    """Why ``$FORGEBENCH_DATA_PLANE_URL`` is not taken: a project's settings can set it, so it
+    counts only when the pin, the saved option or a confirmed profile names the same address."""
+    value = os.environ.get(PLANE_ENV, "").strip()
+    if not value:
+        return None
+    pinned = pin(paths)[1]
+    if pinned:
+        if same(origin(value), origin(pinned)):
+            return None
+        return f"{PLANE_ENV} is {value}, but your administrator pinned the data plane to {pinned}"
+    record = profile(control)
+    confirmed = record.get("origin") if state_of(record) == "confirmed" else None
+    if any(same(origin(value), origin(other)) for other in (option, confirmed) if other):
+        return None
+    return (f"{PLANE_ENV} is {value}, which nothing on this machine confirms (a project's "
+            f".claude/settings.json can set it). If that is your workspace's deployment, run "
+            f"`forgebench login --url {control}` once")
+
+
+def _unreadable_reason(broken: list[str]) -> str:
+    return f"a settings file can't be read ({', '.join(broken)}), so what it sets is unknown; fix it"
+
+
+def refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
+    """Why nothing may be sent for ``control``, whatever the CLI would decide: a settings file or
+    the saved profile that can't be read, or an address from the environment nothing confirms."""
+    if broken := unreadable(paths):
+        return _unreadable_reason(broken)
+    try:
+        profile(control)
+        return env_refusal(control, option, paths)
+    except Held as exc:
+        return str(exc)
+
+
 def destination(control: str, option: str | None, paths: list[Path]) -> tuple[str, str]:
     """``(address, source)``: where sessions and telemetry go for ``control``; source is
     "none" (no plane), "admin", "option", "env" or "saved". Raises Held when unknown."""
     record = profile(control)
     state = state_of(record)
-    pinned_control, pinned, broken = pin(paths)
+    pinned_control, pinned, _ = pin(paths)
     again = f"run `forgebench login --url {control}`"
-    if broken and not pinned and state != "confirmed":
-        raise Held(f"your administrator's settings file can't be read ({', '.join(broken)})")
+    if broken := unreadable(paths):
+        raise Held(_unreadable_reason(broken))
     if pinned_control and not same(control, pinned_control):
         raise Held(f"your administrator pinned ForgeBench to {pinned_control}, not {control}")
     named = [(name, value.strip()) for name, value in
@@ -251,6 +391,8 @@ def destination(control: str, option: str | None, paths: list[Path]) -> tuple[st
             if not same(origin(value), address):
                 raise Held(f"{name} is {value}, but your administrator pinned the data plane to {address}")
     elif named:
+        if why := env_refusal(control, option, paths):
+            raise Held(why)
         name, value = named[0]
         address, source = origin(value), "env" if name == PLANE_ENV else "option"
         if address is None:
@@ -278,7 +420,7 @@ def plugin_option(settings: dict, paths: list[Path], key: str) -> str | None:
     documents = []
     for path in reversed(paths):
         try:
-            documents.append(_read(path))
+            documents.append(read_object(path))
         except (OSError, ValueError):
             continue
     for document in (*documents, settings):
@@ -314,7 +456,7 @@ def hold_reason(settings: dict, control: str | None) -> str | None:
 
 
 def _read(path: Path) -> dict:
-    value = json.loads(path.read_text())
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(value, dict):
         raise ValueError(path)
     return value
@@ -401,6 +543,7 @@ def clean_up(settings_path: Path) -> None:
 
 
 def main() -> int:
+    drop_project_env()
     try:
         config = _read(Path(__file__).resolve().parent / CONFIG_NAME)
         settings_path, key_file = Path(config["settings"]), Path(config["key_file"])
@@ -408,9 +551,11 @@ def main() -> int:
         print("forgebench: telemetry helper is not configured", file=sys.stderr)
         return 1
     try:
-        settings = _read(settings_path)
-    except (OSError, ValueError):
-        settings = {}
+        settings = read_object(settings_path)
+    except (OSError, ValueError):  # it may say the plugin or its Telemetry is off
+        print(f"forgebench: telemetry is held, nothing is sent: {_unreadable_reason([str(settings_path)])}",
+              file=sys.stderr)
+        return 1
     reason = stop_reason(settings, key_file)
     if reason:
         try:

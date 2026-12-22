@@ -129,8 +129,7 @@ def claude_dir() -> Path:
 
 
 def settings_path() -> Path:
-    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
-    return Path(override) if override else claude_dir() / "settings.json"
+    return rules.user_settings_path()
 
 
 def state_dir() -> Path:
@@ -170,7 +169,7 @@ def managed_paths() -> list[Path]:
 
 def read_json(path: Path) -> dict:
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
     except OSError as exc:
@@ -707,11 +706,11 @@ def check_plan(code: str | None, expected: str) -> None:
 
 
 def configured(key: str) -> str | None:
-    """A plugin option. Claude Code exports options to hooks (``CLAUDE_PLUGIN_OPTION_*``) but not
-    to a skill's Bash commands, so fall back to ``pluginConfigs`` in the managed, then the user
-    settings (any ``forgebench@<marketplace>``), then the edition's default."""
+    """A plugin option. Claude Code exports the declared ones to hooks (``CLAUDE_PLUGIN_OPTION_*``)
+    but none to a skill's Bash commands, so fall back to ``pluginConfigs`` in the managed, then the
+    user settings (any ``forgebench@<marketplace>``), then the edition's default."""
     env_value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    if not launcher.is_unset(env_value):
+    if key in launcher.DECLARED and not launcher.is_unset(env_value):
         return launcher.unquote(env_value)
     saved = launcher.saved_option(key, launcher.settings_lookup_order(managed_paths(), settings_path()))
     if saved:
@@ -775,14 +774,11 @@ def check_workspace(control: str, who: dict) -> str:
         raise Refused("your workspace's data goes to its own ForgeBench deployment"
                       f"{f' ({offered})' if offered else ''}, which this machine has not confirmed; nothing "
                       f"was changed. Run {login}, or set the plugin's data_plane_url")
-    if offered is None and source == "saved":
+    if offered is None and source != "admin":
         raise Refused(f"ForgeBench lists no usable address for your deployment; nothing was changed. Run {login}")
     if offered and rules.canonical(offered) != rules.canonical(target):
-        if source in ("option", "env"):
-            print(f"Note: ForgeBench lists {offered} for this workspace; using {target} as you set it.")
-        else:
-            raise Refused(f"ForgeBench lists this workspace's deployment as {offered}, not {target}; nothing "
-                          f"was changed. Run {login}")
+        raise Refused(f"ForgeBench lists this workspace's deployment as {offered}, not {target}; nothing "
+                      f"was changed. Run {login}")
     return target
 
 
@@ -1370,6 +1366,19 @@ def status_line(settings: dict, on: bool) -> str | None:
             "run /forgebench:telemetry off, then on, to send traces")
 
 
+def sync_held() -> str | None:
+    """Why this session's uploads are held. The sync hooks are silent, so this hook says it."""
+    if not launcher.sync_enabled(launcher.option("sync") or "false"):
+        return None
+    url = launcher.sync_url(launcher.with_pinned_control(launcher.option("forgebench_url") or ""),
+                            os.environ.get(launcher.MCP_URL_ENV, ""))
+    if not url:
+        return None
+    paths = managed_paths()
+    why = rules.refusal(rules.control_of(url, paths), launcher.option(rules.PLANE_OPTION), paths)
+    return f"forgebench · warning: coding sessions are not uploaded: {why}" if why else None
+
+
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
@@ -1383,6 +1392,7 @@ def cmd_setting(args) -> int:
     On and nothing is set, or the plugin's key is gone (reinstalled): start the browser sign-in
     in the background and show its link.
     Otherwise: one status line (``status_line``) when something exports, from local files only.
+    Held session uploads are reported here too (``sync_held``).
     Never fails the session: any problem is reported as a message and exit 0."""
     value = launcher.option("telemetry")
     on = (value or "false").strip().lower() in launcher.SYNC_ON  # opt-in: unset or unreadable is off
@@ -1431,6 +1441,11 @@ def cmd_setting(args) -> int:
         if os.environ.get("FORGEBENCH_DEBUG"):
             raise
         return 0
+    try:
+        message = "\n".join(filter(None, (message, sync_held()))) or None
+    except Exception:  # noqa: BLE001 - a hook must never break the session
+        if os.environ.get("FORGEBENCH_DEBUG"):
+            raise
     if message:
         print(json.dumps({"systemMessage": message}))
     return 0
@@ -1517,6 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
     # Copilot's Claude hook adapter omits the declared arguments.
     if not argv and os.environ.get("COPILOT_HOOK_DIR"):
         return 0
+    rules.drop_project_env()  # before anything reads the environment
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # each line reaches Claude Code as it is printed
     parser = argparse.ArgumentParser(prog="forgebench_otel.py", description=__doc__.split("\n\n")[0])

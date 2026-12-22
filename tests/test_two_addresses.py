@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, run_helper, settings,  # noqa: F401
-                                  write_settings)
+from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, run_helper, save_option,  # noqa: F401
+                                  settings, write_settings)
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
 
 PLANE = "https://plane.corp.test"
@@ -51,8 +51,7 @@ def _cli(tmp_path, *, planes: bool):
 def _env(tmp_path, cli, **extra):
     return {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": str(cli), "HOME": str(tmp_path),
             "FORGEBENCH_STATE_DIR": str(tmp_path / "state"),
-            "FORGEBENCH_MANAGED_SETTINGS": str(tmp_path / "managed" / "managed-settings.json"),
-            "FORGEBENCH_CLAUDE_SETTINGS": str(tmp_path / "claude" / "settings.json"),
+            "TEST_MANAGED_DIR": str(tmp_path / "managed"), "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
             "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": CONTROL, **extra}
 
 
@@ -69,11 +68,14 @@ def _pin(tmp_path, **env):
 
 
 def _sync(tmp_path, env):
+    """``(--url, --data-plane-url)`` the CLI was given, or None when it was not started."""
     assert _run_hook(env).returncode == 0
     if not _wait_for(tmp_path / "done", 5):
         return None
     time.sleep(0.05)
-    return (tmp_path / "argv").read_text().strip().split()[-1], (tmp_path / "plane").read_text()
+    words = (tmp_path / "argv").read_text().strip().split()
+    plane = words[words.index("--data-plane-url") + 1] if "--data-plane-url" in words else ""
+    return words[words.index("--url") + 1], plane
 
 
 CONFIRMED = {"origin": PLANE, "state": "confirmed", "tenant_id": "t-1"}
@@ -109,13 +111,11 @@ def test_the_plane_option_saved_by_a_rollout_kit_is_read(tmp_path):
 
 
 @posix_only
-@pytest.mark.parametrize("how", ["option", "profile", "pin", "env"])
+@pytest.mark.parametrize("how", ["option", "profile", "pin"])
 def test_an_older_cli_is_sent_to_the_plane_never_the_control_plane(tmp_path, how):
     extra = {"FORGEBENCH_MCP_URL": "https://mcp.corp.test/mcp"}
     if how == "option":
         extra["CLAUDE_PLUGIN_OPTION_DATA_PLANE_URL"] = PLANE
-    elif how == "env":
-        extra["FORGEBENCH_DATA_PLANE_URL"] = PLANE
     elif how == "profile":
         _profile(tmp_path / "state", CONFIRMED)
     else:
@@ -190,7 +190,7 @@ def test_telemetry_goes_to_the_plane_and_everything_else_stays_on_the_control_pl
     if how == "profile":
         _confirm(home, control, plane)
     else:
-        monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_DATA_PLANE_URL", plane.url)
+        save_option(home, "data_plane_url", plane.url)
     assert enable(control, capsys) == 0
     assert _exported(home) == plane.url + "/v1/telemetry/otlp"
     assert any(p.startswith("/v1/sessions/capture-policy") for _, p, _ in control.calls)
@@ -249,7 +249,7 @@ def test_the_administrators_pin_beats_the_option(home, data, planes, capsys, mon
     (home / "managed").mkdir()
     (home / "managed" / "managed-settings.json").write_text(
         json.dumps({"env": {"FORGEBENCH_DATA_PLANE_URL": plane.url}}))
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_DATA_PLANE_URL", "https://other.test")
+    save_option(home, "data_plane_url", "https://other.test")
     assert otel.main(["plan", "--url", control.url]) == 2
     assert "administrator pinned" in capsys.readouterr().err
 
@@ -302,7 +302,7 @@ def test_session_start_moves_the_exporter_to_a_newly_confirmed_plane(home, data,
     _confirm(home, control, plane)
     capsys.readouterr()
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", "true")
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", control.url)
+    save_option(home, "forgebench_url", control.url)
     assert otel.main(["setting"]) == 0
     message = json.loads(capsys.readouterr().out)["systemMessage"]
     assert "telemetry now goes to" in message, message
@@ -317,7 +317,7 @@ def test_session_start_says_why_telemetry_is_held(home, data, planes, capsys, mo
     _profile(home / "state", {"origin": plane.url, "state": "unknown", "reason": "removed"}, control.url)
     capsys.readouterr()
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", "true")
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", control.url)
+    save_option(home, "forgebench_url", control.url)
     calls = len(control.calls)
     assert otel.main(["setting"]) == 0
     assert "telemetry is held" in json.loads(capsys.readouterr().out)["systemMessage"]
@@ -350,9 +350,9 @@ def test_the_helpers_managed_paths_are_the_launchers(tmp_path, monkeypatch):
     drop_in = tmp_path / "managed-settings.d"
     drop_in.mkdir()
     (drop_in / "50-forgebench.json").write_text("{}")
-    for override in (str(tmp_path / "managed-settings.json"), ""):
-        monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", override)
-        assert otel.rules.managed_paths() == otel.launcher.managed_settings_paths()
+    monkeypatch.setattr(otel.rules, "system_managed_dir", lambda: tmp_path)
+    assert otel.rules.managed_paths() == otel.launcher.managed_settings_paths()
+    assert otel.rules.managed_paths()[-1] == drop_in / "50-forgebench.json"
 
 
 def test_the_key_never_follows_a_redirect(planes):
@@ -413,17 +413,11 @@ UNREADABLE = ["broken file", pytest.param("unlistable drop-in", marks=needs_perm
 
 
 @posix_only
+@pytest.mark.parametrize("planes_cli", [True, False])
 @pytest.mark.parametrize("how", UNREADABLE)
-def test_an_older_cli_is_not_started_while_the_pin_cannot_be_read(tmp_path, unreadable, how):
+def test_no_cli_is_started_while_the_pin_cannot_be_read(tmp_path, unreadable, how, planes_cli):
     unreadable(how)
-    assert _sync(tmp_path, _env(tmp_path, _cli(tmp_path, planes=False))) is None
-
-
-@posix_only
-@pytest.mark.parametrize("how", UNREADABLE)
-def test_a_current_cli_is_left_to_hold_while_the_pin_cannot_be_read(tmp_path, unreadable, how):
-    unreadable(how)
-    assert _sync(tmp_path, _env(tmp_path, _cli(tmp_path, planes=True))) == (CONTROL, "")
+    assert _sync(tmp_path, _env(tmp_path, _cli(tmp_path, planes=planes_cli))) is None
 
 
 @pytest.mark.parametrize("how", UNREADABLE)
@@ -440,7 +434,7 @@ def test_the_helper_prints_no_key_while_the_pin_cannot_be_read(home, data, plane
 @pytest.mark.parametrize("system", ["Darwin", "Linux", "Windows"])
 def test_every_reader_uses_the_clis_managed_settings_paths(monkeypatch, system):
     """``hooks.MANAGED_SETTINGS_PATHS`` in the CLI: on Windows, Program Files and never ProgramData."""
-    monkeypatch.delenv("FORGEBENCH_MANAGED_SETTINGS", raising=False)
+    monkeypatch.undo()  # the real directory, not the one the fixtures injected
     monkeypatch.setattr(otel.rules.platform, "system", lambda: system)
     expected = {"Darwin": "/Library/Application Support/ClaudeCode", "Linux": "/etc/claude-code",
                 "Windows": r"C:\Program Files\ClaudeCode"}[system]
@@ -469,7 +463,7 @@ def test_a_cli_written_exporter_still_pointed_at_us_is_not_called_held(home, dat
                                                                        record):
     control, plane = planes
     before = _cli_exporter(home, control, plane, {k: plane.url if v == "plane" else v for k, v in record.items()})
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", control.url)
+    save_option(home, "forgebench_url", control.url)
     command = f"forgebench setup --tool claude_code --capture both --url {control.url}"
 
     def check(text):

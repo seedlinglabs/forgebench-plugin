@@ -14,6 +14,9 @@ scanner modules from
 
 `truststore/` is the CLI's vendored copy (MIT, `forgebench_session_reviewer/_vendor/truststore`), so the plugin's
 HTTPS calls can verify with the OS trust store when `FORGEBENCH_CA_BUNDLE` adds a root (`../forgebench_tls.py`).
+It is not plain upstream: it carries ForgeBench's locking patch in `_api.py` (`wrap_socket` and `wrap_bio` hold
+`_ctx_lock` while the shared context is changed, so one thread cannot skip another's hostname check). Keep the patch
+when updating, and keep this copy the same as the CLI's.
 
 **Why a copy and not an import.** Claude Code copies an installed plugin into
 its own cache directory (`~/.claude/plugins/cache/...`), so the scanner can

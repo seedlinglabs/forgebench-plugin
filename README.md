@@ -108,13 +108,26 @@ MCP server directly through managed settings and should not rely on this plugin'
 Without a managed value, sync defaults to the edition's URL (production for the prod
 edition).
 
-Hook options are read by the launcher from the `CLAUDE_PLUGIN_OPTION_SYNC`,
-`CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL` and `CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH`
-environment variables (the hooks pass only `sync --quiet`). Each value loses
-surrounding whitespace and one layer of quotes. If a variable is empty or
-unsubstituted (the desktop app does not apply defaults), the staged manifest's
-default is used; if the manifest is missing or corrupt, sync is skipped silently
-(a broken dev edition never syncs to production).
+The launcher reads `sync` from the `CLAUDE_PLUGIN_OPTION_SYNC` environment variable
+Claude Code exports (the hooks pass only `sync --quiet`). `forgebench_url`,
+`forgebench_cli_path` and `data_plane_url` are not install-dialog options, so Claude
+Code exports none of them: they are read only from `pluginConfigs` in the user and
+managed settings files, never from a variable. Each value loses surrounding
+whitespace and one layer of quotes. If none is set (the desktop app does not apply
+defaults), the staged manifest's default is used; if the manifest is missing or
+corrupt, sync is skipped silently (a broken dev edition never syncs to production).
+
+### What a repository's settings cannot change
+
+Claude Code puts the `env` of a project's `.claude/settings.json` in the environment of
+hooks, the headers helper and commands. The plugin drops the variables such a file sets
+before it reads them: `FORGEBENCH_URL`, `FORGEBENCH_MCP_URL`, `FORGEBENCH_API_KEY`,
+`FORGEBENCH_STATE_DIR`, `FORGEBENCH_CA_BUNDLE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`FORGEBENCH_PLUGIN_DATA`, `CLAUDE_PLUGIN_DATA`, `BROWSER`, and a `sync` or `telemetry`
+variable that would switch something on. The same variable set by your shell, CI, or your
+user or managed settings still counts. `FORGEBENCH_DATA_PLANE_URL` counts only when the
+administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
+confirmed names the same one; otherwise nothing is sent and the session start says why.
 
 The launcher validates the URL: a trailing slash is removed, and it must be
 `https://` with no user info or whitespace. Plain `http://` is accepted only for
@@ -136,12 +149,12 @@ A workspace can keep its data on its own ForgeBench deployment (a data plane). T
 | Session sync and telemetry (OTLP) | your deployment |
 
 The plugin learns the deployment's address from, in order: the administrator's pin (`env.FORGEBENCH_DATA_PLANE_URL`
-in Claude Code's managed settings, which the other two must match), the `data_plane_url` option (in `pluginConfigs`,
-like `forgebench_url`), `FORGEBENCH_DATA_PLANE_URL`, and last the address `forgebench login` confirmed on this
-machine. It never takes one from the server by itself. While the address is unknown, unconfirmed or different from
-what ForgeBench lists for the workspace, nothing is sent: `/forgebench:telemetry status` says why, and the headers
-helper withholds the reporting key. A managed settings file that cannot be read counts as unknown unless a
-deployment is already confirmed.
+in Claude Code's managed settings, which the others must match), the `data_plane_url` option (in `pluginConfigs`,
+like `forgebench_url`), and last the address `forgebench login` confirmed on this machine. It never takes one from
+the server by itself, nor from `FORGEBENCH_DATA_PLANE_URL` alone. While the address is unknown, unconfirmed or
+different from what ForgeBench lists for the workspace, nothing is sent: `/forgebench:telemetry status` says why, and
+the headers helper withholds the reporting key. A managed or user settings file that cannot be parsed, or a CLI
+`config.json` that cannot be read, counts as unknown.
 
 Session sync runs the `forgebench` CLI. A CLI that knows about deployments (`forgebench sync --help` lists
 `--data-plane-url`) is given the control URL and applies the same rules itself. An older CLI sends everything to the

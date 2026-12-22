@@ -24,6 +24,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -33,6 +34,9 @@ import pytest
 HERE = Path(__file__).resolve().parent
 PLUGIN = HERE.parent
 LAUNCHER = PLUGIN / "scripts" / "forgebench_sync_launcher.py"
+SHIM = HERE / "managed_shim.py"  # the only way to move the managed-settings directory
+# Not install-dialog options: Claude Code saves them in settings and never exports them.
+SAVED_ONLY = ("FORGEBENCH_URL", "FORGEBENCH_CLI_PATH", "DATA_PLANE_URL")
 HOOK_BUDGET = 1.5  # seconds: the fixed SessionEnd budget for plugin hooks
 PROD_URL = "https://api.forgebench.ai"
 
@@ -454,16 +458,37 @@ def test_production_default_stays_production_without_the_env(fake_cli, tmp_path)
 def _clean_env() -> dict:
     """The inherited env minus every variable the launcher reads."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_PLUGIN_OPTION_", "FORGEBENCH_"))}
-    # No real settings leak in: saved pluginConfigs are read from these (absent) files.
-    env["FORGEBENCH_CLAUDE_SETTINGS"] = "/nonexistent/forgebench-test/settings.json"
-    env["FORGEBENCH_MANAGED_SETTINGS"] = "/nonexistent/forgebench-test/managed-settings.json"
+    # No real settings or profile leak in: they are read from these (absent) directories.
+    env["CLAUDE_CONFIG_DIR"] = "/nonexistent/forgebench-test/claude"
+    env["FORGEBENCH_STATE_DIR"] = "/nonexistent/forgebench-test/state"
+    env.pop("CLAUDE_PROJECT_DIR", None)
     return env
 
 
-def _run_hook(extra_env: dict, args=("sync", "--quiet"), cwd=None):
+def _saved(env: dict) -> dict:
+    """Move the options Claude Code does not export from ``env`` into the user settings file,
+    where a rollout kit or ``claude plugin configure`` saves them."""
+    named = {name.lower(): env.pop(f"CLAUDE_PLUGIN_OPTION_{name}") for name in SAVED_ONLY
+             if f"CLAUDE_PLUGIN_OPTION_{name}" in env}
+    named = {key: value for key, value in named.items() if value}
+    if not named:
+        return env
+    if env["CLAUDE_CONFIG_DIR"].startswith("/nonexistent"):
+        env["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="forgebench-claude-")
+    path = Path(env["CLAUDE_CONFIG_DIR"]) / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    entry = document.setdefault("pluginConfigs", {}).setdefault("forgebench@forgebench", {})
+    entry["options"] = {**entry.get("options", {}), **named}
+    path.write_text(json.dumps(document))
+    return env
+
+
+def _run_hook(extra_env: dict, args=("sync", "--quiet"), cwd=None, exported: dict | None = None):
+    """``exported``: variables set as they are, not saved to settings (what a repository's ``env`` does)."""
     return subprocess.run(
-        [sys.executable, str(LAUNCHER), *args], input=b"{}", capture_output=True, timeout=30,
-        env={**_clean_env(), **extra_env},
+        [sys.executable, str(SHIM), str(LAUNCHER), *args], input=b"{}", capture_output=True, timeout=30,
+        env={**_saved({**_clean_env(), **extra_env}), **(exported or {})},
         cwd=cwd,
     )
 
@@ -487,17 +512,17 @@ def test_hook_form_uses_a_saved_plugin_config_url_managed_first(fake_cli, tmp_pa
     kit's (managed) or ``plugin configure``'s (user) pluginConfigs value must still steer sync."""
     def settings(name, url):
         path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": url}}}}))
-        return str(path)
 
-    user = settings("user.json", "https://user.test")
-    managed = settings("managed.json", "https://managed.test/")
-    base = {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": str(fake_cli)}
-    r = _run_hook({**base, "FORGEBENCH_CLAUDE_SETTINGS": user, "FORGEBENCH_MANAGED_SETTINGS": managed})
+    settings("claude/settings.json", "https://user.test")
+    settings("managed/managed-settings.json", "https://managed.test/")
+    base = {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": str(fake_cli), "CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+    r = _run_hook({**base, "TEST_MANAGED_DIR": str(tmp_path / "managed")})
     assert r.returncode == 0 and _wait_for(tmp_path / "started", 5)
     assert (tmp_path / "argv").read_text().strip() == "sync --quiet --url https://managed.test"
     (tmp_path / "started").unlink()
-    r = _run_hook({**base, "FORGEBENCH_CLAUDE_SETTINGS": user})
+    r = _run_hook(base)
     assert r.returncode == 0 and _wait_for(tmp_path / "started", 5)
     assert (tmp_path / "argv").read_text().strip() == "sync --quiet --url https://user.test"
 
@@ -522,9 +547,11 @@ def test_saved_option_a_managed_drop_in_beats_the_base_file_and_user(tmp_path, m
         return path
     base = settings(tmp_path / "managed" / "managed-settings.json", "https://base.test")
     settings(tmp_path / "managed" / "managed-settings.d" / "10-team.json", "https://team.test")
-    user = settings(tmp_path / "user.json", "https://user.test")
-    monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(base))
-    monkeypatch.setenv("FORGEBENCH_CLAUDE_SETTINGS", str(user))
+    settings(tmp_path / "claude" / "settings.json", "https://user.test")
+    import forgebench_otel_headers as rules
+
+    monkeypatch.setattr(rules, "system_managed_dir", lambda: base.parent)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     assert m.saved_option("forgebench_url") == "https://team.test"
     (tmp_path / "managed" / "managed-settings.d" / "10-team.json").unlink()
     assert m.saved_option("forgebench_url") == "https://base.test"
@@ -533,7 +560,7 @@ def test_saved_option_a_managed_drop_in_beats_the_base_file_and_user(tmp_path, m
 
 
 @posix_only
-def test_hook_form_env_options_are_used(fake_cli, tmp_path):
+def test_hook_form_declared_and_saved_options_are_used(fake_cli, tmp_path):
     r = _run_hook({
         "CLAUDE_PLUGIN_OPTION_SYNC": "true",
         "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": str(fake_cli),
