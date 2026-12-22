@@ -32,7 +32,8 @@ A workspace with its own deployment has two addresses (FB-2191): sign-in stays o
 control plane (``forgebench_url``) and uploads go to the data plane (the ``data_plane_url``
 option, the administrator's pin, ``FORGEBENCH_DATA_PLANE_URL`` or the CLI's saved profile).
 A CLI that knows about planes gets the control URL and applies those rules itself; an older
-one sends everything to ``--url``, so it gets the data plane's, or is not started.
+one sends everything to ``--url``, so it gets the data plane's, or is not started. An older CLI
+keeps keys per URL: without one saved for the deployment's it uploads nothing, and says nothing.
 
 It never fails the hook: whatever goes wrong (CLI missing, bad arguments) the
 exit status is 0 and nothing is printed. The ``--url`` value loses a trailing
@@ -45,7 +46,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import select
 import shutil
 import subprocess
@@ -101,19 +101,9 @@ def is_unset(value: str) -> bool:
 
 def managed_settings_paths() -> list[Path]:
     """Claude Code's managed settings file and its drop-in directory, most specific last."""
-    system = platform.system()
-    if system == "Darwin":
-        base = Path("/Library/Application Support/ClaudeCode")
-    elif system == "Windows":
-        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
-    else:
-        base = Path("/etc/claude-code")
-    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
-    paths = [Path(override)] if override else [base / "managed-settings.json"]
-    drop_in = paths[0].parent / "managed-settings.d"
-    if drop_in.is_dir():
-        paths += sorted(drop_in.glob("*.json"))
-    return paths
+    import forgebench_otel_headers as rules  # same directory
+
+    return rules.managed_paths()
 
 
 def user_settings_path() -> Path:
@@ -328,7 +318,8 @@ def route(args: list[str], executable: str) -> tuple[list[str], dict | None] | N
     paths = managed_settings_paths()
     control = rules.control_of(url, paths)
     plane = option(rules.PLANE_OPTION)
-    if not (plane or rules.pin(paths)[1] or os.environ.get(rules.PLANE_ENV, "").strip()
+    _, pinned, unreadable = rules.pin(paths)  # a file that cannot be read may hold the pin
+    if not (plane or pinned or unreadable or os.environ.get(rules.PLANE_ENV, "").strip()
             or rules.state_of(rules.profile(control)) not in (None, "none")):
         return args, None
     args = list(args)

@@ -13,7 +13,7 @@ scanner modules from
 | `inspect_java_mcp_source.py` | Java agent declarations (stdlib lexer; no MCP call sites) |
 
 `truststore/` is the CLI's vendored copy (MIT, `forgebench_session_reviewer/_vendor/truststore`), so the plugin's
-HTTPS calls verify with the OS trust store; `FORGEBENCH_CA_BUNDLE` adds a root.
+HTTPS calls can verify with the OS trust store when `FORGEBENCH_CA_BUNDLE` adds a root (`../forgebench_tls.py`).
 
 **Why a copy and not an import.** Claude Code copies an installed plugin into
 its own cache directory (`~/.claude/plugins/cache/...`), so the scanner can

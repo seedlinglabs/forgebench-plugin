@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import os
 import shutil
 import ssl
 import subprocess
@@ -72,3 +73,38 @@ def test_with_the_bundle_telemetry_setup_and_scan_upload_reach_it(deployment, mo
     monkeypatch.setenv("FORGEBENCH_CA_BUNDLE", ca)
     assert forgebench_otel.http(f"{url}/v1/auth/whoami") is not None
     assert forgebench_scan.upload(f"{url}/upload", "fbscan_x", b"{}")[0] == 200
+
+
+def _reached(url: str) -> None:
+    assert forgebench_otel.http(f"{url}/v1/auth/whoami") is not None
+    assert forgebench_scan.upload(f"{url}/upload", "fbscan_x", b"{}")[0] == 200
+
+
+@pytest.mark.parametrize("bundle", [False, True], ids=["no-bundle", "with-another-bundle"])
+@pytest.mark.parametrize("variable", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+def test_the_openssl_variables_still_work(deployment, monkeypatch, tmp_path, variable, bundle):
+    """A private CA named the way Python reads it worked before the bundle existed, and must still."""
+    url, ca = deployment
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "FORGEBENCH_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+    if variable == "SSL_CERT_DIR":  # each certificate named after its subject hash
+        subject = subprocess.run(["openssl", "x509", "-hash", "-noout", "-in", ca], check=True,
+                                 capture_output=True, text=True).stdout.strip()
+        (tmp_path / f"{subject}.0").write_bytes(Path(ca).read_bytes())
+        ca = str(tmp_path)
+    monkeypatch.setenv(variable, ca)
+    if bundle:
+        other = tmp_path / "other.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "o.key"),
+                        "-out", str(other), "-days", "30", "-subj", "/CN=Unrelated CA"], check=True,
+                       capture_output=True)
+        monkeypatch.setenv("FORGEBENCH_CA_BUNDLE", str(other))
+    _reached(url)
+
+
+def test_the_scanner_dials_with_pythons_context_when_no_bundle_is_set():
+    scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+    code = f"import sys; sys.path.insert(0, {scripts!r}); import forgebench_scan as s; print(type(s.common.ssl_context()).__module__)"
+    env = {k: v for k, v in os.environ.items() if k != "FORGEBENCH_CA_BUNDLE"}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "ssl"

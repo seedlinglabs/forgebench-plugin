@@ -140,12 +140,18 @@ in Claude Code's managed settings, which the other two must match), the `data_pl
 like `forgebench_url`), `FORGEBENCH_DATA_PLANE_URL`, and last the address `forgebench login` confirmed on this
 machine. It never takes one from the server by itself. While the address is unknown, unconfirmed or different from
 what ForgeBench lists for the workspace, nothing is sent: `/forgebench:telemetry status` says why, and the headers
-helper withholds the reporting key.
+helper withholds the reporting key. A managed settings file that cannot be read counts as unknown unless a
+deployment is already confirmed.
 
 Session sync runs the `forgebench` CLI. A CLI that knows about deployments (`forgebench sync --help` lists
 `--data-plane-url`) is given the control URL and applies the same rules itself. An older CLI sends everything to the
-URL it is given, so it gets the deployment's address, and is not started at all while the address is unknown or
-`FORGEBENCH_API_KEY` is exported.
+URL it is given, so it gets the deployment's address and never the control plane's. It keeps one key per URL and
+normally has none for the deployment, so it then uploads nothing, without saying so: update the CLI. It is not
+started at all while the address is unknown or `FORGEBENCH_API_KEY` is exported.
+
+An exporter `forgebench setup --capture otel` wrote keeps its key in `settings.json`, so the plugin cannot withhold
+it: `/forgebench:telemetry status` and the session start line say that it still sends, and name the command that
+moves it.
 
 A machine with neither a CLI profile, a pin nor the option cannot know that its workspace moved to a deployment
 after telemetry was set up; ForgeBench refuses that telemetry on the control plane.

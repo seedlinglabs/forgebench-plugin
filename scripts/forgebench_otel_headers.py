@@ -23,6 +23,8 @@ forgebench_otel.py import the address rules from here, so there is one copy. Pyt
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import platform
@@ -133,20 +135,61 @@ def state_of(record: dict | None) -> str | None:
 
 
 def managed_paths() -> list[Path]:
-    """forgebench_sync_launcher.managed_settings_paths (tests hold the two equal)."""
+    """Claude Code's managed settings file and drop-ins, where the forgebench CLI looks for them
+    (on Windows Program Files, not ProgramData). A drop-in directory that exists but cannot be
+    listed is returned itself, so that reading it fails: it may hold the pin."""
     system = platform.system()
     if system == "Darwin":
         base = Path("/Library/Application Support/ClaudeCode")
     elif system == "Windows":
-        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
+        base = Path(r"C:\Program Files\ClaudeCode")
     else:
         base = Path("/etc/claude-code")
-    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")
+    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
     paths = [Path(override)] if override else [base / "managed-settings.json"]
     drop_in = paths[0].parent / "managed-settings.d"
-    if drop_in.is_dir():
-        paths += sorted(drop_in.glob("*.json"))
+    try:
+        names = os.listdir(drop_in)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        paths.append(drop_in)
+    else:
+        paths += sorted(drop_in / name for name in names if name.endswith(".json"))
     return paths
+
+
+@contextlib.contextmanager
+def config_lock(directory: Path):
+    """The CLI's lock on ``config.json`` (its ``locking.file_lock`` on ``config.lock``), so that
+    neither side overwrites what the other just saved."""
+    fd = os.open(directory / "config.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # gives up after ten tries: ask again
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EDEADLK, errno.EACCES):
+                        raise
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)  # released when the descriptor closes
+            yield
+    finally:
+        os.close(fd)
 
 
 def pin(paths: list[Path]) -> tuple[str | None, str | None, list[str]]:
@@ -160,7 +203,7 @@ def pin(paths: list[Path]) -> tuple[str | None, str | None, list[str]]:
             document = json.loads(text) if text.strip() else {}
             if not isinstance(document, dict):
                 raise ValueError(path)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError):
             broken.append(str(path))
@@ -342,18 +385,19 @@ def clean_up(settings_path: Path) -> None:
         return
     _write(settings_path, without_export(settings))
     owned_path = Path(__file__).resolve().parent / "config.json"
-    try:
-        config = _read(owned_path)
-    except (OSError, ValueError):
-        return
-    signatures = config.get(OWNED_KEY)
-    if isinstance(signatures, dict) and SOURCE in signatures:
-        signatures = {k: v for k, v in signatures.items() if k != SOURCE}
-        if signatures:
-            config[OWNED_KEY] = signatures
-        else:
-            config.pop(OWNED_KEY)
-        _write(owned_path, config)
+    with config_lock(owned_path.parent):
+        try:
+            config = _read(owned_path)
+        except (OSError, ValueError):
+            return
+        signatures = config.get(OWNED_KEY)
+        if isinstance(signatures, dict) and SOURCE in signatures:
+            signatures = {k: v for k, v in signatures.items() if k != SOURCE}
+            if signatures:
+                config[OWNED_KEY] = signatures
+            else:
+                config.pop(OWNED_KEY)
+            _write(owned_path, config)
 
 
 def main() -> int:

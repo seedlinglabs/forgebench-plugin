@@ -37,13 +37,11 @@ import hashlib
 import html
 import json
 import os
-import platform
 import secrets
 import shlex
 import shutil
 import signal
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -59,6 +57,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forgebench_otel_headers as rules  # noqa: E402  (which address gets what)
 import forgebench_sync_launcher as launcher  # noqa: E402  (same directory; URL rules)
+import forgebench_tls  # noqa: E402
 
 SOURCE = "claude_code"
 OTEL_SUFFIX = rules.OTEL_SUFFIX
@@ -163,19 +162,7 @@ def helper_mode() -> bool:
 
 
 def managed_paths() -> list[Path]:
-    system = platform.system()
-    if system == "Darwin":
-        base = Path("/Library/Application Support/ClaudeCode")
-    elif system == "Windows":
-        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
-    else:
-        base = Path("/etc/claude-code")
-    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
-    paths = [Path(override)] if override else [base / "managed-settings.json"]
-    drop_in = paths[0].parent / "managed-settings.d"
-    if drop_in.is_dir():
-        paths += sorted(drop_in.glob("*.json"))
-    return paths
+    return rules.managed_paths()
 
 
 # --------------------------------------------------------------------------- files
@@ -499,31 +486,22 @@ def owned(env: dict) -> bool:
 
 def record(env: dict | None) -> None:
     path = state_dir() / "config.json"
-    config = read_json(path)
-    signatures = dict(config.get(OWNED_KEY) or {}) if isinstance(config.get(OWNED_KEY), dict) else {}
-    if env is None:
-        signatures.pop(SOURCE, None)
-    else:
-        signatures[SOURCE] = signature(env)
-    if signatures:
-        config[OWNED_KEY] = signatures
-    else:
-        config.pop(OWNED_KEY, None)
-    write_json(path, config)
+    state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    with rules.config_lock(state_dir()):  # the CLI saves its own keys in this file
+        config = read_json(path)
+        signatures = dict(config.get(OWNED_KEY) or {}) if isinstance(config.get(OWNED_KEY), dict) else {}
+        if env is None:
+            signatures.pop(SOURCE, None)
+        else:
+            signatures[SOURCE] = signature(env)
+        if signatures:
+            config[OWNED_KEY] = signatures
+        else:
+            config.pop(OWNED_KEY, None)
+        write_json(path, config)
 
 
 # --------------------------------------------------------------------------- server
-
-
-def _context() -> ssl.SSLContext:
-    """The CLI's rule: the OS trust store plus FORGEBENCH_CA_BUNDLE. Verification stays on."""
-    vendor = Path(__file__).resolve().parent / "_vendor"  # truststore/ and the scanner's ssl_context
-    for entry in (vendor, vendor / "agent_harness_explorer"):
-        if str(entry) not in sys.path:
-            sys.path.append(str(entry))
-    from mcp_discovery_common import ssl_context
-
-    return ssl_context()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -543,7 +521,7 @@ def http(url: str, method: str = "GET", body: dict | None = None, token: str | N
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    handlers = [urllib.request.HTTPSHandler(context=_context())] if url.startswith("https:") else []
+    handlers = [urllib.request.HTTPSHandler(context=forgebench_tls.context())] if url.startswith("https:") else []
     opener = urllib.request.build_opener(_NoRedirect, *handlers)
     with opener.open(request, timeout=timeout) as response:  # noqa: S310 - checked URL
         value = json.loads(response.read(256 * 1024) or b"{}")
@@ -839,12 +817,22 @@ def exporter_moved(settings: dict) -> tuple[str | None, str] | None:
     ``(new address, why)``, the address None while it is unknown."""
     base = endpoint_base(env_of(settings))
     try:
-        target, _ = data_address(export_control(settings))
-    except Refused as exc:
+        target, _ = rules.destination(export_control(settings), configured(rules.PLANE_OPTION), managed_paths())
+    except rules.Held as exc:
         return None, str(exc)
     if rules.canonical(target) == rules.canonical(base):
         return None
     return target, f"this workspace's data now goes to {target}, not {base}"
+
+
+def static_warning(settings: dict, moved: tuple[str | None, str]) -> str:
+    """An exporter with its key in settings.json (``forgebench setup``, or plugin 0.3.1) has no
+    helper to withhold it, so it is not held: it keeps sending until something moves it."""
+    env = env_of(settings)
+    key = bearer(env)
+    fix = (f"run `forgebench setup --tool claude_code --capture both --url {export_control(settings)}`"
+           if key and cli_key(key) else "run /forgebench:telemetry off, then on")
+    return f"Claude Code still sends telemetry to {endpoint_base(env)}: {moved[1]}. To move it, {fix}."
 
 
 def repoint(settings: dict) -> str:
@@ -899,7 +887,7 @@ def cmd_status(args) -> int:
         print(f"Configured: yes, to {env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}; usage on, traces "
               + ("on" if traces else "off") + ". Applies to Claude Code sessions started after the change.")
     if status == "ours" and (moved := exporter_moved(settings)):
-        print(f"Held: {moved[1]}")
+        print(f"Held: {moved[1]}" if our_helper(settings) else f"Warning: {static_warning(settings, moved)}")
     managed = managed_telemetry()
     if managed:
         print("Managed settings set telemetry and win over these: " + ", ".join(managed))
@@ -1057,7 +1045,8 @@ def cmd_traces(args) -> int:
     on = args.state == "on"
     if on:  # turning content on is a consent step: same review as enable
         if moved := exporter_moved(settings):
-            raise Refused(f"{moved[1]}; run /forgebench:telemetry off, then on")
+            raise Refused(f"{moved[1]}; run /forgebench:telemetry off, then on" if our_helper(settings)
+                          else static_warning(settings, moved))
         check_plan(args.confirm, plan_code(export_control(settings), True, path, base))
     attrs = env.get(RESOURCE_KEY) or ""
     email = next((urllib.parse.unquote(p.split("=", 1)[1]) for p in attrs.split(",")
@@ -1431,6 +1420,9 @@ def cmd_setting(args) -> int:
                 message = repoint(settings)
             else:
                 message = f"forgebench · warning: telemetry is held, nothing is sent: {why}"
+        elif (status == "ours" and not mine and key and not managed_telemetry()
+                and (moved := exporter_moved(settings))):
+            message = f"forgebench · warning: {static_warning(settings, moved)}"
         else:
             message = status_line(settings, on)
     except Refused as exc:
@@ -1486,8 +1478,11 @@ def cmd_switch(args) -> int:
     save_telemetry_setting(True)
     settings = read_json(settings_path())
     if exporter_status(env_of(settings)) == "ours" and current_key(settings):
-        if our_helper(settings) and (moved := exporter_moved(settings)):
-            print(repoint(settings) if moved[0] else f"Telemetry is held, nothing is sent: {moved[1]}")
+        if moved := exporter_moved(settings):
+            if not our_helper(settings):
+                print(f"Warning: {static_warning(settings, moved)}")
+            else:
+                print(repoint(settings) if moved[0] else f"Telemetry is held, nothing is sent: {moved[1]}")
             return 0
         print("Telemetry is already on. /forgebench:telemetry status shows what Forgebench received.")
         return 0

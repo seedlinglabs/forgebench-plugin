@@ -8,14 +8,17 @@ Both "addresses" here are fake loopback servers, so every request each one recei
 from __future__ import annotations
 
 import json
+import os
 import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 
-from test_forgebench_otel import FakeServer, data, enable, home, otel, run_helper, settings, write_settings  # noqa: F401
+from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, run_helper, settings,  # noqa: F401
+                                  write_settings)
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
 
 PLANE = "https://plane.corp.test"
@@ -380,3 +383,125 @@ def test_an_address_the_workspace_left_is_still_recognised(home, data, planes):
     _profile(home / "state", {"origin": moved, "state": "confirmed", "previous": [plane.url]}, control.url)
     exporter = {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": plane.url + "/v1/telemetry/otlp"}}
     assert otel.exporter_moved(exporter)[0] == moved
+
+
+# --- an administrator's file that cannot be read may hold the pin ----------------------------------
+
+needs_permissions = pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs file permissions")
+
+
+@pytest.fixture
+def unreadable(tmp_path):
+    """Writes managed settings that cannot be read, in one of the two ways; restores permissions."""
+    drop_in = tmp_path / "managed" / "managed-settings.d"
+
+    def write(how):
+        (tmp_path / "managed").mkdir(exist_ok=True)
+        if how == "broken file":
+            (tmp_path / "managed" / "managed-settings.json").write_text('{"env": {')
+        else:
+            drop_in.mkdir()
+            (drop_in / "50-forgebench.json").write_text(json.dumps({"env": {"FORGEBENCH_DATA_PLANE_URL": PLANE}}))
+            drop_in.chmod(0)
+
+    yield write
+    if drop_in.exists():
+        drop_in.chmod(0o755)
+
+
+UNREADABLE = ["broken file", pytest.param("unlistable drop-in", marks=needs_permissions)]
+
+
+@posix_only
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_an_older_cli_is_not_started_while_the_pin_cannot_be_read(tmp_path, unreadable, how):
+    unreadable(how)
+    assert _sync(tmp_path, _env(tmp_path, _cli(tmp_path, planes=False))) is None
+
+
+@posix_only
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_a_current_cli_is_left_to_hold_while_the_pin_cannot_be_read(tmp_path, unreadable, how):
+    unreadable(how)
+    assert _sync(tmp_path, _env(tmp_path, _cli(tmp_path, planes=True))) == (CONTROL, "")
+
+
+@pytest.mark.parametrize("how", UNREADABLE)
+def test_the_helper_prints_no_key_while_the_pin_cannot_be_read(home, data, planes, capsys, unreadable, how):
+    control, _ = planes
+    control.who["data_plane"] = None
+    assert enable(control, capsys) == 0
+    assert run_helper(home).returncode == 0
+    unreadable(how)
+    out = run_helper(home)
+    assert out.returncode == 1 and out.stdout == "" and "can't be read" in out.stderr
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux", "Windows"])
+def test_every_reader_uses_the_clis_managed_settings_paths(monkeypatch, system):
+    """``hooks.MANAGED_SETTINGS_PATHS`` in the CLI: on Windows, Program Files and never ProgramData."""
+    monkeypatch.delenv("FORGEBENCH_MANAGED_SETTINGS", raising=False)
+    monkeypatch.setattr(otel.rules.platform, "system", lambda: system)
+    expected = {"Darwin": "/Library/Application Support/ClaudeCode", "Linux": "/etc/claude-code",
+                "Windows": r"C:\Program Files\ClaudeCode"}[system]
+    for paths in (otel.managed_paths(), otel.rules.managed_paths(), otel.launcher.managed_settings_paths()):
+        assert str(paths[0]) == str(Path(expected) / "managed-settings.json")
+
+
+# --- an exporter the CLI wrote: the plugin cannot hold it ------------------------------------------
+
+
+def _cli_exporter(home, control, plane, record):
+    (home / "state").mkdir(exist_ok=True)
+    (home / "state" / "credentials.json").write_text(json.dumps({control.url: "sk_cli"}))
+    _profile(home / "state", record, control.url)
+    value = {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                     "OTEL_EXPORTER_OTLP_ENDPOINT": control.url + "/v1/telemetry/otlp",
+                     "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer sk_cli"}}
+    write_settings(home, value)
+    return value
+
+
+@pytest.mark.parametrize("record", [{"origin": "plane", "state": "confirmed"},
+                                    {"origin": None, "state": "unconfirmed", "pending": "plane"}],
+                         ids=["confirmed", "unconfirmed"])
+def test_a_cli_written_exporter_still_pointed_at_us_is_not_called_held(home, data, planes, capsys, monkeypatch,
+                                                                       record):
+    control, plane = planes
+    before = _cli_exporter(home, control, plane, {k: plane.url if v == "plane" else v for k, v in record.items()})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", control.url)
+    command = f"forgebench setup --tool claude_code --capture both --url {control.url}"
+
+    def check(text):
+        assert "still sends" in text and control.url in text and command in text, text
+        assert "Held:" not in text and "already on" not in text
+
+    assert otel.main(["status"]) == 0
+    check(capsys.readouterr().out)
+    for value in ("true", "false"):
+        check(_setting(monkeypatch, capsys, value))
+    assert otel.main(["switch", "on"]) == 0
+    check(capsys.readouterr().out)
+    assert settings(home)["env"] == before["env"] and plane.calls == []
+
+
+# --- config.json belongs to the CLI too ------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name == "nt", reason="holds the CLI's flock")
+def test_the_ownership_record_waits_for_the_clis_config_lock(home):
+    import fcntl
+
+    (home / "state").mkdir(exist_ok=True)
+    config = home / "state" / "config.json"
+    config.write_text("{}")
+    with open(home / "state" / "config.lock", "a") as held:  # the CLI's locking.file_lock
+        fcntl.flock(held, fcntl.LOCK_EX)
+        writer = threading.Thread(target=otel.record, args=({"OTEL_LOGS_EXPORTER": "otlp"},), daemon=True)
+        writer.start()
+        writer.join(0.5)
+        assert writer.is_alive() and config.read_text() == "{}"
+        config.write_text(json.dumps({"data_planes": {CONTROL: CONFIRMED}}))  # what the CLI saved meanwhile
+    writer.join(10)
+    saved = json.loads(config.read_text())
+    assert saved["data_planes"] == {CONTROL: CONFIRMED} and otel.OWNED_KEY in saved
