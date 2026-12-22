@@ -132,6 +132,8 @@ def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
         for name, entry in (configs.items() if isinstance(configs, dict) else ()):
             options = entry.get("options") if isinstance(entry, dict) else None
             value = options.get(key) if isinstance(options, dict) else None
+            if isinstance(value, bool):  # a saved ``false`` is an answer, not an unset option
+                value = str(value).lower()
             if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not is_unset(value):
                 return unquote(value)
     return None

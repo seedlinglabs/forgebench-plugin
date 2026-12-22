@@ -502,7 +502,19 @@ def test_hook_form_uses_a_saved_plugin_config_url_managed_first(fake_cli, tmp_pa
     assert (tmp_path / "argv").read_text().strip() == "sync --quiet --url https://user.test"
 
 
+@pytest.mark.parametrize("saved, enabled", [(False, False), ("false", False), (True, True)])
+def test_a_saved_sync_switch_counts_when_the_hook_gets_no_option(tmp_path, monkeypatch, saved, enabled):
+    """``claude plugin install --config sync=false`` saves a boolean; not every Claude app exports it to hooks."""
+    m = _load_launcher()
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"pluginConfigs": {"forgebench@forgebench": {"options": {"sync": saved}}}}))
+    monkeypatch.setattr(m, "settings_lookup_order", lambda: [path])
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_SYNC", raising=False)
+    assert m.sync_enabled(m.option("sync")) is enabled
+
+
 def test_saved_option_a_managed_drop_in_beats_the_base_file_and_user(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(LAUNCHER).parent))  # as when the hook runs the script
     m = _load_launcher()
     def settings(path, url):
         path.parent.mkdir(parents=True, exist_ok=True)
