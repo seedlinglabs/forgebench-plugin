@@ -1,0 +1,2 @@
+{"type": "user", "timestamp": "2026-03-01T10:00:00.000Z", "sessionId": "session-continue", "uuid": "u1", "cwd": "/repo", "gitBranch": "feature/golden", "message": {"role": "user", "content": "Check the build."}}
+{"type": "assistant", "timestamp": "2026-03-01T10:00:01.000Z", "sessionId": "session-continue", "uuid": "a1", "requestId": "req-msg-c1", "message": {"id": "msg-c1", "role": "assistant", "model": "claude-test", "content": [{"type": "text", "text": "Starting."}], "usage": {"input_tokens": 4, "output_tokens": 2}}}

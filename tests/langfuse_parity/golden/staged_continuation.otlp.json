@@ -1,0 +1,761 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.46.2"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "<random uuid4 per process>"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "unknown_service:python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "langfuse-sdk",
+            "version": "4.18.0",
+            "attributes": [
+              {
+                "key": "public_key",
+                "value": {
+                  "stringValue": "pk-lf-golden"
+                }
+              }
+            ]
+          },
+          "spans": [
+            {
+              "traceId": "95bb9d7520d7bf5a70b06f4380f6e00d",
+              "spanId": "1000000000000006",
+              "parentSpanId": "93e130321e5a1019",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359260000000000",
+              "endTimeUnixNano": "1772359261000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Thanks.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 7}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.cwd",
+                  "value": {
+                    "stringValue": "/repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.project",
+                  "value": {
+                    "stringValue": "repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.git_branch",
+                  "value": {
+                    "stringValue": "feature/golden"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"You're welcome.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "95bb9d7520d7bf5a70b06f4380f6e00d",
+              "spanId": "1000000000000007",
+              "parentSpanId": "1000000000000006",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359260000000000",
+              "endTimeUnixNano": "1772359261000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Check the build.\"}, {\"role\": \"assistant\", \"content\": \"Starting.\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_make\", \"type\": \"function\", \"function\": {\"name\": \"Bash\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_make\", \"tool_name\": \"Bash\", \"output\": \"ok\"}]}, {\"role\": \"assistant\", \"content\": \"Build passes.\"}, {\"role\": \"user\", \"content\": \"Thanks.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"You're welcome.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 15}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 6}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "c1ddebd1a54c8cb763ce8aa690f3cf57",
+              "spanId": "1000000000000001",
+              "parentSpanId": "8c3d3f6420c2109f",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359200000000000",
+              "endTimeUnixNano": "1772359201000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Check the build.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 16}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.cwd",
+                  "value": {
+                    "stringValue": "/repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.project",
+                  "value": {
+                    "stringValue": "repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.git_branch",
+                  "value": {
+                    "stringValue": "feature/golden"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Starting.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "c1ddebd1a54c8cb763ce8aa690f3cf57",
+              "spanId": "1000000000000002",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359200000000000",
+              "endTimeUnixNano": "1772359201000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Check the build.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Starting.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 4, \"output\": 2}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 9}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "c1ddebd1a54c8cb763ce8aa690f3cf57",
+              "spanId": "1000000000000003",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359201000000000",
+              "endTimeUnixNano": "1772359210000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Check the build.\"}, {\"role\": \"assistant\", \"content\": \"Starting.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_make\", \"type\": \"function\", \"function\": {\"name\": \"Bash\"}}]}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 6, \"output\": 3}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 0}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 2}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "c1ddebd1a54c8cb763ce8aa690f3cf57",
+              "spanId": "1000000000000004",
+              "parentSpanId": "1000000000000001",
+              "name": "Tool: Bash",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359210000000000",
+              "endTimeUnixNano": "1772359212000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"command\": \"make\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_name",
+                  "value": {
+                    "stringValue": "Bash"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_id",
+                  "value": {
+                    "stringValue": "toolu_make"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.output_meta",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 2}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "ok"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "c1ddebd1a54c8cb763ce8aa690f3cf57",
+              "spanId": "1000000000000005",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1772359212000000000",
+              "endTimeUnixNano": "1772359213000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-continue"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Check the build.\"}, {\"role\": \"assistant\", \"content\": \"Starting.\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_make\", \"type\": \"function\", \"function\": {\"name\": \"Bash\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_make\", \"tool_name\": \"Bash\", \"output\": \"ok\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Build passes.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 8, \"output\": 3}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 13}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 4}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

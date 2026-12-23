@@ -38,3 +38,11 @@ done
 fails when the two drift. `forgebench_scan.py` hashes this script plus these
 five files into the payload's `scanner.sha256`, so the control plane records
 exactly which scanner produced every upload.
+
+# Vendored: Langfuse Claude Code plugin hook
+
+`langfuse_claude_code/` holds the transcript parser and turn assembly of the official Langfuse
+Claude Code plugin (MIT), pinned to one upstream commit, with a few marked patches. Unlike the
+scanner modules above it is third-party code: `langfuse_claude_code/UPSTREAM.md` records the
+commit, every local change and how to update. `scripts/forgebench_traces.py` runs it, with
+`scripts/forgebench_langfuse_otlp.py` standing in for the Langfuse SDK.

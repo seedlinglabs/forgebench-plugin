@@ -1,0 +1,463 @@
+{
+  "async_agent_completed": {
+    "transcript": "fixtures/upstream/async_agent_completed/transcript.jsonl",
+    "session_id": "session-agent-complete",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "Subagent LLM Call",
+        "Subagent LLM Call",
+        "Subagent: Summarize docs",
+        "Tool: Agent",
+        "Tool: ToolSearch"
+      ]
+    }
+  },
+  "async_agent_deferred": {
+    "transcript": "fixtures/upstream/async_agent_deferred/transcript.jsonl",
+    "session_id": "session-agent-deferred",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "2": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Subagent LLM Call",
+        "Subagent: Long research",
+        "Tool: Agent"
+      ]
+    }
+  },
+  "fork_session": {
+    "transcript": "fixtures/scenarios/fork_session/bbbbbbbb-2222-2222-2222-222222222222.jsonl",
+    "session_id": "bbbbbbbb-2222-2222-2222-222222222222",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "human_wait_question": {
+    "transcript": "fixtures/upstream/human_wait_question/transcript.jsonl",
+    "session_id": "session-wait",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Tool: AskUserQuestion"
+      ]
+    }
+  },
+  "image_turn": {
+    "transcript": "fixtures/scenarios/image_turn/transcript.jsonl",
+    "session_id": "session-image",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Read"
+      ]
+    }
+  },
+  "long_content": {
+    "transcript": "fixtures/scenarios/long_content/transcript.jsonl",
+    "session_id": "session-long",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Tool: mcp__x__raw"
+      ]
+    }
+  },
+  "nested_subagents": {
+    "transcript": "fixtures/upstream/nested_subagents/transcript.jsonl",
+    "session_id": "session-nested",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "2": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Subagent LLM Call",
+        "Subagent LLM Call",
+        "Subagent LLM Call",
+        "Subagent: Inner agent",
+        "Subagent: Outer agent",
+        "Tool: Agent",
+        "Tool: Agent"
+      ]
+    }
+  },
+  "observation_levels": {
+    "transcript": "fixtures/upstream/observation_levels/transcript.jsonl",
+    "session_id": "session-levels",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "Conversational Turn",
+        "Conversational Turn",
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Bash",
+        "Tool: Bash",
+        "Tool: Read"
+      ]
+    }
+  },
+  "simple_turn": {
+    "transcript": "fixtures/upstream/simple_turn/transcript.jsonl",
+    "session_id": "session-simple",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "simple_turn__attached_traceparent": {
+    "transcript": "fixtures/upstream/simple_turn/transcript.jsonl",
+    "session_id": "session-simple",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false",
+      "CC_LANGFUSE_TRACEPARENT": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "simple_turn__session_end_only": {
+    "transcript": "fixtures/upstream/simple_turn/transcript.jsonl",
+    "session_id": "session-simple",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "simple_turn__trace_seed": {
+    "transcript": "fixtures/upstream/simple_turn/transcript.jsonl",
+    "session_id": "session-simple",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false",
+      "CC_LANGFUSE_TRACE_SEED": "golden-seed"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "simple_turn__user_id_and_tags": {
+    "transcript": "fixtures/upstream/simple_turn/transcript.jsonl",
+    "session_id": "session-simple",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false",
+      "LANGFUSE_USER_ID": "golden-user@example.test",
+      "CC_LANGFUSE_TRACE_TAGS": "team-a,ci"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "skill_turn": {
+    "transcript": "fixtures/scenarios/skill_turn/transcript.jsonl",
+    "session_id": "session-skill",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Skill"
+      ]
+    }
+  },
+  "skill_turn__capture_skill_content": {
+    "transcript": "fixtures/scenarios/skill_turn/transcript.jsonl",
+    "session_id": "session-skill",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false",
+      "CC_LANGFUSE_CAPTURE_SKILL_CONTENT": "true"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Skill"
+      ]
+    }
+  },
+  "staged_async_delivery": {
+    "transcript": "fixtures/scenarios/staged_async_delivery",
+    "session_id": "session-gate",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "Stop",
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "2": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Agent"
+      ]
+    }
+  },
+  "staged_continuation": {
+    "transcript": "fixtures/scenarios/staged_continuation",
+    "session_id": "session-continue",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "Stop",
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call"
+      ],
+      "2": [
+        "LLM Call",
+        "LLM Call",
+        "Tool: Bash"
+      ],
+      "3": [
+        "Conversational Turn",
+        "LLM Call"
+      ]
+    }
+  },
+  "staged_teammate": {
+    "transcript": "fixtures/scenarios/staged_teammate",
+    "session_id": "session-teammate",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "2": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Subagent LLM Call",
+        "Subagent: Build issue 4",
+        "Tool: Agent"
+      ]
+    }
+  },
+  "task_notification_task_id_fallback": {
+    "transcript": "fixtures/upstream/task_notification_task_id_fallback/transcript.jsonl",
+    "session_id": "session-task-fallback",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Subagent LLM Call",
+        "Subagent: Fallback agent",
+        "Tool: Agent"
+      ]
+    }
+  },
+  "thinking_turn": {
+    "transcript": "fixtures/scenarios/thinking_turn/transcript.jsonl",
+    "session_id": "session-thinking",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Read"
+      ]
+    }
+  },
+  "tool_turn": {
+    "transcript": "fixtures/upstream/tool_turn/transcript.jsonl",
+    "session_id": "session-tool",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "Tool: Read"
+      ]
+    }
+  },
+  "workflow_subagents": {
+    "transcript": "fixtures/upstream/workflow_subagents/transcript.jsonl",
+    "session_id": "session-workflow",
+    "options": {
+      "CC_LANGFUSE_CAPTURE_IMAGES": "false"
+    },
+    "firings": [
+      "Stop",
+      "SessionEnd"
+    ],
+    "span_names_per_firing": {
+      "1": [
+        "Conversational Turn",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "LLM Call",
+        "Tool: StructuredOutput",
+        "Tool: StructuredOutput",
+        "Tool: Workflow",
+        "Workflow agent: verify-claims/r1",
+        "Workflow agent: verify-claims/r2"
+      ]
+    }
+  }
+}

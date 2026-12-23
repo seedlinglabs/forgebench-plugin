@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "n-1", "timestamp": "2026-01-01T00:00:05.000Z", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "<task-notification>\n<task-id>task-1</task-id>\n<tool-use-id>toolu_agent1</tool-use-id>\n<status>completed</status>\n<result>42 Ergebnisse</result>\n</task-notification>"}}
+{"type": "assistant", "uuid": "a-3", "timestamp": "2026-01-01T00:00:06.000Z", "message": {"id": "msg-3", "role": "assistant", "model": "claude-test", "content": [{"type": "text", "text": "Fertig: 42 Ergebnisse."}]}}

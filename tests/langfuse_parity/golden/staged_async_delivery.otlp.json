@@ -1,0 +1,513 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.46.2"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "<random uuid4 per process>"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "unknown_service:python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "langfuse-sdk",
+            "version": "4.18.0",
+            "attributes": [
+              {
+                "key": "public_key",
+                "value": {
+                  "stringValue": "pk-lf-golden"
+                }
+              }
+            ]
+          },
+          "spans": [
+            {
+              "traceId": "f49cbd0c34095ef6cf22be300f229e6b",
+              "spanId": "1000000000000001",
+              "parentSpanId": "8c3d3f6420c2109f",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225600000000000",
+              "endTimeUnixNano": "1767225606000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-gate"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Starte einen Agent.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-gate"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 19}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "3"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Fertig: 42 Ergebnisse.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "f49cbd0c34095ef6cf22be300f229e6b",
+              "spanId": "1000000000000002",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225600000000000",
+              "endTimeUnixNano": "1767225601000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-gate"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Starte einen Agent.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_agent1\", \"type\": \"function\", \"function\": {\"name\": \"Agent\"}}]}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 0}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "f49cbd0c34095ef6cf22be300f229e6b",
+              "spanId": "1000000000000003",
+              "parentSpanId": "1000000000000001",
+              "name": "Tool: Agent",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225601000000000",
+              "endTimeUnixNano": "1767225602000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-gate"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"prompt\": \"recherchiere\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_name",
+                  "value": {
+                    "stringValue": "Agent"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_id",
+                  "value": {
+                    "stringValue": "toolu_agent1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.output_meta",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 64}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "[{\"text\": \"Async agent launched successfully.\", \"type\": \"text\"}]"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "f49cbd0c34095ef6cf22be300f229e6b",
+              "spanId": "1000000000000004",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225602000000000",
+              "endTimeUnixNano": "1767225604000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-gate"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Starte einen Agent.\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_agent1\", \"type\": \"function\", \"function\": {\"name\": \"Agent\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_agent1\", \"tool_name\": \"Agent\", \"output\": \"[{\\\"text\\\": \\\"Async agent launched successfully.\\\", \\\"type\\\": \\\"text\\\"}]\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Der Agent laeuft im Hintergrund.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 32}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 3}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "f49cbd0c34095ef6cf22be300f229e6b",
+              "spanId": "1000000000000005",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225605000000000",
+              "endTimeUnixNano": "1767225606000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-gate"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Starte einen Agent.\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_agent1\", \"type\": \"function\", \"function\": {\"name\": \"Agent\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_agent1\", \"tool_name\": \"Agent\", \"output\": \"[{\\\"text\\\": \\\"Async agent launched successfully.\\\", \\\"type\\\": \\\"text\\\"}]\"}]}, {\"role\": \"assistant\", \"content\": \"Der Agent laeuft im Hintergrund.\"}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_agent1\", \"tool_name\": \"Agent\", \"output\": \"42 Ergebnisse\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Fertig: 42 Ergebnisse.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 22}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 5}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
