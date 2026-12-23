@@ -196,10 +196,16 @@ def outbox_dir(endpoint: str, key: str) -> Path:
 
 
 def private_dir(path: Path) -> Path:
-    """``path`` (and missing parents) as a 0700 directory."""
+    """``path`` as a 0700 directory; parents it has to create are 0700 too, whatever the umask."""
+    created = []
+    parent = path
+    while not parent.exists() and parent.parent != parent:
+        created.append(parent)
+        parent = parent.parent
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(path, 0o700)
+    for directory in (path, *created):
+        with contextlib.suppress(OSError):
+            os.chmod(directory, 0o700)
     return path
 
 
@@ -558,8 +564,16 @@ def load_hook(options: dict | None = None, state: Path | None = None) -> Any:
     spec = importlib.util.spec_from_file_location(name, VENDORED_HOOK)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if Path(module.STATE_DIR) != state:
+        # Upstream falls back to ~/.claude/state (the official Langfuse plugin's folder) when
+        # ours is unusable: transcript rows would land there, shared and never purged.
+        raise StateFolderUnusable("the trace state folder is not usable")
     _wrap(module)
     return module
+
+
+class StateFolderUnusable(RuntimeError):
+    pass
 
 
 def _log_category(message: Any) -> str:
@@ -1328,7 +1342,11 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
             return 0
     private_dir(traces_dir())
     switch_account(target[0], target[1])
-    hook = load_hook()
+    try:
+        hook = load_hook()
+    except StateFolderUnusable:
+        log("traces skipped: the trace state folder is not writable; nothing written elsewhere")
+        return 0
     context = hook.get_session_id_and_transcript_path(payload)
     if context is not None:
         session_id, transcript = str(context[0]), context[1]

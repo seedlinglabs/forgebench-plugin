@@ -1405,3 +1405,31 @@ def test_a_key_change_while_on_sends_nothing_of_the_old_account_under_the_new_ke
     assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
     assert server.requests[-1]["headers"]["authorization"] == "Bearer sk_other"
     assert "Prompt 2." not in _all_bodies(server)
+
+
+# --------------------------------------------------------------------------- re-review round 3: folders
+
+
+def test_an_unusable_state_folder_never_falls_back_to_the_langfuse_plugins(home, server, tmp_path, monkeypatch):
+    """Opus L4: upstream falls back to ~/.claude/state when its folder is not writable; the hook
+    skips the firing instead and writes nothing there."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    real_access = os.access
+    state = str(traces.traces_dir() / "state")
+    monkeypatch.setattr(os, "access", lambda path, mode, **kw: False if str(path) == state else real_access(path, mode, **kw))
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert server.requests == [] and not (home / ".claude" / "state").exists()
+    assert "state folder is not writable" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+
+
+@posix_only
+def test_missing_parents_are_created_private_whatever_the_umask(home):
+    """Sonnet N2: `otel` commands (no private umask) can create the state folder first."""
+    old = os.umask(0o022)
+    try:
+        traces.bump_watermark()
+    finally:
+        os.umask(old)
+    for path in (traces.otel.state_dir(), traces.traces_dir().parent, traces.traces_dir(), traces.traces_dir() / "locks"):
+        assert path.stat().st_mode & 0o777 == 0o700, path
