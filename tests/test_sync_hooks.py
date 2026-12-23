@@ -53,7 +53,10 @@ WAIT_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgeb
              "args": ["wait-sign-in"], "asyncRewake": True, "timeout": 360}
 ANNOUNCE_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
                  "args": ["announce"], "timeout": 10}
-TELEMETRY_HOOKS = (SETTING_HOOK, WAIT_HOOK, ANNOUNCE_HOOK)
+# FB-2166: each turn's trace, sent from the transcript on Stop and SessionEnd (detached).
+TRACES_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_traces.py",
+               "args": ["hook"], "timeout": 10}
+TELEMETRY_HOOKS = (SETTING_HOOK, WAIT_HOOK, ANNOUNCE_HOOK, TRACES_HOOK)
 
 
 
@@ -84,12 +87,21 @@ def test_session_start_applies_the_telemetry_setting():
     assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 
 
+def test_traces_hook_runs_on_stop_and_session_end_only():
+    groups = _json("hooks/hooks.json")["hooks"]
+    where = sorted(event for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == TRACES_HOOK)
+    assert where == ["SessionEnd", "Stop"]
+    assert [h for g in groups["Stop"] for h in g["hooks"]] == [TRACES_HOOK]  # no sync on Stop
+    script = PLUGIN / "scripts" / "forgebench_traces.py"
+    assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
+
+
 # --- manifests -----------------------------------------------------------------------------------
 
 
 def test_only_the_three_default_sync_hooks():
     entries = _hook_entries()
-    assert set(entries) == {"SessionStart", "SessionEnd", "PostToolUse"}  # no Stop (--on-stop) etc.
+    assert set(entries) == {"SessionStart", "SessionEnd", "PostToolUse"}  # no sync on Stop (--on-stop) etc.
     for event, [entry] in entries.items():
         assert entry["matcher"] == ("Skill" if event == "PostToolUse" else None), event
     flat = json.dumps(_json("hooks/hooks.json"))
