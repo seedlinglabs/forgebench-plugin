@@ -348,10 +348,12 @@ def test_gate(home, server, monkeypatch):
     value["env"].update({"CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1", "OTEL_TRACES_EXPORTER": "otlp"})
     (home / "claude" / "settings.json").write_text(json.dumps(value))
     assert traces.traces_target() is None  # Claude Code exports traces itself: never twice
-    write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"telemetry": False}}})
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"telemetry": False}}})
     assert traces.traces_target() is None  # switched off in the settings file
-    write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}}})
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
     assert traces.traces_target() is None  # Full-transcript traces saved off
+    write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}}})
+    assert traces.traces_target() is not None  # another marketplace's entry: not this edition's
     write_settings(home, server.url)
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
     assert traces.traces_target() is None  # Full-transcript traces off: FB-911 native traces only
