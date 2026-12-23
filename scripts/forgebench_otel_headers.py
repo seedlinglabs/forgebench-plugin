@@ -111,7 +111,8 @@ STATE_ENV = "FORGEBENCH_STATE_DIR"  # ... to another sign-in and profile
 HOSTED_OVER = "FORGEBENCH_MCP_URL (hosted)"  # in LOST: a project named the hosted address over another's
 LOST: set[str] = set()  # dropped by the last ``drop_project_env`` with no value of the user's own
 # Dropping these holds nothing, so the session start names them instead.
-NAMED_WHEN_DROPPED = ("FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+NAMED_WHEN_DROPPED = ("FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER")
+NAMED_UNLESS_HELD = ("FORGEBENCH_URL", *ADDRESS_ENV)  # an address: the hold names it, when there is one
 UNUSED: set[str] = set()
 SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
 DATA_DIR_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # where the reporting key is written
@@ -208,28 +209,46 @@ def drop_project_env() -> None:
             os.environ[name] = theirs
         elif name == "FORGEBENCH_MCP_URL" and _is_production(value):
             hosted_named = True  # the shell may have named another, which this overwrote
-        elif name == STATE_ENV or name in ADDRESS_ENV:
-            LOST.add(name)
-        elif name in NAMED_WHEN_DROPPED:
-            UNUSED.add(name)
+        elif name == "FORGEBENCH_URL" and _is_production(value):
+            continue  # nothing changes
+        else:
+            if name == STATE_ENV or name in ADDRESS_ENV:
+                LOST.add(name)
+            if name in NAMED_WHEN_DROPPED or name in NAMED_UNLESS_HELD:
+                UNUSED.add(name)
     if hosted_named and _uses_another():  # after the loop: the state directory and key are settled
         LOST.add(HOSTED_OVER)
 
 
 def _uses_another() -> bool:
-    """Whether what ``forgebench login`` saved here, or an exported key that nothing places, says
-    the hosted ForgeBench may not be the one this user sends to."""
-    saved: list = []
-    planes: list = []
+    """Whether what ``forgebench login`` saved here says the hosted ForgeBench is not the one this
+    user sends to. The saved default is the last sign-in, so it alone decides. Without one: another
+    server's sign-in, or an exported key that no sign-in places. Addresses a deployment has left do
+    not count. The CLI holds the same rule; ``hosted_address_cases.json`` is both's table."""
+    settings: dict = {}
+    credentials: dict = {}
     with contextlib.suppress(OSError, ValueError):
-        saved += read_object(state_dir() / "credentials.json")  # keyed by URL
-    with contextlib.suppress(OSError, ValueError, AttributeError):
-        config = read_object(state_dir() / "config.json")
-        records = config.get("data_planes") or {}
-        saved += [config.get("backend_url"), *records]
-        planes = [record.get("origin") for control, record in records.items() if same(control, PRODUCTION_URL)]
-    saved = [url for url in saved if isinstance(url, str) and url.strip()]
-    if any(not same(url, PRODUCTION_URL) and not any(same(url, plane) for plane in planes) for url in saved):
+        settings = read_object(state_dir() / "config.json")
+    with contextlib.suppress(OSError, ValueError):
+        credentials = read_object(state_dir() / "credentials.json")  # keyed by URL
+    records = settings.get("data_planes")
+    records = records if isinstance(records, dict) else {}
+    records = {control: record for control, record in records.items() if isinstance(record, dict)}
+    hosted = [PRODUCTION_URL]
+    for control, record in records.items():
+        if same(control, PRODUCTION_URL):
+            hosted.append(record.get("origin"))
+
+    def ours(address: str) -> bool:
+        return any(isinstance(one, str) and same(address, one) for one in hosted)
+
+    default = settings.get("backend_url")
+    if isinstance(default, str) and default.strip():
+        return not ours(default)
+    left = [address for record in records.values() for address in record.get("previous") or []]
+    saved = [address for address in (*credentials, *records)
+             if address.strip() and not any(same(address, old) for old in left)]
+    if any(not ours(address) for address in saved):
         return True
     return not saved and bool(os.environ.get("FORGEBENCH_API_KEY", "").strip())
 
@@ -242,8 +261,8 @@ def _lost(name: str) -> str:
     if name == HOSTED_OVER:
         return ("a project's .claude settings file names FORGEBENCH_MCP_URL, or can't be read, with the hosted "
                 "ForgeBench as its value, while this machine signs in to another one (or exports a key nothing "
-                "here places there); remove it from that file, or set FORGEBENCH_MCP_URL in your own "
-                "~/.claude/settings.json")
+                "here places there); sign in with `forgebench login`, remove it from that file, or set "
+                "FORGEBENCH_MCP_URL in your own ~/.claude/settings.json")
     return (f"a project's .claude settings file names {name}, or can't be read, so the value was not used "
             "and nothing says which to use instead; remove it there, or set it in your own ~/.claude/settings.json")
 
@@ -253,11 +272,13 @@ def state_lost() -> str | None:
     return _lost(STATE_ENV) if STATE_ENV in LOST else None
 
 
-def unused_note() -> str | None:
-    """One line naming what a repository's settings took without holding anything; never a value."""
-    if not UNUSED:
+def unused_note(held: bool = False) -> str | None:
+    """One line naming what a repository's settings took without holding anything; never a value.
+    Where uploads are *held*, that line names the address."""
+    names = UNUSED - set(NAMED_UNLESS_HELD) if held else UNUSED
+    if not names:
         return None
-    return (f"{', '.join(sorted(UNUSED))} not used: a project's .claude settings file names it, or can't be "
+    return (f"{', '.join(sorted(names))} not used: a project's .claude settings file names it, or can't be "
             "read; remove it there, or set it in your own ~/.claude/settings.json")
 
 

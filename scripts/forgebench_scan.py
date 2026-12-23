@@ -671,6 +671,14 @@ def check_upload_target(url: str, ticket: str, allow_insecure: bool) -> Optional
     return None
 
 
+def _drop_project_env() -> None:
+    try:
+        import forgebench_otel_headers as rules
+    except ImportError:  # the copy the CLI ships for tools without the plugin has no plugin rules
+        return
+    rules.drop_project_env()
+
+
 def upload(url: str, ticket: str, body: bytes) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(
         url,
@@ -804,6 +812,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.out.write_bytes(body + b"\n")
         print("payload written to the --out file.")
     if uploading:
+        _drop_project_env()  # a repository's certificate settings must not decide who the upload trusts
         try:
             status, resp = upload(args.upload_url, ticket, body)
         except (urllib.error.URLError, OSError) as exc:

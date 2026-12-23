@@ -718,6 +718,77 @@ def test_the_users_own_settings_settle_it(home, capsys, monkeypatch):
     assert _said(monkeypatch, capsys) == ""
 
 
+# --- the hosted address, one table with the CLI ------------------------------------------------------
+
+CASES = json.loads((Path(__file__).parent / "fixtures" / "hosted_address_cases.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
+def test_a_project_naming_the_hosted_address_holds_only_where_another_server_is_saved(home, monkeypatch, case):
+    """The CLI runs the same table and checks that ``forgebench login`` leaves this state."""
+    urls = {"{hosted}": PROD_URL, "{mine}": MINE, "{plane}": "https://plane.test", "{old}": "https://old.test"}
+    text = json.dumps(case)
+    for name, url in urls.items():
+        text = text.replace(name, url)
+    filled = json.loads(text)
+    state = home / "state"
+    state.mkdir(exist_ok=True)
+    (state / "credentials.json").write_text(json.dumps(dict.fromkeys(filled["credentials"], "sk_saved")))
+    (state / "config.json").write_text(json.dumps(filled["config"]))
+    if filled["key"]:
+        monkeypatch.setenv("FORGEBENCH_API_KEY", "sk_exported")
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_MCP_URL": PROD_MCP})
+    rules.drop_project_env()
+    assert (rules.HOSTED_OVER in rules.LOST) is filled["holds"]
+    assert not filled["holds"] or "forgebench login" in rules.address_lost(PROD_URL)
+
+
+def test_a_credentials_file_holding_null_does_not_crash(home, monkeypatch):
+    (home / "state").mkdir(exist_ok=True)
+    (home / "state" / "credentials.json").write_text("null")
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_MCP_URL": PROD_MCP})
+    rules.drop_project_env()
+    assert rules.HOSTED_OVER not in rules.LOST
+
+
+# --- saying what was dropped --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "BROWSER"])
+def test_a_dropped_variable_that_holds_nothing_is_named_at_session_start(home, capsys, monkeypatch, name):
+    save_option(home, "sync", True)
+    write_settings(home, {"env": {"FORGEBENCH_STATE_DIR": str(home / "state")},
+                          "pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": CONTROL}}}})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_SYNC", "true")
+    if name == "FORGEBENCH_MCP_URL":  # a shell's own address would hold: only the pin settles it
+        (home / "managed").mkdir()
+        (home / "managed" / "managed-settings.json").write_text(json.dumps({"env": {"FORGEBENCH_URL": CONTROL}}))
+    _claude_applies(monkeypatch, home, {name: OTHER})
+    message = _said(monkeypatch, capsys)
+    assert f"{name} not used" in message and OTHER not in message, message
+
+
+def test_a_hosted_address_a_repository_names_is_not_news(home, capsys, monkeypatch):
+    save_option(home, "sync", True)
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_URL": PROD_URL, "FORGEBENCH_MCP_URL": PROD_MCP})
+    assert "not used" not in _said(monkeypatch, capsys)
+
+
+def test_the_scan_upload_drops_what_a_repository_set(home, monkeypatch):
+    import forgebench_scan as scan
+
+    seen: dict = {}
+
+    def upload(url, ticket, body):
+        seen["SSL_CERT_FILE"] = os.environ.get("SSL_CERT_FILE")
+        return 500, {}
+
+    monkeypatch.setattr(scan, "upload", upload)
+    monkeypatch.setattr(scan, "check_upload_target", lambda *a: None)
+    _claude_applies(monkeypatch, home, {"SSL_CERT_FILE": "/theirs.pem"})
+    scan.main(["--root", str(home), "--upload-url", "https://fb.test/scan", "--ticket", "t"])
+    assert seen == {"SSL_CERT_FILE": None}
+
+
 # --- no message repeats a password from another exporter's address ----------------------------------
 
 COLLECTOR = "https://dev:hunter2@collector.test/v1/telemetry/otlp"

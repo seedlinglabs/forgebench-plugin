@@ -1,0 +1,17 @@
+{
+  "about": "A project names the hosted FORGEBENCH_MCP_URL: does this machine hold? The same file is in the CLI and in the plugin. 'logins' is how the CLI test reaches the state with real sign-ins; 'credentials' and 'config' are what those leave.",
+  "cases": [
+    {"id": "nothing saved", "logins": [], "credentials": [], "config": {}, "key": false, "holds": false},
+    {"id": "an exported key and nothing saved", "logins": [], "credentials": [], "config": {}, "key": true, "holds": true},
+    {"id": "signed in to the hosted one", "logins": ["{hosted}"], "credentials": ["{hosted}"], "config": {"backend_url": "{hosted}"}, "key": false, "holds": false},
+    {"id": "hosted, with an exported key", "logins": ["{hosted}"], "credentials": ["{hosted}"], "config": {"backend_url": "{hosted}"}, "key": true, "holds": false},
+    {"id": "signed in to another server", "logins": ["{mine}"], "credentials": ["{mine}"], "config": {"backend_url": "{mine}"}, "key": false, "holds": true},
+    {"id": "another server, with an exported key", "logins": ["{mine}"], "credentials": ["{mine}"], "config": {"backend_url": "{mine}"}, "key": true, "holds": true},
+    {"id": "another server, then the hosted one", "logins": ["{mine}", "{hosted}"], "credentials": ["{mine}", "{hosted}"], "config": {"backend_url": "{hosted}"}, "key": false, "holds": false},
+    {"id": "the hosted one, then another server", "logins": ["{hosted}", "{mine}"], "credentials": ["{hosted}", "{mine}"], "config": {"backend_url": "{mine}"}, "key": false, "holds": true},
+    {"id": "no saved default, only another server", "credentials": ["{mine}"], "config": {}, "key": false, "holds": true},
+    {"id": "no saved default, only the hosted one", "credentials": ["{hosted}"], "config": {}, "key": false, "holds": false},
+    {"id": "a key under an earlier deployment address", "credentials": ["{hosted}", "{old}"], "config": {"data_planes": {"{hosted}": {"origin": "{plane}", "state": "confirmed", "previous": ["{old}"]}}}, "key": false, "holds": false},
+    {"id": "the saved default is the hosted deployment", "credentials": ["{hosted}"], "config": {"backend_url": "{plane}", "data_planes": {"{hosted}": {"origin": "{plane}", "state": "confirmed"}}}, "key": false, "holds": false}
+  ]
+}

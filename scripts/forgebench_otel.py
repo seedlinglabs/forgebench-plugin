@@ -1461,8 +1461,9 @@ def warnings() -> list[str | None]:
     """What the session start and ``status`` add: held uploads, variables not used, the CA bundle."""
     on = (launcher.sync_enabled(launcher.option("sync") or "false")
           or (launcher.option("telemetry") or "false").strip().lower() in launcher.SYNC_ON)
-    notes = (rules.unused_note() if on else None, forgebench_tls.bundle_problem())
-    return [sync_held(), *(f"forgebench · warning: {note}" for note in notes if note)]
+    held = sync_held()
+    notes = (rules.unused_note(held is not None) if on else None, forgebench_tls.bundle_problem())
+    return [held, *(f"forgebench · warning: {note}" for note in notes if note)]
 
 
 def cmd_setting(args) -> int:
