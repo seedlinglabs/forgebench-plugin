@@ -895,7 +895,7 @@ def test_retry_after_is_honoured(home, raw_server):
     assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now) == 0
     assert len(raw_server.requests) == 1  # too busy: the rest wait; a long Retry-After is not slept
     meta = traces.load_meta(traces.outbox_dir(endpoint, "k"))
-    assert meta[first.name]["attempts"] == 1 and meta[first.name]["next"] == pytest.approx(now + 900)
+    assert meta[first.name]["next"] == pytest.approx(now + 900) and "attempts" not in meta[first.name]
     raw_server.requests.clear()
     assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now + 60) == 0 and raw_server.requests == []
     _answer(raw_server, 200, b"{}")
@@ -903,6 +903,7 @@ def test_retry_after_is_honoured(home, raw_server):
 
 
 def test_a_poison_batch_does_not_block_later_ones_and_is_dropped_after_max_attempts(home, raw_server, monkeypatch):
+    """Each drain sends a new batch while the poison one fails: its failures are its own."""
     endpoint = raw_server.endpoint
     poison = traces.stash(traces.outbox_dir(endpoint, "k"), b'{"poison":1}')
     good = traces.stash(traces.outbox_dir(endpoint, "k"), b'{"good":1}')
@@ -918,9 +919,33 @@ def test_a_poison_batch_does_not_block_later_ones_and_is_dropped_after_max_attem
     assert not good.exists() and poison.exists()
     for attempt in range(2, traces.MAX_ATTEMPTS + 1):
         now += traces.MAX_RETRY_AFTER + 1
+        traces.stash(traces.outbox_dir(endpoint, "k"), b'{"turn":%d}' % attempt)  # a new turn's batch
         traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now)
     assert not poison.exists()
     assert f"dropped after {traces.MAX_ATTEMPTS} attempts" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+
+
+@pytest.mark.parametrize("failure", [traces.Result("retry", "HTTP 502", 502), traces.Result("retry", "HTTP 302", 302),
+                                     traces.Result("retry", "HTTP 200 without an OTLP answer", 200),
+                                     traces.Result("retry", "HTTP 404", 404)])
+def test_a_long_outage_keeps_the_outbox_up_to_the_age_bound(home, monkeypatch, failure):
+    """Opus E10 / Sonnet L3: 3 h of a server-wide failure with a Stop every 5 minutes: every
+    batch is kept (nothing got through, so no attempt counts) until OUTBOX_MAX_AGE."""
+    endpoint, key = "https://x.example/v1/telemetry/otlp/v1/traces", "k"
+    directory = traces.outbox_dir(endpoint, key)
+    for i in range(5):
+        traces.stash(directory, b'{"n":%d}' % i)
+    tries = []
+    monkeypatch.setattr(traces, "post", lambda *a, **k: tries.append(1) or failure)
+    now = time.time()
+    traces.drain(endpoint, key, "d", sleep=no_sleep, now=now)
+    assert len(traces.load_meta(directory)) == traces.PROBE_FAILURES  # a probe, not the whole outbox
+    for minute in range(5, 3 * 60, 5):
+        traces.drain(endpoint, key, "d", sleep=no_sleep, now=now + minute * 60)
+    assert len(traces._batch_files(directory)) == 5
+    assert all("attempts" not in v for v in traces.load_meta(directory).values())
+    traces.drain(endpoint, key, "d", sleep=no_sleep, now=now + traces.OUTBOX_MAX_AGE + 3600)
+    assert traces._batch_files(directory) == []
 
 
 def test_offline_keeps_everything_and_counts_no_attempt(home, monkeypatch):

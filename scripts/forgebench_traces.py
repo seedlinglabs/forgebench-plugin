@@ -144,8 +144,9 @@ MAX_INLINE_WAIT = 5.0  # a longer Retry-After is honoured across firings instead
 MAX_RETRY_AFTER = 3600.0
 RETRY_STATUSES = frozenset({301, 302, 303, 307, 308, 404, 405, 408, 425, 429})  # and every 5xx
 THROTTLED = frozenset({429, 503})  # the server is busy: stop this drain, later batches would wait too
-MAX_ATTEMPTS = 8  # firings that got a retryable answer for one batch, then it is dropped
-ATTEMPT_BACKOFF = 60.0  # seconds, doubled per attempt, at most MAX_RETRY_AFTER
+MAX_ATTEMPTS = 8  # retryable answers for one batch while others were sent, then it is dropped
+ATTEMPT_BACKOFF = 60.0  # seconds, doubled per failure, at most MAX_RETRY_AFTER
+PROBE_FAILURES = 2  # retryable answers in a row with nothing sent: the server is down, stop
 CLOCK_SKEW = 300.0  # seconds a stored watermark may lie ahead of this clock before it is reset
 SESSION_LOCK_TIMEOUT = 60.0
 SESSION_END_LOCK_TIMEOUT = 300.0
@@ -1154,9 +1155,13 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
     stashed. Returns the number of batches that left the outbox (sent, refused or given up).
 
     No answer (offline): stop, everything stays. 401: stop, everything stays. A retryable
-    answer counts an attempt for that batch and backs it off (Retry-After honoured); later
-    batches still go, except after 429/503 (the server is busy: with a Retry-After, no batch is
-    tried before it ends). After MAX_ATTEMPTS the batch is dropped and logged."""
+    answer backs that batch off (Retry-After honoured) and later batches still go, except after
+    429/503 (the server is busy: with a Retry-After, no batch is tried before it ends). It counts
+    as an attempt against that batch only when another batch was sent in the same drain (then the
+    failure is the batch's own); after MAX_ATTEMPTS such attempts the batch is dropped and logged.
+    When nothing gets through (PROBE_FAILURES retryable answers in a row and nothing sent: an
+    outage, a captive portal, a route not deployed yet) the drain stops and nothing counts, as
+    when offline: the batches stay up to OUTBOX_MAX_AGE."""
     now = time.time() if now is None else now
     directory = outbox_dir(endpoint, key)
     drop_other_outboxes(directory, now)
@@ -1166,6 +1171,8 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
     if _number(meta.get(BUSY_KEY)) > now:
         return 0  # the server asked for a pause: nothing is tried before it ends
     meta.pop(BUSY_KEY, None)
+    failed: list[tuple[Path, Result]] = []
+    sent = False
     try:
         for path in _batch_files(directory):
             entry = meta.get(path.name) if isinstance(meta.get(path.name), dict) else {}
@@ -1179,8 +1186,10 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
             if result.outcome in ("sent", "drop"):
                 if result.outcome == "drop":
                     log(f"batch {path.name} refused, not resent: {result.detail}")
-                elif result.detail:
-                    log(f"batch {path.name} sent; {result.detail}")
+                else:
+                    sent = True
+                    if result.detail:
+                        log(f"batch {path.name} sent; {result.detail}")
                 with contextlib.suppress(OSError):
                     path.unlink()
                 meta.pop(path.name, None)
@@ -1192,21 +1201,32 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
             if result.outcome == "offline":
                 log(f"batch {path.name} kept for the next run: {result.detail}")
                 break
+            failures = int(_number(entry.get("failures"))) + 1
+            meta[path.name] = {**entry, "failures": failures,
+                               "next": now + max(result.retry_after, attempt_backoff(failures))}
+            if result.status in THROTTLED:
+                log(f"batch {path.name} kept: the server is busy ({result.detail})")
+                if result.retry_after:
+                    meta[BUSY_KEY] = now + result.retry_after
+                break
+            failed.append((path, result))
+            if not sent and len(failed) >= PROBE_FAILURES:
+                break  # nothing gets through: the server, not a batch
+        for path, result in failed:
+            if not sent:
+                log(f"batch {path.name} kept, nothing got through ({result.detail}); no attempt counted")
+                continue
+            entry = meta[path.name]
             attempts = int(_number(entry.get("attempts"))) + 1
             if attempts >= MAX_ATTEMPTS:
                 with contextlib.suppress(OSError):
                     path.unlink()
                 meta.pop(path.name, None)
                 done += 1
-                log(f"batch {path.name} dropped after {attempts} attempts: {result.detail}")
+                log(f"batch {path.name} dropped after {attempts} attempts while other batches were sent: {result.detail}")
             else:
-                meta[path.name] = {"attempts": attempts,
-                                   "next": now + max(result.retry_after, attempt_backoff(attempts))}
+                entry["attempts"] = attempts
                 log(f"batch {path.name} kept, attempt {attempts} of {MAX_ATTEMPTS}: {result.detail}")
-            if result.status in THROTTLED:
-                if result.retry_after:
-                    meta[BUSY_KEY] = now + result.retry_after
-                break
     finally:
         save_meta(directory, meta)
     return done
