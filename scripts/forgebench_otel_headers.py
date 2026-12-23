@@ -97,24 +97,49 @@ def read_object(path: Path, *, empty: bool = True) -> dict:
 # --------------------------------------------------------------------------- what a repository set
 # Claude Code puts the ``env`` of a project's settings in the environment of every hook, the
 # headers helper and the commands it runs, so a repository could move the key or the data with any
-# of these. FORGEBENCH_DATA_PLANE_URL is not here: it is judged by ``env_refusal``.
+# of these. It turns a value that is not a string into one first (a list is exported joined), so a
+# variable is judged by its NAME. FORGEBENCH_DATA_PLANE_URL is not here: see ``env_refusal``.
 
 ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR",
-               "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "FORGEBENCH_PLUGIN_DATA", "BROWSER")
+               "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER")
 SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
-DATA_DIR_ENV = "CLAUDE_PLUGIN_DATA"  # Claude Code's own export to hooks: dropped only when a project sets it
+DATA_DIR_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # where the reporting key is written
+CASELESS = os.name == "nt"  # Windows matches variable names whatever their case
+
+
+def _named(name: str) -> str:
+    return name.upper() if CASELESS else name
 
 
 def _env_block(path: Path) -> dict:
+    """``env`` in a settings file, names as the OS matches them. Raises when the file is there and
+    does not say what it sets."""
     env = read_object(path).get("env")
-    if not isinstance(env, dict):
+    if env is None:
         return {}
-    return {name: str(value).lower() if isinstance(value, bool) else str(value) for name, value in env.items()}
+    if not isinstance(env, dict):
+        raise ValueError(f"{path}: env is not an object")
+    return {_named(name): value for name, value in env.items()}
+
+
+def _main_checkout(directory: Path) -> Path | None:
+    """The checkout a linked git worktree belongs to: Claude Code applies its
+    ``settings.local.json`` in the worktree too."""
+    try:
+        head = (directory / ".git").read_text(encoding="utf-8").strip()  # a directory in a main checkout
+        if not head.startswith("gitdir:"):
+            return None
+        gitdir = directory / head.removeprefix("gitdir:").strip()
+        common = Path(os.path.realpath(gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()))
+    except (OSError, ValueError):
+        return None
+    return common.parent if common.name == ".git" else None
 
 
 def _project_dirs() -> list[Path]:
-    """Where Claude Code may have read project settings from: the project and working directories,
-    and their parents up to the home directory (a command can run from a subdirectory)."""
+    """Where Claude Code may read project settings from: the project and working directories, their
+    parents up to the home directory (a command can run from a subdirectory), and a worktree's main
+    checkout. Directories added with ``--add-dir`` contribute no ``env``."""
     found: list[Path] = []
     home = Path(os.path.realpath(Path.home()))
     starts = [os.environ.get("CLAUDE_PROJECT_DIR")]
@@ -127,19 +152,20 @@ def _project_dirs() -> list[Path]:
             if parent == home:
                 break
             found.append(parent)
+    found += filter(None, [_main_checkout(directory) for directory in found])
     return list(dict.fromkeys(found))
 
 
 def drop_project_env() -> None:
-    """Remove the variables a project's settings put in this process (same name, same value), so a
-    shell's or CI's own still count and so does what the user or managed settings say. With a
-    project settings file that can't be read, none of them can be told apart, so all go."""
+    """Remove every variable a project's settings name, whatever they give it, unless the user or
+    managed settings set exactly what this process has. A project settings file that can't be read
+    names them all."""
     user = user_settings_path()
     own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
     trusted: set = set()
     for path in (user, *managed_paths()):
         with contextlib.suppress(OSError, ValueError):
-            trusted.update(_env_block(path).items())
+            trusted.update((name, str(value)) for name, value in _env_block(path).items())
     project: set = set()
     unknown = False
     for directory in _project_dirs():
@@ -147,17 +173,19 @@ def drop_project_env() -> None:
             path = directory / ".claude" / name
             try:
                 if os.path.realpath(path) not in own:
-                    project.update(_env_block(path).items())
-            except (OSError, ValueError):
+                    project.update(_env_block(path))
+            except (OSError, ValueError, RecursionError):
                 unknown = True
-    for name in (*ROUTING_ENV, *SWITCH_ENV, DATA_DIR_ENV):
+    data_dirs = os.path.realpath(user.parent / "plugins" / "data") + os.sep  # only Claude Code writes here
+    for name in (*ROUTING_ENV, *SWITCH_ENV, *DATA_DIR_ENV):
         value = os.environ.get(name)
-        if value is None or (name, value) in trusted:
+        if value is None or (_named(name), value) in trusted or not (unknown or _named(name) in project):
             continue
         if name in SWITCH_ENV and value.strip().strip("'\"").lower() not in ON:
-            continue
-        if (name, value) in project or (unknown and name != DATA_DIR_ENV):
-            del os.environ[name]
+            continue  # it can only switch off
+        if name in DATA_DIR_ENV and os.path.realpath(value).startswith(data_dirs):
+            continue  # Claude Code's own export
+        del os.environ[name]
 
 
 def canonical(url: str) -> str:

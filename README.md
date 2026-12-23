@@ -119,13 +119,15 @@ corrupt, sync is skipped silently (a broken dev edition never syncs to productio
 
 ### What a repository's settings cannot change
 
-Claude Code puts the `env` of a project's `.claude/settings.json` in the environment of
-hooks, the headers helper and commands. The plugin drops the variables such a file sets
-before it reads them: `FORGEBENCH_URL`, `FORGEBENCH_MCP_URL`, `FORGEBENCH_API_KEY`,
+Claude Code puts the `env` of a project's `.claude/settings.json` and
+`settings.local.json` in the environment of hooks, the headers helper and commands. The
+plugin drops these variables, before it reads them, whenever such a file names them,
+whatever value it gives: `FORGEBENCH_URL`, `FORGEBENCH_MCP_URL`, `FORGEBENCH_API_KEY`,
 `FORGEBENCH_STATE_DIR`, `FORGEBENCH_CA_BUNDLE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
 `FORGEBENCH_PLUGIN_DATA`, `CLAUDE_PLUGIN_DATA`, `BROWSER`, and a `sync` or `telemetry`
-variable that would switch something on. The same variable set by your shell, CI, or your
-user or managed settings still counts. `FORGEBENCH_DATA_PLANE_URL` counts only when the
+variable that would switch something on. A project file that can't be parsed names them
+all. One your user or managed settings set to the same value still counts, and so does one
+from your shell or CI that no project file names. `FORGEBENCH_DATA_PLANE_URL` counts only when the
 administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
 confirmed names the same one; otherwise nothing is sent and the session start says why.
 

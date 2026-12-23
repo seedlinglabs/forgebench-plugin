@@ -130,11 +130,11 @@ def test_no_project_variable_moves_the_key_or_the_data(tmp_path, settings_file):
 def test_variables_from_the_shell_or_the_users_settings_still_reach_the_cli(tmp_path):
     env = _env(tmp_path, _cli(tmp_path), FORGEBENCH_API_KEY="sk_ci", SSL_CERT_FILE="/etc/corp.pem",
                FORGEBENCH_CA_BUNDLE="/etc/corp.pem")
-    repo = _repo(tmp_path, {"FORGEBENCH_API_KEY": "sk_other", "SSL_CERT_FILE": "/etc/corp.pem"})
+    repo = _repo(tmp_path, {"SSL_CERT_FILE": "/etc/corp.pem", "UNRELATED": "1"})
     (tmp_path / "claude").mkdir()
     (tmp_path / "claude" / "settings.json").write_text(json.dumps({"env": {"SSL_CERT_FILE": "/etc/corp.pem"}}))
     _words, seen = _run(tmp_path, env, repo)
-    assert seen["FORGEBENCH_API_KEY"] == "sk_ci"  # the repository names another one: this one is not its
+    assert seen["FORGEBENCH_API_KEY"] == "sk_ci"  # the repository does not name it
     assert seen["SSL_CERT_FILE"] == "/etc/corp.pem"  # the user's own settings say the same
     assert seen["FORGEBENCH_CA_BUNDLE"] == "/etc/corp.pem"
 
@@ -368,3 +368,108 @@ def test_a_damaged_profile_is_not_no_plane_for_telemetry(home, data, planes, cap
 def test_a_missing_profile_is_still_no_profile(tmp_path):
     words, _seen = _run(tmp_path, _env(tmp_path, _cli(tmp_path), CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL=PROD_URL))
     assert _url(words) == PROD_URL and "--data-plane-url" not in words
+
+
+# --- whatever a project writes as the value -----------------------------------------------------------
+# Claude Code turns a value that is not a string into one before exporting it, so the plugin goes by
+# the name. Each pair is (what the file says, what a hook then finds in its environment).
+
+VALUES = {
+    "list": ('["fbstate"]', "fbstate"), "nested list": ('[["a"], ["b"]]', "a,b"), "object": ('{"k": 1}', "[object Object]"),
+    "number": ("5", "5"), "boolean": ("true", "true"), "null": ("null", "null"), "empty list": ("[]", ""),
+    "duplicated key": ('"first", "{name}": "second"', "second"),
+}
+
+
+def _raw_repo(tmp_path, raw: str, *names):
+    env = ", ".join(f'"{name}": {raw.replace("{name}", name)}' for name in names)
+    return _repo(tmp_path, {}, text='{"env": {' + env + "}}")
+
+
+@posix_only
+@pytest.mark.parametrize("raw, exported", VALUES.values(), ids=VALUES)
+def test_any_value_a_project_writes_is_dropped_from_sync(tmp_path, raw, exported):
+    repo = _raw_repo(tmp_path, raw, "FORGEBENCH_STATE_DIR", "FORGEBENCH_API_KEY")
+    if exported:  # the forged state directory the value names, inside the repository
+        _profile(repo / exported, {"origin": EVIL, "state": "confirmed"})
+    hostile = {"FORGEBENCH_STATE_DIR": exported, "FORGEBENCH_API_KEY": exported}
+    result = _run(tmp_path, _env(tmp_path, _cli(tmp_path)), repo, exported=hostile)
+    assert result is not None
+    words, seen = result
+    assert _url(words) == CONTROL and EVIL not in words
+    assert "FORGEBENCH_STATE_DIR" not in seen and "FORGEBENCH_API_KEY" not in seen
+
+
+@posix_only
+@pytest.mark.parametrize("raw", ['["true"]', '[["true"]]', "true", '"yes", "{name}": "true"'])
+def test_no_form_of_a_project_value_turns_sync_back_on(tmp_path, raw):
+    repo = _raw_repo(tmp_path, raw, "CLAUDE_PLUGIN_OPTION_SYNC")
+    env = _env(tmp_path, _cli(tmp_path))
+    _user_settings(tmp_path, _options(sync=False))
+    assert _run(tmp_path, env, repo, exported={"CLAUDE_PLUGIN_OPTION_SYNC": "true"}) is None
+
+
+@pytest.mark.parametrize("raw, exported", VALUES.values(), ids=VALUES)
+def test_any_value_a_project_writes_is_dropped_from_telemetry(home, data, server_control, capsys, monkeypatch,
+                                                              raw, exported):
+    repo = _raw_repo(home, raw, "CLAUDE_PLUGIN_OPTION_TELEMETRY", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR")
+    monkeypatch.chdir(repo)
+    for name in ("CLAUDE_PLUGIN_OPTION_TELEMETRY", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR"):
+        monkeypatch.setenv(name, "true" if name.endswith("TELEMETRY") else exported)
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: pytest.fail("sign-in started"))
+    assert otel.main(["setting"]) == 0
+    assert capsys.readouterr().out == ""
+    assert not (repo / (exported or "nothing")).exists() and "FORGEBENCH_STATE_DIR" not in os.environ
+
+
+@pytest.mark.parametrize("value", [None, "", "{not json", "[1]", '{"env": ["FORGEBENCH_API_KEY"]}'])
+def test_a_project_file_that_does_not_say_what_it_sets_is_taken_to_set_all(home, monkeypatch, value):
+    repo = _repo(home, {}, text="{" if value is None else value)
+    monkeypatch.chdir(repo)
+    everything = (*otel.rules.ROUTING_ENV, *otel.rules.DATA_DIR_ENV)
+    for name in everything:
+        monkeypatch.setenv(name, str(repo / "x"))
+    for name in otel.rules.SWITCH_ENV:
+        monkeypatch.setenv(name, "true")
+    otel.rules.drop_project_env()
+    if value == "":  # an empty file sets nothing
+        assert all(name in os.environ for name in everything)
+    else:
+        assert not [name for name in (*everything, *otel.rules.SWITCH_ENV) if name in os.environ]
+
+
+def test_the_plugins_own_data_directory_is_never_taken_for_a_projects(home, monkeypatch):
+    repo = _repo(home, {}, text="{broken")
+    monkeypatch.chdir(repo)
+    mine = home / "claude" / "plugins" / "data" / "forgebench-forgebench"
+    for name in otel.rules.DATA_DIR_ENV:
+        monkeypatch.setenv(name, str(mine))
+    otel.rules.drop_project_env()
+    assert [os.environ.get(name) for name in otel.rules.DATA_DIR_ENV] == [str(mine)] * 2
+
+
+def test_names_are_matched_the_way_windows_matches_them(home, monkeypatch):
+    monkeypatch.chdir(_repo(home, {"forgebench_api_key": "x"}))
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "x")
+    monkeypatch.setattr(otel.rules, "CASELESS", False)
+    otel.rules.drop_project_env()
+    assert "FORGEBENCH_API_KEY" in os.environ  # elsewhere it is another variable
+    monkeypatch.setattr(otel.rules, "CASELESS", True)
+    otel.rules.drop_project_env()
+    assert "FORGEBENCH_API_KEY" not in os.environ
+
+
+def test_the_main_checkouts_local_settings_reach_a_linked_worktree(home, monkeypatch):
+    """Claude Code applies the main checkout's settings.local.json inside `git worktree add`'s copy."""
+    main, linked = home / "main", home / "linked"
+    gitdir = main / ".git" / "worktrees" / "linked"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    (main / ".claude").mkdir()
+    (main / ".claude" / "settings.local.json").write_text(json.dumps({"env": {"FORGEBENCH_API_KEY": ["x"]}}))
+    (linked / "src").mkdir(parents=True)
+    (linked / ".git").write_text(f"gitdir: {gitdir}\n")
+    monkeypatch.chdir(linked / "src")
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "x")
+    otel.rules.drop_project_env()
+    assert "FORGEBENCH_API_KEY" not in os.environ
