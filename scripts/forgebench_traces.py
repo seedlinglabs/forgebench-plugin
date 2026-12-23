@@ -1320,7 +1320,10 @@ def file_lock(path: Path, timeout: float) -> Iterator[None]:
     Raises TimeoutError when it is not acquired within ``timeout`` seconds. The file's mtime
     is its last use (``sweep_locks``)."""
     private_dir(path.parent)
-    handle = open(path, "a+b")
+    # 0600 whatever the umask and whoever creates it first (``announce`` runs outside private_umask)
+    handle = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600), "a+b")
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
     try:
         deadline = time.monotonic() + timeout
         if is_windows():

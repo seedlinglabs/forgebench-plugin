@@ -2098,3 +2098,15 @@ def test_a_summary_whose_boundary_has_no_logical_parent_is_sent_after_consent(ho
     prompts = sent_prompts(server)
     assert prompts[0] == "Prompt 1." and traces.COMPACT_PLACEHOLDER not in prompts
     assert any(p.startswith(traces.COMPACT_TEXT) for p in prompts)
+
+
+@posix_only
+def test_lock_files_are_private_whoever_creates_them(tmp_path):
+    """Opus N1: created outside private_umask (``announce``), a lock file is still 0600."""
+    old = os.umask(0o022)
+    try:
+        with traces.file_lock(tmp_path / "locks" / "consent.lock", 1):
+            pass
+    finally:
+        os.umask(old)
+    assert (tmp_path / "locks" / "consent.lock").stat().st_mode & 0o777 == 0o600
