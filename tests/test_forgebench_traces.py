@@ -768,7 +768,7 @@ def test_batches_of_another_key_are_deleted_never_sent(home, server):
     assert [r["body"] for r in server.requests] == [b'{"b":1}']
     assert all(r["headers"]["authorization"] == "Bearer key-of-b" for r in server.requests)
     assert not traces.outbox_dir(endpoint, "key-of-a").exists()
-    assert "of another endpoint or key, not sent" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+    assert "of another key, not sent" in (traces.traces_dir() / "forgebench_traces.log").read_text()
 
 
 def _fill_private_data() -> None:
@@ -1176,3 +1176,33 @@ def test_another_editions_exporter_is_left_alone(home, server, tmp_path, monkeyp
     assert consent["not_before"] == before and not consent.get("sessions")
     assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
     assert len(server.requests) == 3
+
+
+def test_another_claude_config_dir_never_touches_this_ones_data(home, server, tmp_path, monkeypatch):
+    """Opus E4: a Stop in a second Claude configuration (CLAUDE_CONFIG_DIR) with Full-transcript
+    traces off deletes nothing of the first one's and moves none of its watermarks."""
+    transcript, before = _stashed_and_watermark(home, server, tmp_path)
+    append_turn(transcript, 2, time.time() - 1)  # finished in profile 1, its worker not yet run
+    other = home / "claude2"
+    other.mkdir()
+    (other / "settings.json").write_text(json.dumps(
+        {"pluginConfigs": {"forgebench@forgebench": {"options": {"transcript_traces": False}}}}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
+    traces.hook_main()
+    traces.run(payload(transcript), sleep=no_sleep)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "claude"))
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert json.loads(traces.consent_path().read_text())["not_before"] == before
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert "Prompt 2." in sent_prompts(server)
+
+
+def test_another_endpoints_batches_are_kept_not_sent(home, server):
+    elsewhere = "https://other.example/v1/telemetry/otlp/v1/traces"
+    kept = traces.stash(traces.outbox_dir(elsewhere, "k"), b'{"elsewhere":1}')
+    traces.stash(traces.outbox_dir(server.endpoint, "k"), b'{"here":1}')
+    assert traces.drain(server.endpoint, "k", "d", sleep=no_sleep) == 1
+    assert [r["body"] for r in server.requests] == [b'{"here":1}'] and kept.exists()
+    os.utime(kept, (0, 0))  # past the age bound: then it goes
+    traces.drain(server.endpoint, "k", "d", sleep=no_sleep)
+    assert not kept.exists()

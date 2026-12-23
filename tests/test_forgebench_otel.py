@@ -1685,7 +1685,8 @@ def test_traces_on_follows_the_transcript_setting(home, data, server, capsys, mo
 
 
 def _consent(home) -> dict:
-    path = home / "state" / "claude-traces" / "consent.json"
+    import forgebench_traces
+    path = forgebench_traces.consent_path()
     return json.loads(path.read_text()) if path.exists() else {}
 
 
@@ -1699,7 +1700,7 @@ def test_switching_to_the_hook_starts_consent_now(home, data, server, capsys, mo
     assert _consent(home)["not_before"] >= before
     _transcript(monkeypatch, "false")
     _setting(monkeypatch, capsys, "true")  # back to native traces
-    (home / "state" / "claude-traces" / "consent.json").unlink()
+    __import__("forgebench_traces").consent_path().unlink()
     _transcript(monkeypatch, "true")
     before = time.time()
     _setting(monkeypatch, capsys, "true")  # and to the hook again at session start

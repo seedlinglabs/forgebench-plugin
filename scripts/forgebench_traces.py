@@ -166,8 +166,20 @@ _log: logging.Logger | None = None
 # --------------------------------------------------------------------------- paths and logging
 
 
+def profile_tag(settings: Path | None = None) -> str:
+    """Names one Claude Code configuration (its user settings file: ``CLAUDE_CONFIG_DIR``)."""
+    path = os.path.abspath(os.path.expanduser(str(settings or otel.settings_path())))
+    return hashlib.sha256(f"forgebench-profile\0{path}".encode()).hexdigest()[:16]
+
+
 def traces_dir() -> Path:
-    return otel.state_dir() / "claude-traces"
+    """This Claude Code configuration's own folder: an opt-out in one configuration never touches
+    another's consent, parser state or outbox."""
+    return otel.state_dir() / "claude-traces" / profile_tag()
+
+
+def endpoint_fingerprint(endpoint: str) -> str:
+    return hashlib.sha256(f"forgebench-endpoint\0{endpoint}".encode()).hexdigest()[:16]
 
 
 def key_fingerprint(endpoint: str, key: str) -> str:
@@ -177,7 +189,7 @@ def key_fingerprint(endpoint: str, key: str) -> str:
 
 def outbox_dir(endpoint: str, key: str) -> Path:
     """One stash per endpoint and key: a batch is only ever sent where, and as whom, it was meant."""
-    return traces_dir() / "outbox" / key_fingerprint(endpoint, key)
+    return traces_dir() / "outbox" / endpoint_fingerprint(endpoint) / key_fingerprint(endpoint, key)
 
 
 def private_dir(path: Path) -> Path:
@@ -820,15 +832,28 @@ def prune(directory: Path, now: float | None = None) -> None:
                 tmp.unlink()
 
 
-def drop_other_outboxes(directory: Path) -> None:
-    """Batches stashed for another endpoint or key are deleted, never sent with this key."""
+def drop_other_outboxes(directory: Path, now: float | None = None) -> None:
+    """Batches stashed for this endpoint under another key are deleted, never sent with this key.
+    Another endpoint's batches are not touched (never sent here either), except by the age and
+    size bounds."""
     with contextlib.suppress(OSError):
         for other in directory.parent.iterdir():
             if other != directory and other.is_dir():
                 count = len(_batch_files(other))
                 shutil.rmtree(other, ignore_errors=True)
                 if count:
-                    log(f"deleted {count} stashed batch(es) of another endpoint or key, not sent")
+                    log(f"deleted {count} stashed batch(es) of another key, not sent")
+    with contextlib.suppress(OSError):
+        for endpoint in directory.parent.parent.iterdir():
+            if endpoint != directory.parent and endpoint.is_dir():
+                for other in endpoint.iterdir():
+                    if other.is_dir():
+                        prune(other, now)
+                        save_meta(other, load_meta(other))
+                        with contextlib.suppress(OSError):
+                            other.rmdir()  # only when empty
+                with contextlib.suppress(OSError):
+                    endpoint.rmdir()
 
 
 # --------------------------------------------------------------------------- sender
@@ -959,7 +984,7 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
     tried before it ends). After MAX_ATTEMPTS the batch is dropped and logged."""
     now = time.time() if now is None else now
     directory = outbox_dir(endpoint, key)
-    drop_other_outboxes(directory)
+    drop_other_outboxes(directory, now)
     prune(directory, now)
     meta = load_meta(directory)
     done = 0
