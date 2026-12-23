@@ -95,6 +95,7 @@ def home(tmp_path, monkeypatch):
     # (write_settings sets the endpoint; monkeypatch restores both afterwards).
     monkeypatch.setenv("OTEL_LOG_USER_PROMPTS", "1")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "unset")
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "")  # write_settings: this edition's URL
     traces._log = None
     return tmp_path
 
@@ -108,6 +109,7 @@ def write_settings(home: Path, url: str, traces_on: bool = True, transcript: boo
     (home / "claude").mkdir(parents=True, exist_ok=True)
     (home / "claude" / "settings.json").write_text(json.dumps(value))
     os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = env["OTEL_EXPORTER_OTLP_ENDPOINT"]
+    os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = url  # the exporter is this edition's
     if consent and not traces.consent_path().exists():
         traces.private_dir(traces.traces_dir())
         traces.otel.write_json(traces.consent_path(), {"not_before": 0})
@@ -432,6 +434,7 @@ def _hook_env(home: Path, telemetry: str = "true", transcript: str = "true") -> 
     env.update({"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "claude"),
                 "FORGEBENCH_STATE_DIR": str(home / "state"), "CLAUDE_PLUGIN_OPTION_TELEMETRY": telemetry,
                 "CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES": transcript,
+                "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", ""),
                 "FORGEBENCH_MANAGED_SETTINGS": str(home / "managed" / "managed-settings.json")})
     return env
 
@@ -781,11 +784,10 @@ def test_opt_out_deletes_stored_batches_and_transcript_state(home, server, tmp_p
     traces.run(payload(transcript), sleep=no_sleep)  # a batch stays stashed, the state has rows
     assert (traces.traces_dir() / "outbox").exists() and (traces.traces_dir() / "state").exists()
     _fill_private_data()
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
-    assert traces.hook_main() == 0  # the next firing, cheap path: deleted right there
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
+    assert traces.hook_main() == 0  # saved off in /config; the next firing, cheap path: deleted right there
     assert not any((traces.traces_dir() / name).exists() for name in traces.PURGED)
     assert traces.consent_path().exists()
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "true")
     _fill_private_data()
     write_settings(home, server.url, traces_on=False)  # `traces off`: the worker's gate
     traces.run(payload(transcript), sleep=no_sleep)
@@ -1114,3 +1116,63 @@ def test_options_are_re_read_from_the_saved_settings_every_firing(home, server, 
     write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {
         "telemetry": True, "transcript_traces": True}}})  # Booleans, as /config saves them
     assert traces.telemetry_on()
+
+
+# --------------------------------------------------------------------------- re-review round 3: who may delete
+
+
+def _stashed_and_watermark(home, server, tmp_path) -> tuple[Path, float]:
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    server.script = [(503, {})] * 3
+    traces.run(payload(transcript), sleep=no_sleep)  # a batch stays stashed
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    return transcript, json.loads(traces.consent_path().read_text())["not_before"]
+
+
+def test_an_off_only_in_a_stale_session_env_deletes_nothing(home, server, tmp_path, monkeypatch):
+    """Saved on in /config while an older session (started with the option off) is still open:
+    that session sends nothing, but its Stops never delete the outbox or move the watermark."""
+    transcript, before = _stashed_and_watermark(home, server, tmp_path)
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": True}}})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")  # the old session's env
+    assert traces.gate() == (None, traces.SESSION)
+    assert traces.hook_main() == 0
+    traces.run(payload(transcript, session="session-old"), sleep=no_sleep)
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert json.loads(traces.consent_path().read_text())["not_before"] == before
+    assert len(server.requests) == 3  # the old session sent nothing
+
+
+@pytest.mark.parametrize("content", ["", "{not json", "[1]"])
+def test_unreadable_settings_skip_the_firing_and_delete_nothing(home, server, tmp_path, content):
+    """Opus E1: settings truncated or mid-write at a Stop: nothing sent, nothing deleted, the
+    watermark not moved; the turn is sent once the settings are back."""
+    transcript, before = _stashed_and_watermark(home, server, tmp_path)
+    path = home / "claude" / "settings.json"
+    good = path.read_text()
+    append_turn(transcript, 2, time.time() - 1)
+    path.write_text(content)
+    assert traces.gate() == (None, traces.UNKNOWN)
+    assert traces.hook_main() == 0
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert json.loads(traces.consent_path().read_text())["not_before"] == before
+    assert len(server.requests) == 3
+    path.write_text(good)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert "Prompt 2." in sent_prompts(server)
+
+
+def test_another_editions_exporter_is_left_alone(home, server, tmp_path, monkeypatch):
+    """Opus E5: the dev edition's hook (its own URL, option default off) fires beside the prod
+    edition that owns the exporter: it neither sends nor deletes nor moves any watermark."""
+    transcript, before = _stashed_and_watermark(home, server, tmp_path)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "https://api.dev.forgebench.ai")
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
+    assert traces.gate() == (None, traces.FOREIGN)
+    traces.run(payload(transcript), sleep=no_sleep)
+    consent = json.loads(traces.consent_path().read_text())
+    assert consent["not_before"] == before and not consent.get("sessions")
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert len(server.requests) == 3

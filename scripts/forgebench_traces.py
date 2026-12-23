@@ -157,7 +157,7 @@ PENDING_MAX_FILES = 50
 LOCK_MAX_AGE = 30 * 24 * 3600
 PAYLOAD_LIMIT = launcher.PAYLOAD_LIMIT
 PAYLOAD_WAIT = launcher.PAYLOAD_WAIT
-OPEN, SESSION, MACHINE = "open", "session", "machine"  # gate scopes
+OPEN, SESSION, MACHINE, FOREIGN, UNKNOWN = "open", "session", "machine", "foreign", "unknown"  # gate results
 PURGED = ("outbox", "state", "pending", "deferred-ends")  # what opt-out deletes
 
 _log: logging.Logger | None = None
@@ -215,19 +215,48 @@ def log(message: str) -> None:
 # --------------------------------------------------------------------------- gate
 
 
-def option_on(name: str, settings: dict) -> bool:
-    """A Boolean plugin option as of now: saved off in the user settings wins; else this
-    process's ``CLAUDE_PLUGIN_OPTION_<NAME>``; else a saved on (Boolean or string); else other
-    saved values and the edition default. Unset or unreadable is off."""
+ON, SAVED_OFF, STALE_OFF = "on", "saved-off", "stale-off"  # option states
+
+
+def option_state(name: str, settings: dict) -> str:
+    """A Boolean plugin option as of now. SAVED_OFF: a value saved off in the user settings (that
+    wins: the user's choice as of now). Else this process's ``CLAUDE_PLUGIN_OPTION_<NAME>`` (its
+    value when the session started), else a saved on (Boolean or string), else other saved values
+    and the edition default: ON, or STALE_OFF (no saved "off" says so; only this process's
+    environment or the default)."""
     saved = otel.saved_option_flag(settings, name)
     if saved is False:
-        return False
+        return SAVED_OFF
     value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name.upper()}", "")
     if not launcher.is_unset(value):
-        return launcher.unquote(value).strip().lower() in launcher.SYNC_ON
+        return ON if launcher.unquote(value).strip().lower() in launcher.SYNC_ON else STALE_OFF
     if saved is True:
-        return True
-    return (launcher.option(name) or "false").strip().lower() in launcher.SYNC_ON
+        return ON
+    return ON if (launcher.option(name) or "false").strip().lower() in launcher.SYNC_ON else STALE_OFF
+
+
+def option_on(name: str, settings: dict) -> bool:
+    return option_state(name, settings) == ON
+
+
+def read_settings() -> dict | None:
+    """Claude Code's user settings as of now; ``{}`` when the file does not exist. None when it
+    cannot be read as a JSON object right now (unreadable, empty, mid-write by another tool, not
+    an object): "unknown", which is never taken as an opt-out."""
+    path = otel.settings_path()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    if not text.strip():
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def exporters(value: Any) -> set[str]:
@@ -252,15 +281,31 @@ def session_allows(env: dict, environ: dict | None = None) -> bool:
     return environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").rstrip("/") == env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/")
 
 
+def own_exporter(env: dict) -> bool:
+    """The settings' exporter points at this edition's Forgebench (prod and dev editions install
+    side by side and both hooks fire): only the owning edition's hook acts on it."""
+    own = launcher.sync_url(otel.configured_url() or "", os.environ.get(launcher.MCP_URL_ENV, ""))
+    endpoint = str(env.get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").rstrip("/").removesuffix(otel.OTEL_SUFFIX)
+    return bool(own) and own == launcher.sync_url(endpoint)
+
+
 def gate(environ: dict | None = None) -> tuple[tuple[str, str, str] | None, str]:
-    """``((endpoint, key, device_id), OPEN)`` when this session may send traces now; else
-    ``(None, MACHINE)`` when nothing on this machine may, or ``(None, SESSION)`` when only this
-    session's environment says no."""
-    try:
-        settings = otel.read_json(otel.settings_path())
-    except otel.Refused:
-        return None, MACHINE
-    if not option_on("telemetry", settings) or not option_on(otel.TRANSCRIPT_OPTION, settings):
+    """``((endpoint, key, device_id), OPEN)`` when this session may send traces now. Else why not:
+
+    - MACHINE: the saved settings or managed settings say off (an option saved off, managed
+      telemetry, no exporter of ours in hook mode, an endpoint we never send to). Nothing on this
+      Claude configuration may send: the caller moves the watermark and deletes stored data.
+    - SESSION: only this running session says no (its environment from session start: an option
+      off only there, other telemetry settings). This session sends nothing; nothing is deleted.
+    - FOREIGN: the exporter belongs to another edition of the plugin: this hook does nothing.
+    - UNKNOWN: the settings cannot be read right now, or there is no key: skip this firing only.
+    """
+    settings = read_settings()
+    if settings is None:
+        log("traces skipped: the settings file cannot be read right now; nothing changed")
+        return None, UNKNOWN
+    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    if SAVED_OFF in states:
         return None, MACHINE
     if otel.managed_telemetry():
         log("traces skipped: managed settings configure telemetry")
@@ -268,6 +313,10 @@ def gate(environ: dict | None = None) -> tuple[tuple[str, str, str] | None, str]
     env = otel.env_of(settings)
     if otel.exporter_status(env) != "ours" or not otel.hook_traces(env):
         return None, MACHINE  # off, or Claude Code exports traces itself: never send a turn twice
+    if not own_exporter(env):
+        return None, FOREIGN
+    if STALE_OFF in states:
+        return None, SESSION  # off only in this session's environment (it started before the switch)
     if native_traces_in_session(environ) or not session_allows(env, environ):
         return None, SESSION  # this session started with other telemetry settings
     base = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/")
@@ -278,7 +327,7 @@ def gate(environ: dict | None = None) -> tuple[tuple[str, str, str] | None, str]
     key = otel.current_key(settings)
     if not key:
         log("traces skipped: no reporting key on this machine (turn Telemetry off and on to sign in again)")
-        return None, MACHINE
+        return None, UNKNOWN
     return (url + otel.OTEL_SUFFIX + TRACES_SUFFIX, key, otel.device_id()), OPEN
 
 
@@ -1052,7 +1101,7 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
         if target is None:
             if scope == MACHINE:
                 close_machine()
-            else:
+            elif scope == SESSION:
                 session_id = payload.get("session_id")
                 if isinstance(session_id, str) and session_id and traces_dir().exists():
                     bump_watermark(session_id)
@@ -1117,11 +1166,17 @@ def telemetry_on() -> bool:
     """Telemetry and Full-transcript traces both on, re-read from the saved settings now (a
     value saved off wins over this process's environment): the cheap first check, before
     anything is read or started. The worker checks everything again."""
-    try:
-        settings = otel.read_json(otel.settings_path())
-    except otel.Refused:
-        return False
-    return option_on("telemetry", settings) and option_on(otel.TRANSCRIPT_OPTION, settings)
+    return cheap_state() == ON
+
+
+def cheap_state() -> str:
+    """ON (start the worker), SAVED_OFF (the saved settings say off: delete now) or anything else
+    (unreadable settings, off only in this process's environment: do nothing)."""
+    settings = read_settings()
+    if settings is None:
+        return UNKNOWN
+    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    return SAVED_OFF if SAVED_OFF in states else STALE_OFF if STALE_OFF in states else ON
 
 
 def spawn_windows(payload: bytes) -> None:
@@ -1160,10 +1215,12 @@ def worker_from_file(path: str) -> int:
 
 
 def hook_main() -> int:
-    if not telemetry_on():
+    state = cheap_state()
+    if state == SAVED_OFF:
         with contextlib.suppress(Exception), private_umask():
-            close_machine()  # opt-out: stored batches and transcript state go now
-        return 0  # off (or Full-transcript traces off): nothing read, nothing started
+            close_machine()  # opt-out saved: stored batches and transcript state go now
+    if state != ON:
+        return 0  # off, off only for this session, or the settings unreadable: nothing read or started
     if is_windows():
         try:
             with private_umask():
