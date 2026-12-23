@@ -197,7 +197,7 @@ def test_with_saved_url_leaves_settings_alone_without_a_named_url():
 
 
 def save_option(home, key, value):
-    """The option as `claude plugin configure` saves it: Claude Code does not export it."""
+    """The option as `claude plugin configure` saves it."""
     path = home / "claude" / "settings.json"
     document = json.loads(path.read_text()) if path.exists() else {}
     entry = document.setdefault("pluginConfigs", {}).setdefault("forgebench@forgebench", {})
@@ -613,7 +613,7 @@ def test_url_comes_from_plugin_config_in_settings(home, server, capsys):
 
 
 def test_url_option_env_beats_the_saved_one_unless_a_project_names_it(home, server, monkeypatch, capsys):
-    """Claude Code does not export this option, but 0.3.7 took it from a wrapper's or CI's environment."""
+    """Claude Code exports the user's saved value this way, and 0.3.7 took a wrapper's or CI's."""
     write_settings(home, {"pluginConfigs": {"forgebench@x": {"options": {"forgebench_url": "https://saved.example"}}}})
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
     assert otel.main(["plan"]) == 0

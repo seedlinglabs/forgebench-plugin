@@ -8,9 +8,9 @@ Usage (what ``hooks/hooks.json`` runs, exec form, no shell)::
 ``sync`` is read from the ``CLAUDE_PLUGIN_OPTION_SYNC`` environment Claude Code exports to
 hooks; when it is empty or unsubstituted (the Claude desktop app skips ``userConfig``
 defaults), from the saved settings, then the staged manifest's default. ``forgebench_cli_path``,
-``forgebench_url`` and ``data_plane_url`` are not exported by Claude Code, so they are read from
-the user and managed settings files; the first two also from ``CLAUDE_PLUGIN_OPTION_*``, which
-0.3.7 read. Variables a repository's settings put in the
+``forgebench_url`` and ``data_plane_url`` are read from the user and managed settings files; the
+first two also from ``CLAUDE_PLUGIN_OPTION_*`` (Claude Code exports the user's own saved options,
+and 0.3.7 read them there). Variables a repository's settings put in the
 environment are dropped first (``forgebench_otel_headers.drop_project_env``). The older
 positional form ``<sync> <forgebench-cli> sync --quiet --url <url>`` still works.
 
@@ -48,6 +48,7 @@ detach (creationflags) is follow-up #1146 (#1060). Python 3.10+, stdlib only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import select
@@ -74,10 +75,10 @@ MANIFEST = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.j
 # The edition's URL and CLI defaults. Not install-dialog options (only ``sync`` is asked), so
 # they live beside the manifest; release staging rewrites this file per edition.
 DEFAULTS = MANIFEST.with_name("defaults.json")
-# The options plugin.json declares: the only ones Claude Code exports to hooks.
+# The options plugin.json declares.
 DECLARED = frozenset({"sync", "telemetry"})
-# Not exported by Claude Code, but 0.3.7 took them from the environment (a wrapper or CI sets them).
-# ``rules.drop_project_env`` keeps a repository from setting them.
+# No longer declared, but Claude Code still exports them from the user's saved options, and 0.3.7
+# took them from the environment. ``rules.drop_project_env`` keeps a repository from setting them.
 ALSO_READ = frozenset({"forgebench_url", "forgebench_cli_path"})
 
 
@@ -130,9 +131,8 @@ def settings_lookup_order(managed: list[Path] | None = None, user: Path | None =
 def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
     """``pluginConfigs["forgebench@<any>"].options[key]``, in ``settings_lookup_order``.
 
-    URL and CLI path are not install-dialog options, so Claude Code does not export them as
-    ``CLAUDE_PLUGIN_OPTION_*``; a value a rollout kit or ``claude plugin configure`` saved
-    is read here instead, so a self-hosted deployment keeps syncing to itself."""
+    URL and CLI path are not install-dialog options: a value a rollout kit or ``claude plugin
+    configure`` saved is read here, so a self-hosted deployment keeps syncing to itself."""
     for path in settings_lookup_order() if paths is None else paths:
         try:
             configs = rules.read_object(path).get("pluginConfigs")
@@ -309,14 +309,44 @@ def url_argument(args: list[str]) -> tuple[int, str, str] | None:
     return found
 
 
-def knows_planes(executable: str, timeout: float = 60) -> bool | None:
+def knows_planes(executable: str) -> bool | None:
     """None when the CLI could not be asked."""
     try:
         shown = subprocess.run([executable, "sync", "--help"], stdin=subprocess.DEVNULL, capture_output=True,
-                               timeout=timeout, check=False).stdout
+                               timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    return b"--data-plane-url" in shown
+    return b"--data-plane-url" in shown.stdout if shown.returncode == 0 else None
+
+
+# The launcher's own hold, recorded for the session start, which has no time to ask the CLI.
+HOLD_RECORD = "sync-held.json"
+CLI_HOLDS = {
+    "old": ("FORGEBENCH_API_KEY is set and the forgebench CLI is too old to check it against your deployment; "
+            "update the CLI, or unset the variable"),
+    "unasked": ("FORGEBENCH_API_KEY is set and `forgebench sync --help` failed, so the CLI cannot be trusted to "
+                "check it against your deployment; repair the CLI, or unset the variable"),
+}
+
+
+def record_hold(executable: str, why: str | None) -> None:
+    path = rules.state_dir() / HOLD_RECORD
+    with contextlib.suppress(OSError):
+        if why is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_text(json.dumps({"why": why, "cli": executable, "stamp": os.stat(executable).st_mtime_ns}))
+
+
+def recorded_hold(executable: str) -> str | None:
+    """What the launcher last held for, while the CLI is still the one it asked."""
+    try:
+        value = rules.read_object(rules.state_dir() / HOLD_RECORD)
+        same_cli = value.get("cli") == executable and value.get("stamp") == os.stat(executable).st_mtime_ns
+    except (OSError, ValueError):
+        return None
+    return CLI_HOLDS.get(str(value.get("why"))) if same_cli else None
 
 
 def route(args: list[str], executable: str) -> list[str] | None:
@@ -335,12 +365,16 @@ def route(args: list[str], executable: str) -> list[str] | None:
             or rules.state_of(rules.profile(control)) not in (None, "none")):
         return args
     args = list(args)
-    if knows_planes(executable):
+    knows = knows_planes(executable)
+    if knows:
+        record_hold(executable, None)
         args[index] = prefix + control
         # As a flag: the CLI takes an address from the environment only when something confirms it.
         return args + (["--data-plane-url", plane] if plane else [])
     # An older CLI cannot tell whose workspace an exported key belongs to.
-    if os.environ.get("FORGEBENCH_API_KEY", "").strip():
+    keyed = bool(os.environ.get("FORGEBENCH_API_KEY", "").strip())
+    record_hold(executable, ("unasked" if knows is None else "old") if keyed else None)
+    if keyed:
         return None
     try:
         target, _ = rules.destination(control, plane, paths)

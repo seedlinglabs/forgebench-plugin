@@ -110,10 +110,11 @@ edition).
 
 The launcher reads `sync` from the `CLAUDE_PLUGIN_OPTION_SYNC` environment variable
 Claude Code exports (the hooks pass only `sync --quiet`). `forgebench_url`,
-`forgebench_cli_path` and `data_plane_url` are not install-dialog options, so Claude
-Code exports none of them: they are read from `pluginConfigs` in the user and managed
-settings files. A wrapper or CI may also set `CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL` and
-`CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH`, as before. Each value loses surrounding
+`forgebench_cli_path` and `data_plane_url` are not install-dialog options: they are read
+from `pluginConfigs` in the user and managed settings files. Claude Code also exports the
+user's own saved options as `CLAUDE_PLUGIN_OPTION_*`, and `CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL`
+and `CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH` are read, as before, whoever set them (a wrapper
+or CI too). Each value loses surrounding
 whitespace and one layer of quotes. If none is set (the desktop app does not apply
 defaults), the staged manifest's default is used; if the manifest is missing or
 corrupt, sync is skipped silently (a broken dev edition never syncs to production).
@@ -132,7 +133,9 @@ all. One your user or managed settings set to the same value still counts, and s
 from your shell or CI that no project file names. A dropped variable takes your user or managed
 settings' value when they set one. Without one, nothing is sent if it was `FORGEBENCH_STATE_DIR`,
 or if it was `FORGEBENCH_MCP_URL` or `CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL` and only the production
-default is left: the plugin never falls back to production for that reason. `FORGEBENCH_DATA_PLANE_URL` counts only when the
+default is left, with no saved `forgebench_url` option and no pinned control plane: the plugin never
+falls back to production for that reason. A dropped `FORGEBENCH_API_KEY`, `FORGEBENCH_CA_BUNDLE`,
+`SSL_CERT_FILE` or `SSL_CERT_DIR` is named in a session start line, without its value. `FORGEBENCH_DATA_PLANE_URL` counts only when the
 administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
 confirmed names the same one; otherwise nothing is sent and the session start says why.
 
@@ -178,6 +181,8 @@ Session sync runs the `forgebench` CLI. A CLI that knows about deployments (`for
 URL it is given, so it gets the deployment's address and never the control plane's. It keeps one key per URL and
 normally has none for the deployment, so it then uploads nothing, without saying so: update the CLI. It is not
 started at all while the address is unknown or `FORGEBENCH_API_KEY` is exported; the session start says which.
+The session start does not run the CLI: what it says about the CLI is what the last sync hook recorded, so it can
+follow one session later.
 
 An exporter `forgebench setup --capture otel` wrote keeps its key in `settings.json`, so the plugin cannot withhold
 it: `/forgebench:telemetry status` and the session start line say that it still sends, and name the command that

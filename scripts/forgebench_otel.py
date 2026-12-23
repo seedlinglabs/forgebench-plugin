@@ -704,10 +704,10 @@ def check_plan(code: str | None, expected: str) -> None:
 
 
 def configured(key: str) -> str | None:
-    """A plugin option. Claude Code exports the declared ones to hooks (``CLAUDE_PLUGIN_OPTION_*``)
-    but none to a skill's Bash commands, so fall back to ``pluginConfigs`` in the managed, then the
-    user settings (any ``forgebench@<marketplace>``), then the edition's default. A wrapper's or
-    CI's variable for ``launcher.ALSO_READ`` counts too."""
+    """A plugin option. Claude Code exports options to hooks (``CLAUDE_PLUGIN_OPTION_*``) but none
+    to a skill's Bash commands, so fall back to ``pluginConfigs`` in the managed, then the user
+    settings (any ``forgebench@<marketplace>``), then the edition's default. The variable counts for
+    ``launcher.DECLARED`` and ``launcher.ALSO_READ``."""
     env_value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
     if key in launcher.DECLARED | launcher.ALSO_READ and not launcher.is_unset(env_value):
         return launcher.unquote(env_value)
@@ -827,6 +827,8 @@ def static_warning(settings: dict, moved: tuple[str | None, str]) -> str:
     helper to withhold it, so it is not held: it keeps sending until something moves it."""
     env = env_of(settings)
     key = bearer(env)
+    if rules.state_lost():  # no setup record to go by: ``moved`` says what to do
+        return f"Claude Code still sends telemetry to {rules.shown(endpoint_base(env))}: {moved[1]}."
     if key and cli_key(key):
         fix = f"run `forgebench setup --tool claude_code --capture both --url {rules.shown(export_control(settings))}`"
     elif owned(env):
@@ -912,7 +914,7 @@ def cmd_status(args) -> int:
             print("Received by Forgebench: traces " + (f"last at {spans}" if spans else "nothing yet"))
         else:
             print("Received by Forgebench: traces not reported by this server; open Observability → Tracing")
-    for line in filter(None, (sync_held(), bundle_warning())):
+    for line in filter(None, warnings()):
         print(line)
     return 0
 
@@ -1080,7 +1082,10 @@ def cmd_disable(args) -> int:
         return 0
     if status == "other":
         raise Refused("the configured exporter is not Forgebench's; it was left untouched")
-    if not owned(env):
+    lost = rules.state_lost()  # no setup record to go by: the helper setting still says it is ours
+    if lost and not our_helper(settings):
+        raise Refused(f"{lost}; nothing was changed")
+    if not lost and not owned(env):
         raise Refused("the Forgebench exporter was changed outside setup; remove it from settings.json by hand")
     url = export_control(settings)  # the capture policy lives on the control plane
     key = current_key(settings)
@@ -1090,8 +1095,9 @@ def cmd_disable(args) -> int:
     if our_helper(new_settings):
         new_settings.pop(HELPER_SETTING)
     write_json(path, new_settings)
-    record(None)
-    status_file().unlink(missing_ok=True)
+    if not lost:  # the default directory's record may be another setup's
+        record(None)
+        status_file().unlink(missing_ok=True)
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
             current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
@@ -1104,7 +1110,8 @@ def cmd_disable(args) -> int:
             ack(url, key, revision, target, device_id(), "applied")
         except Refused as exc:
             print(f"Local settings removed; the server's capture mode was not changed: {exc}")
-    key_file = helper_key_file()
+    data_dir = plugin_data()
+    key_file = helper_key_file() or (data_dir / KEY_FILE if lost and data_dir else None)
     if key_file:  # signed out: the next `on` signs in again
         key_file.unlink(missing_ok=True)
     print("Disabled: Claude Code no longer exports telemetry to Forgebench. Restart Claude Code to apply.")
@@ -1444,15 +1451,14 @@ def uploads_refusal(url: str) -> str | None:
     if source != "none" and os.environ.get(CLI_ENV_KEY, "").strip():
         # An older CLI cannot tell whose workspace that key belongs to, so none is started.
         cli = launcher.resolve(launcher.option("forgebench_cli_path") or "")
-        if cli and launcher.knows_planes(cli, timeout=5) is False:
-            return ("FORGEBENCH_API_KEY is set and the forgebench CLI is too old to check it against your "
-                    "deployment; update the CLI, or unset the variable")
+        return launcher.recorded_hold(cli) if cli else None
     return None
 
 
-def bundle_warning() -> str | None:
-    problem = forgebench_tls.bundle_problem()
-    return f"forgebench · warning: {problem}" if problem else None
+def warnings() -> list[str | None]:
+    """What the session start and ``status`` add: held uploads, variables not used, the CA bundle."""
+    notes = (rules.unused_note(), forgebench_tls.bundle_problem())
+    return [sync_held(), *(f"forgebench · warning: {note}" for note in notes if note)]
 
 
 def cmd_setting(args) -> int:
@@ -1521,7 +1527,7 @@ def cmd_setting(args) -> int:
             raise
         return 0
     try:
-        message = "\n".join(filter(None, (message, sync_held(), bundle_warning()))) or None
+        message = "\n".join(filter(None, (message, *warnings()))) or None
     except Exception:  # noqa: BLE001 - a hook must never break the session
         if os.environ.get("FORGEBENCH_DEBUG"):
             raise

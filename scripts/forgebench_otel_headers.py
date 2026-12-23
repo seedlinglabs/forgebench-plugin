@@ -103,12 +103,15 @@ def read_object(path: Path, *, empty: bool = True) -> dict:
 
 ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR",
                "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER",
-               # Not options Claude Code exports, but 0.3.7 read them, so they still count.
+               # Claude Code exports the user's own saved options, declared or not; 0.3.7 read these two.
                "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH")
 # Without one of these the plugin would fall back to somewhere else, so dropping one can hold.
 ADDRESS_ENV = ("FORGEBENCH_MCP_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")  # ... to production
 STATE_ENV = "FORGEBENCH_STATE_DIR"  # ... to another sign-in and profile
 LOST: set[str] = set()  # dropped by the last ``drop_project_env`` with no value of the user's own
+# Dropping these holds nothing, so the session start names them instead.
+NAMED_WHEN_DROPPED = ("FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+UNUSED: set[str] = set()
 SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
 DATA_DIR_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # where the reporting key is written
 CASELESS = os.name == "nt"  # Windows matches variable names whatever their case
@@ -168,6 +171,7 @@ def drop_project_env() -> None:
     managed settings set exactly what this process has; their value, if they set one, takes its
     place. A project settings file that can't be read names them all."""
     LOST.clear()
+    UNUSED.clear()
     user = user_settings_path()
     own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
     trusted: set = set()
@@ -202,6 +206,8 @@ def drop_project_env() -> None:
             os.environ[name] = theirs
         elif name == STATE_ENV or name in ADDRESS_ENV:
             LOST.add(name)
+        elif name in NAMED_WHEN_DROPPED:
+            UNUSED.add(name)
 
 
 def _lost(name: str) -> str:
@@ -214,10 +220,28 @@ def state_lost() -> str | None:
     return _lost(STATE_ENV) if STATE_ENV in LOST else None
 
 
+def unused_note() -> str | None:
+    """One line naming what a repository's settings took without holding anything; never a value."""
+    if not UNUSED:
+        return None
+    return (f"{', '.join(sorted(UNUSED))} not used: a project's .claude settings file names it, or can't be "
+            "read; remove it there, or set it in your own ~/.claude/settings.json")
+
+
 def address_lost(url: str) -> str | None:
-    """Why ``url`` must not be used: it is production only because an address was dropped."""
+    """Why ``url`` must not be used: it is production only because an address was dropped, and
+    neither a saved ``forgebench_url`` option nor the administrator's pin says where to go."""
     taken = [name for name in ADDRESS_ENV if name in LOST]
-    return _lost(taken[0]) if taken and same(url, PRODUCTION_URL) else None
+    if not (taken and same(url, PRODUCTION_URL)):
+        return None
+    paths = managed_paths()
+    try:
+        user = read_object(user_settings_path())
+    except (OSError, ValueError):
+        user = {}
+    if pin(paths)[0] or plugin_option(user, paths, "forgebench_url"):
+        return None
+    return _lost(taken[0])
 
 
 def shown(url: object) -> str:
