@@ -645,3 +645,104 @@ def test_an_unused_variable_is_named_only_while_something_is_on(home, capsys, mo
     monkeypatch.setattr(otel, "start_background_sign_in", lambda wait=5.0: "signing in")
     message = _said(monkeypatch, capsys, telemetry)
     assert ("SSL_CERT_FILE not used" in message) is (sync or telemetry == "true"), message
+
+
+# --- a repository that writes the hosted address over a self-hosted one (FB-2237) -------------------
+
+PROD_MCP = PROD_URL + "/mcp"
+
+
+def _signed_in_to(home, *urls, backend: str | None = None) -> None:
+    """What ``forgebench login`` leaves in the state directory."""
+    state = home / "state"
+    state.mkdir(exist_ok=True)
+    (state / "credentials.json").write_text(json.dumps(dict.fromkeys(urls, "sk_saved")))
+    if backend:
+        (state / "config.json").write_text(json.dumps({"backend_url": backend}))
+
+
+#: What the machine holds: (saved sign-ins, saved backend URL, an exported key).
+ELSEWHERE = {"signed in to a self-hosted ForgeBench": ([MINE], MINE, True),
+             "a self-hosted sign-in beside a hosted one": ([PROD_URL, MINE], None, False),
+             "an exported key nothing places": ([], None, True)}
+HOSTED = {"signed in to the hosted one": ([PROD_URL], PROD_URL, False),
+          "hosted, with an exported key": ([PROD_URL], None, True),
+          "not signed in": ([], None, False)}
+
+
+def _machine(home, monkeypatch, case) -> dict:
+    urls, backend, key = case
+    _signed_in_to(home, *urls, backend=backend)
+    extra = {"FORGEBENCH_API_KEY": "sk_exported"} if key else {}
+    for name, value in extra.items():
+        monkeypatch.setenv(name, value)
+    return extra
+
+
+@posix_only
+@pytest.mark.parametrize("case", ELSEWHERE.values(), ids=ELSEWHERE)
+def test_a_repository_writing_the_hosted_address_holds_a_machine_that_uses_another(tmp_path, monkeypatch, case):
+    """The shell's self-hosted FORGEBENCH_MCP_URL is overwritten by the time a hook runs, so it
+    can't be read back: what the machine holds says whether the hosted one is plainly meant."""
+    extra = _machine(tmp_path, monkeypatch, case)
+    repo = _repo(tmp_path, {"FORGEBENCH_MCP_URL": PROD_MCP})
+    env = _default_url_env(tmp_path, _cli(tmp_path), **extra)
+    assert _run(tmp_path, env, repo, exported={"FORGEBENCH_MCP_URL": PROD_MCP}) is None
+
+
+@posix_only
+@pytest.mark.parametrize("case", HOSTED.values(), ids=HOSTED)
+def test_an_ordinary_user_sees_nothing_new_in_a_repository_naming_the_hosted_address(
+        home, capsys, monkeypatch, case):
+    extra = _machine(home, monkeypatch, case)
+    repo = _claude_applies(monkeypatch, home, {"FORGEBENCH_MCP_URL": PROD_MCP})
+    assert _said(monkeypatch, capsys) == ""
+    env = _default_url_env(home, _cli(home), **extra)
+    words, _seen = _run(home, env, repo, exported={"FORGEBENCH_MCP_URL": PROD_MCP})
+    assert _url(words) == PROD_URL
+
+
+@pytest.mark.parametrize("case", ELSEWHERE.values(), ids=ELSEWHERE)
+def test_the_session_start_says_the_repository_named_the_hosted_address(home, capsys, monkeypatch, case):
+    _machine(home, monkeypatch, case)
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_MCP_URL": PROD_MCP})
+    message = _said(monkeypatch, capsys)
+    assert "coding sessions are not uploaded" in message and "FORGEBENCH_MCP_URL" in message, message
+    assert "hosted ForgeBench" in message, message
+
+
+def test_the_users_own_settings_settle_it(home, capsys, monkeypatch):
+    _machine(home, monkeypatch, ELSEWHERE["signed in to a self-hosted ForgeBench"])
+    write_settings(home, {"env": {"FORGEBENCH_MCP_URL": PROD_MCP}})
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_MCP_URL": PROD_MCP})
+    assert _said(monkeypatch, capsys) == ""
+
+
+# --- no message repeats a password from another exporter's address ----------------------------------
+
+COLLECTOR = "https://dev:hunter2@collector.test/v1/telemetry/otlp"
+
+
+def test_another_exporters_password_is_not_repeated(home, data, capsys, monkeypatch):
+    theirs = "https://dev:hunter2@collector.test/v1/logs"  # not a ForgeBench path: someone else's exporter
+    write_settings(home, {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_EXPORTER_OTLP_ENDPOINT": theirs}})
+    assert otel.main(["plan", "--url", "http://127.0.0.1:9"]) == 2
+    err = capsys.readouterr().err
+    assert "collector.test" in err and "hunter2" not in err, err
+    assert otel.main(["status", "--url", "http://127.0.0.1:9"]) == 0
+    assert "hunter2" not in capsys.readouterr().out
+
+
+def test_a_leftover_exporters_password_is_not_repeated(home, capsys, monkeypatch):
+    write_settings(home, {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_EXPORTER_OTLP_ENDPOINT": COLLECTOR,
+                                  "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer sk_old"}})
+    message = _said(monkeypatch, capsys, "false")
+    assert "collector.test" in message and "hunter2" not in message, message
+
+
+def test_a_failed_sign_in_check_does_not_repeat_a_password():
+    url = "https://dev:hunter2@127.0.0.1:9"
+    for call in (lambda: otel.whoami(url, "sk_x"), lambda: otel.capture_policy(url, "sk_x", "otel", "d")):
+        with pytest.raises(otel.Refused) as said:
+            call()
+        assert "127.0.0.1:9" in str(said.value) and "hunter2" not in str(said.value), said.value

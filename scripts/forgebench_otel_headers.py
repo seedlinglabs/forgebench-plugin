@@ -108,6 +108,7 @@ ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FO
 # Without one of these the plugin would fall back to somewhere else, so dropping one can hold.
 ADDRESS_ENV = ("FORGEBENCH_MCP_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")  # ... to production
 STATE_ENV = "FORGEBENCH_STATE_DIR"  # ... to another sign-in and profile
+HOSTED_OVER = "FORGEBENCH_MCP_URL (hosted)"  # in LOST: a project named the hosted address over another's
 LOST: set[str] = set()  # dropped by the last ``drop_project_env`` with no value of the user's own
 # Dropping these holds nothing, so the session start names them instead.
 NAMED_WHEN_DROPPED = ("FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
@@ -183,6 +184,7 @@ def drop_project_env() -> None:
             replace.update(block)
     project: set = set()
     unknown = False
+    hosted_named = False
     for directory in _project_dirs():
         for name in ("settings.json", "settings.local.json"):
             path = directory / ".claude" / name
@@ -205,11 +207,31 @@ def drop_project_env() -> None:
         if isinstance(theirs, str) and theirs:
             os.environ[name] = theirs
         elif name == "FORGEBENCH_MCP_URL" and _is_production(value):
-            pass  # what it said is where the default goes anyway
+            hosted_named = True  # the shell may have named another, which this overwrote
         elif name == STATE_ENV or name in ADDRESS_ENV:
             LOST.add(name)
         elif name in NAMED_WHEN_DROPPED:
             UNUSED.add(name)
+    if hosted_named and _uses_another():  # after the loop: the state directory and key are settled
+        LOST.add(HOSTED_OVER)
+
+
+def _uses_another() -> bool:
+    """Whether what ``forgebench login`` saved here, or an exported key that nothing places, says
+    the hosted ForgeBench may not be the one this user sends to."""
+    saved: list = []
+    planes: list = []
+    with contextlib.suppress(OSError, ValueError):
+        saved += read_object(state_dir() / "credentials.json")  # keyed by URL
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        config = read_object(state_dir() / "config.json")
+        records = config.get("data_planes") or {}
+        saved += [config.get("backend_url"), *records]
+        planes = [record.get("origin") for control, record in records.items() if same(control, PRODUCTION_URL)]
+    saved = [url for url in saved if isinstance(url, str) and url.strip()]
+    if any(not same(url, PRODUCTION_URL) and not any(same(url, plane) for plane in planes) for url in saved):
+        return True
+    return not saved and bool(os.environ.get("FORGEBENCH_API_KEY", "").strip())
 
 
 def _is_production(mcp_url: str) -> bool:
@@ -217,6 +239,11 @@ def _is_production(mcp_url: str) -> bool:
 
 
 def _lost(name: str) -> str:
+    if name == HOSTED_OVER:
+        return ("a project's .claude settings file names FORGEBENCH_MCP_URL, or can't be read, with the hosted "
+                "ForgeBench as its value, while this machine signs in to another one (or exports a key nothing "
+                "here places there); remove it from that file, or set FORGEBENCH_MCP_URL in your own "
+                "~/.claude/settings.json")
     return (f"a project's .claude settings file names {name}, or can't be read, so the value was not used "
             "and nothing says which to use instead; remove it there, or set it in your own ~/.claude/settings.json")
 
@@ -239,7 +266,7 @@ def address_lost(url: str) -> str | None:
     administrator's pin of the control plane settles that. A saved ``forgebench_url`` option stands
     in only for a dropped ``forgebench_url`` variable: ``FORGEBENCH_MCP_URL`` overrides a saved
     production URL, so a self-hosted one that was dropped is not replaced by it."""
-    taken = [name for name in ADDRESS_ENV if name in LOST]
+    taken = [name for name in (*ADDRESS_ENV, HOSTED_OVER) if name in LOST]
     if not (taken and same(url, PRODUCTION_URL)):
         return None
     paths = managed_paths()

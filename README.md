@@ -136,11 +136,18 @@ or if it was `FORGEBENCH_MCP_URL` or `CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL` and o
 default is left and no pinned control plane says otherwise: the plugin never falls back to production
 for that reason. A saved `forgebench_url` option stands in for a dropped
 `CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL`, not for a dropped `FORGEBENCH_MCP_URL`; a dropped
-`FORGEBENCH_MCP_URL` that named production itself holds nothing. While sync or telemetry is on, a
+`FORGEBENCH_MCP_URL` that named production itself holds nothing, unless `forgebench login` here
+signed in to another ForgeBench, or an exported `FORGEBENCH_API_KEY` has no hosted sign-in beside it:
+then the project may be redirecting what a shell variable sent elsewhere, so nothing is sent and the
+session start says so. While sync or telemetry is on, a
 dropped `FORGEBENCH_API_KEY`, `FORGEBENCH_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR` is named in a
 session start line, without its value. `FORGEBENCH_DATA_PLANE_URL` counts only when the
 administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
 confirmed names the same one; otherwise nothing is sent and the session start says why.
+
+One limit: in Claude's Bash tool (not in hooks) a project's settings can also set `CLAUDE_PROJECT_DIR`.
+A command run there after `cd` out of the project is then not recognised as that project's, and its
+variables count as the shell's.
 
 The launcher validates the URL: a trailing slash is removed, and it must be
 `https://` with no user info or whitespace. Plain `http://` is accepted only for

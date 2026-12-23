@@ -517,6 +517,8 @@ def http(url: str, method: str = "GET", body: dict | None = None, token: str | N
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
+    if "@" in urllib.parse.urlsplit(url).netloc:  # urllib would repeat it in its own error
+        raise ValueError("it has a user name or password in it, which can't be used")
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     handlers = [urllib.request.HTTPSHandler(context=forgebench_tls.context())] if url.startswith("https:") else []
     opener = urllib.request.build_opener(_NoRedirect, *handlers)
@@ -531,9 +533,9 @@ def whoami(url: str, key: str) -> dict | None:
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             return None
-        raise Refused(f"{url} answered HTTP {exc.code} to the sign-in check") from None
+        raise Refused(f"{rules.shown(url)} answered HTTP {exc.code} to the sign-in check") from None
     except (OSError, ValueError) as exc:
-        raise Refused(f"could not reach {url}: {exc}") from None
+        raise Refused(f"could not reach {rules.shown(url)}: {exc}") from None
 
 
 def reporting_key_ok(who: dict | None) -> bool:
@@ -650,7 +652,7 @@ def capture_policy(url: str, key: str, mode: str, device: str) -> tuple[int, dic
             return 0, {}  # an older server without capture policy
         raise Refused(f"the capture policy was not changed (HTTP {exc.code})") from None
     except (OSError, ValueError) as exc:
-        raise Refused(f"could not reach {url}: {exc}") from None
+        raise Refused(f"could not reach {rules.shown(url)}: {exc}") from None
     if (changed.get("effective") or {}).get("mode") != mode:
         ack(url, key, changed.get("revision") or 0, mode, device, "conflict")
         raise Refused("your workspace's capture policy overrides this choice; nothing was changed locally")
@@ -865,7 +867,7 @@ def preflight(settings: dict) -> None:
                       + ", ".join(managed) + "); they take precedence, so nothing was changed")
     status = exporter_status(env)
     if status == "other":
-        raise Refused(f"Claude Code already exports telemetry to {env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}; "
+        raise Refused(f"Claude Code already exports telemetry to {rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; "
                       "that exporter was left untouched. Remove it first to send telemetry to Forgebench.")
     if status == "ours" and not owned(env):
         raise Refused("the Forgebench exporter in your Claude Code settings was changed outside setup; "
@@ -1496,7 +1498,8 @@ def cmd_setting(args) -> int:
             cancel_sign_in()
         if not on and legacy and not owned(env):
             message = (f"forgebench: Telemetry is off, but {settings_path()} has an exporter on the Forgebench "
-                       f"telemetry path ({env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}) that no setup recorded, so it "
+                       f"telemetry path ({rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}) that no setup "
+                       "recorded, so it "
                        "was left as it is. Remove it by hand to stop it.")
         elif not on and (mine or legacy):
             import io
