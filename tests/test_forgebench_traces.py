@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -2280,3 +2281,30 @@ def test_sessions_are_pruned_once_per_merge_not_per_mark(home, monkeypatch):
         pass
     assert len(data["sessions"]) == count
     assert len(calls) < 3 * count
+
+
+@pytest.mark.parametrize("name", [
+    "00000000000000000001-c-m-0123abcd.json\n",  # trailing newline
+    "\uff10" * 20 + "-c-m-0123abcd.json",  # fullwidth digits
+    "\u0661" * 20 + "-c-m-0123abcd.json",  # Arabic-Indic digits
+])
+def test_mark_names_are_ascii_and_end_exactly(name):
+    """Opus nit: only ASCII digits, and nothing after ``.json``."""
+    assert traces.MARK_NAME.match(name) is None
+    assert traces.MARK_NAME.match("00000000000000000001-c-m-0123abcd.json")
+
+
+@pytest.mark.skipif(not hasattr(os, "fchmod"), reason="POSIX (or Python 3.13+ on Windows)")
+def test_file_lock_sets_the_mode_on_the_opened_file_not_the_path(tmp_path, monkeypatch):
+    """Opus nit: 0600 is set through the open descriptor (``fchmod``), never by path."""
+    path = tmp_path / "locks" / "x.lock"
+    path.parent.mkdir(mode=0o700)
+    path.write_text("")
+    os.chmod(path, 0o644)
+    by_path = []
+    real = os.chmod
+    monkeypatch.setattr(traces.os, "chmod", lambda p, *a, **kw: by_path.append(str(p)) or real(p, *a, **kw))
+    with traces.file_lock(path, 1.0):
+        pass
+    assert str(path) not in by_path
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600

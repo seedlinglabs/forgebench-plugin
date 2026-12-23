@@ -564,7 +564,7 @@ def marks_dir() -> Path:
 
 # A side record is an empty file whose name holds the moment: ``<ns>-<c|o>-<session tag|m>-<rand>.json``
 # (``c``: the gate was found closed; ``m``: machine-wide), so merging one never opens it.
-MARK_NAME = re.compile(r"^(\d{1,20})-([co])-([0-9a-f]{16}|m)-[0-9a-f]{8}\.json$")
+MARK_NAME = re.compile(r"^(\d{1,20})-([co])-([0-9a-f]{16}|m)-[0-9a-f]{8}\.json\Z", re.ASCII)
 MARKS_PER_HOLDER = 200  # a synchronous holder removes at most this many (merged again: idempotent)
 MARK_JUNK_AGE = 300  # anything else in ``consent-marks/`` (set aside, not ours) goes after this
 
@@ -1339,7 +1339,10 @@ def file_lock(path: Path, timeout: float) -> Iterator[None]:
     # 0600 whatever the umask and whoever creates it first (``announce`` runs outside private_umask)
     handle = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600), "a+b")
     with contextlib.suppress(OSError):
-        os.chmod(path, 0o600)
+        if hasattr(os, "fchmod"):  # the opened file itself, never a path swapped after the open
+            os.fchmod(handle.fileno(), 0o600)
+        else:  # Windows before Python 3.13
+            os.chmod(path, 0o600)
     try:
         deadline = time.monotonic() + timeout
         if is_windows():
