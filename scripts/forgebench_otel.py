@@ -37,13 +37,11 @@ import hashlib
 import html
 import json
 import os
-import platform
 import secrets
 import shlex
 import shutil
 import signal
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -57,10 +55,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forgebench_otel_headers as rules  # noqa: E402  (which address gets what)
 import forgebench_sync_launcher as launcher  # noqa: E402  (same directory; URL rules)
+import forgebench_tls  # noqa: E402
 
 SOURCE = "claude_code"
-OTEL_SUFFIX = "/v1/telemetry/otlp"
+OTEL_SUFFIX = rules.OTEL_SUFFIX
 TRACE_BETA_KEY = "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"
 TOOL_CONTENT_KEY = "OTEL_LOG_TOOL_CONTENT"
 RESOURCE_KEY = "OTEL_RESOURCE_ATTRIBUTES"
@@ -124,13 +124,8 @@ class StayedOff(Refused):
 # --------------------------------------------------------------------------- paths
 
 
-def claude_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-
-
 def settings_path() -> Path:
-    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
-    return Path(override) if override else claude_dir() / "settings.json"
+    return rules.user_settings_path()
 
 
 def state_dir() -> Path:
@@ -162,19 +157,7 @@ def helper_mode() -> bool:
 
 
 def managed_paths() -> list[Path]:
-    system = platform.system()
-    if system == "Darwin":
-        base = Path("/Library/Application Support/ClaudeCode")
-    elif system == "Windows":
-        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
-    else:
-        base = Path("/etc/claude-code")
-    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
-    paths = [Path(override)] if override else [base / "managed-settings.json"]
-    drop_in = paths[0].parent / "managed-settings.d"
-    if drop_in.is_dir():
-        paths += sorted(drop_in.glob("*.json"))
-    return paths
+    return rules.managed_paths()
 
 
 # --------------------------------------------------------------------------- files
@@ -182,7 +165,7 @@ def managed_paths() -> list[Path]:
 
 def read_json(path: Path) -> dict:
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
     except OSError as exc:
@@ -410,6 +393,8 @@ def settings_lock():
 
 def helper_key_file() -> Path | None:
     """The key file the installed helper reads (recorded at enable)."""
+    if rules.state_lost():
+        return None  # the default directory's record may be another setup's
     try:
         value = read_json(state_dir() / HELPER_CONFIG).get("key_file")
     except Refused:
@@ -429,7 +414,7 @@ def current_key(settings: dict) -> str | None:
         return None
 
 
-def install_helper(key: str) -> None:
+def install_helper(key: str, control: str | None = None) -> None:
     """Key into the plugin data dir (0600); helper and its config into the state dir."""
     data = plugin_data()
     data.mkdir(parents=True, exist_ok=True)
@@ -439,7 +424,8 @@ def install_helper(key: str) -> None:
         stream.write(key + "\n")
     os.chmod(key_file, 0o600)
     refresh_helper()
-    write_json(state_dir() / HELPER_CONFIG, {"settings": str(settings_path()), "key_file": str(key_file)})
+    write_json(state_dir() / HELPER_CONFIG, {"settings": str(settings_path()), "key_file": str(key_file),
+                                            **({"control": control} if control else {})})
 
 
 def refresh_helper() -> None:
@@ -497,24 +483,29 @@ def owned(env: dict) -> bool:
 
 def record(env: dict | None) -> None:
     path = state_dir() / "config.json"
-    config = read_json(path)
-    signatures = dict(config.get(OWNED_KEY) or {}) if isinstance(config.get(OWNED_KEY), dict) else {}
-    if env is None:
-        signatures.pop(SOURCE, None)
-    else:
-        signatures[SOURCE] = signature(env)
-    if signatures:
-        config[OWNED_KEY] = signatures
-    else:
-        config.pop(OWNED_KEY, None)
-    write_json(path, config)
+    state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    with rules.config_lock(state_dir()):  # the CLI saves its own keys in this file
+        config = read_json(path)
+        signatures = dict(config.get(OWNED_KEY) or {}) if isinstance(config.get(OWNED_KEY), dict) else {}
+        if env is None:
+            signatures.pop(SOURCE, None)
+        else:
+            signatures[SOURCE] = signature(env)
+        if signatures:
+            config[OWNED_KEY] = signatures
+        else:
+            config.pop(OWNED_KEY, None)
+        write_json(path, config)
 
 
 # --------------------------------------------------------------------------- server
 
 
-def _context() -> ssl.SSLContext:
-    return ssl.create_default_context()
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib repeats the Authorization header to wherever a redirect points: never follow one."""
+
+    def redirect_request(self, *_args):
+        return None
 
 
 def http(url: str, method: str = "GET", body: dict | None = None, token: str | None = None,
@@ -527,8 +518,9 @@ def http(url: str, method: str = "GET", body: dict | None = None, token: str | N
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    kwargs = {"context": _context()} if url.startswith("https:") else {}
-    with urllib.request.urlopen(request, timeout=timeout, **kwargs) as response:  # noqa: S310 - checked URL
+    handlers = [urllib.request.HTTPSHandler(context=forgebench_tls.context())] if url.startswith("https:") else []
+    opener = urllib.request.build_opener(_NoRedirect, *handlers)
+    with opener.open(request, timeout=timeout) as response:  # noqa: S310 - checked URL
         value = json.loads(response.read(256 * 1024) or b"{}")
     return value if isinstance(value, dict) else {}
 
@@ -688,8 +680,9 @@ def received(url: str, key: str | None) -> dict:
 # --------------------------------------------------------------------------- plan
 
 
-def plan_code(url: str, traces: bool, path: Path) -> str:
-    raw = json.dumps([url, traces, str(path), OTEL_ENV_KEYS, sorted(CONTENT_ON)], sort_keys=True)
+def plan_code(url: str, traces: bool, path: Path, target: str | None = None) -> str:
+    split = [target] if target and target != url else []  # the review covers where data goes
+    raw = json.dumps([url, traces, str(path), OTEL_ENV_KEYS, sorted(CONTENT_ON), *split], sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()[:8]
 
 
@@ -710,24 +703,158 @@ def check_plan(code: str | None, expected: str) -> None:
 # --------------------------------------------------------------------------- commands
 
 
-def configured_url() -> str | None:
-    """The plugin's ``forgebench_url`` option. Claude Code exports options to hooks
-    (``CLAUDE_PLUGIN_OPTION_*``) but not to a skill's Bash commands, so fall back to
-    ``pluginConfigs`` in the managed, then the user settings (any ``forgebench@<marketplace>``)."""
-    env_value = os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "")
-    if not launcher.is_unset(env_value):
+def configured(key: str) -> str | None:
+    """A plugin option. Claude Code exports options to hooks (``CLAUDE_PLUGIN_OPTION_*``) but none
+    to a skill's Bash commands, so fall back to ``pluginConfigs`` in the managed, then the user
+    settings (any ``forgebench@<marketplace>``), then the edition's default. The variable counts for
+    ``launcher.DECLARED`` and ``launcher.ALSO_READ``."""
+    env_value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
+    if key in launcher.DECLARED | launcher.ALSO_READ and not launcher.is_unset(env_value):
         return launcher.unquote(env_value)
-    saved = launcher.saved_option("forgebench_url", launcher.settings_lookup_order(managed_paths(), settings_path()))
+    saved = launcher.saved_option(key, launcher.settings_lookup_order(managed_paths(), settings_path()))
     if saved:
         return saved
-    return launcher.manifest_default("forgebench_url")
+    return launcher.manifest_default(key)
+
+
+def configured_url() -> str | None:
+    return configured("forgebench_url")
 
 
 def resolve_url(value: str | None) -> str:
-    url = launcher.sync_url(value or configured_url() or "", os.environ.get(launcher.MCP_URL_ENV, ""))
+    """The control plane: sign-in, the capture policy and status (FB-2191)."""
+    paths = managed_paths()
+    value = value or configured_url() or ""
+    pinned_control = rules.pin(paths)[0]
+    if pinned_control and launcher.unquote(value).rstrip("/") in ("", launcher.PRODUCTION_URL):
+        value = pinned_control
+    url = launcher.sync_url(value, os.environ.get(launcher.MCP_URL_ENV, ""))
     if not url:
         raise Refused("the Forgebench URL must be https (http only for localhost); set the plugin's forgebench_url")
-    return url
+    if why := rules.address_lost(url):
+        raise Refused(f"{why}; nothing was sent")
+    return rules.control_of(url, paths)
+
+
+def data_address(control: str) -> tuple[str, str]:
+    """``(address, source)`` telemetry goes to; refused while that is unknown."""
+    try:
+        return rules.destination(control, configured(rules.PLANE_OPTION), managed_paths())
+    except rules.Held as exc:
+        raise Refused(f"{exc}; nothing was sent") from None
+
+
+def check_workspace(control: str, who: dict) -> str:
+    """The data address, once the control plane's answer about this key agrees with it. The key
+    and the prompts must never reach us, or another workspace's plane, while a plane is in use."""
+    target, source = data_address(control)
+    if who.get("own_data_plane") is True:  # the address asked is itself a deployment
+        return target
+    record = rules.profile(control)
+    state = rules.state_of(record)
+    owner, tenant = (record or {}).get("tenant_id"), who.get("tenant_id")
+    if source != "admin" and state not in (None, "none") and owner and tenant and owner != tenant:
+        raise Refused("this sign-in belongs to a different workspace than the one this machine's "
+                      "deployment was set up for; nothing was changed")
+    split = rules.canonical(target) != rules.canonical(control)
+    if "data_plane" not in who:
+        # A server from before planes has neither field. With one, the lookup failed.
+        if "own_data_plane" in who and source in ("none", "saved") and state not in ("confirmed", "none"):
+            raise Refused("ForgeBench could not say whether your workspace has its own deployment; "
+                          "nothing was changed. Try again in a moment")
+        return target
+    info = who["data_plane"]
+    if info is None:
+        if split:
+            raise Refused(f"ForgeBench lists no deployment for this workspace, but this machine is set to "
+                          f"{target}; nothing was changed")
+        return target
+    offered = rules.origin(info.get("origin")) if isinstance(info, dict) else None
+    login = f"`forgebench login --url {control}`"
+    if not split:
+        raise Refused("your workspace's data goes to its own ForgeBench deployment"
+                      f"{f' ({offered})' if offered else ''}, which this machine has not confirmed; nothing "
+                      f"was changed. Run {login}, or set the plugin's data_plane_url")
+    if offered is None and source != "admin":
+        raise Refused(f"ForgeBench lists no usable address for your deployment; nothing was changed. Run {login}")
+    if offered and rules.canonical(offered) != rules.canonical(target):
+        raise Refused(f"ForgeBench lists this workspace's deployment as {offered}, not {target}; nothing "
+                      f"was changed. Run {login}")
+    return target
+
+
+def endpoint_base(env: dict) -> str:
+    return env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/").removesuffix(OTEL_SUFFIX)
+
+
+def export_control(settings: dict) -> str:
+    """The control plane of the configured exporter."""
+    base = endpoint_base(env_of(settings))
+    if our_helper(settings):
+        try:
+            recorded = read_json(state_dir() / HELPER_CONFIG).get("control")
+        except Refused:
+            recorded = None
+        if recorded:
+            return recorded
+    control = rules.control_of(base, managed_paths())
+    if control != base:
+        return control
+    try:  # a plane named only by the option: its control plane is the configured one
+        named = resolve_url(None)
+        if named != base and rules.canonical(data_address(named)[0]) == rules.canonical(base):
+            return named
+    except Refused:
+        pass
+    return base
+
+
+def exporter_moved(settings: dict) -> tuple[str | None, str] | None:
+    """None while the exporter points where this workspace's data goes. Else
+    ``(new address, why)``, the address None while it is unknown."""
+    base = endpoint_base(env_of(settings))
+    try:
+        target, _ = rules.destination(export_control(settings), configured(rules.PLANE_OPTION), managed_paths())
+    except rules.Held as exc:
+        return None, str(exc)
+    if rules.canonical(target) == rules.canonical(base):
+        return None
+    return target, f"this workspace's data now goes to {rules.shown(target)}, not {rules.shown(base)}"
+
+
+def static_warning(settings: dict, moved: tuple[str | None, str]) -> str:
+    """An exporter with its key in settings.json (``forgebench setup``, or plugin 0.3.1) has no
+    helper to withhold it, so it is not held: it keeps sending until something moves it."""
+    env = env_of(settings)
+    key = bearer(env)
+    if rules.state_lost():  # no setup record to go by: ``moved`` says what to do
+        return f"Claude Code still sends telemetry to {rules.shown(endpoint_base(env))}: {moved[1]}."
+    if key and cli_key(key):
+        fix = f"run `forgebench setup --tool claude_code --capture both --url {rules.shown(export_control(settings))}`"
+    elif owned(env):
+        fix = "run /forgebench:telemetry off, then on"
+    else:  # nothing here removes an exporter no setup recorded
+        fix = f"remove it from {settings_path()} by hand, then run /forgebench:telemetry on"
+    return f"Claude Code still sends telemetry to {rules.shown(endpoint_base(env))}: {moved[1]}. To move it, {fix}."
+
+
+def repoint(settings: dict) -> str:
+    """Move the plugin's own exporter to the address the workspace's data goes to now. Traces,
+    attributes and every other setting stay as they are."""
+    control = export_control(settings)
+    key = current_key(settings)
+    who = whoami(control, key)
+    if not reporting_key_ok(who):
+        raise Refused("the reporting key was not accepted; run /forgebench:telemetry off, then on")
+    target = check_workspace(control, who)
+    path = settings_path()
+    with settings_lock():
+        settings = fresh_settings(path)
+        env = {**env_of(settings), "OTEL_EXPORTER_OTLP_ENDPOINT": target + OTEL_SUFFIX}
+        install_helper(key, control if target != control else None)
+        write_json(path, {**settings, "env": env})
+        record(env)
+    return f"forgebench: telemetry now goes to {_host(target)}. Restart Claude Code to apply."
 
 
 def preflight(settings: dict) -> None:
@@ -749,7 +876,13 @@ def preflight(settings: dict) -> None:
 
 
 def cmd_status(args) -> int:
-    url = resolve_url(args.url)
+    try:
+        url = resolve_url(args.url)
+    except Refused as exc:
+        if not rules.LOST:
+            raise
+        url = None  # held: report what is configured, ask nobody
+        print(f"Held: {exc}")
     settings = read_json(settings_path())
     env = env_of(settings)
     status = exporter_status(env)
@@ -757,18 +890,20 @@ def cmd_status(args) -> int:
     if status == "absent":
         print("Configured: no (Claude Code is not exporting telemetry)")
     elif status == "other":
-        print(f"Configured: another exporter ({env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}), not Forgebench")
+        print(f"Configured: another exporter ({rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}), not Forgebench")
     else:
         traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
-        print(f"Configured: yes, to {env.get('OTEL_EXPORTER_OTLP_ENDPOINT')}; usage on, traces "
+        print(f"Configured: yes, to {rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; usage on, traces "
               + ("on" if traces else "off") + ". Applies to Claude Code sessions started after the change.")
+    if status == "ours" and (moved := exporter_moved(settings)):
+        print(f"Held: {moved[1]}" if our_helper(settings) else f"Warning: {static_warning(settings, moved)}")
     managed = managed_telemetry()
     if managed:
         print("Managed settings set telemetry and win over these: " + ", ".join(managed))
-    if status == "ours" and our_helper(settings):
+    if status == "ours" and our_helper(settings) and not rules.state_lost():
         print("Key: held by the forgebench plugin (" + ("present" if current_key(settings) else
               "missing: turn Telemetry off and on, or run /forgebench:telemetry on") + ")")
-    report = received(url, current_key(settings)) if status == "ours" else {}
+    report = received(url, current_key(settings)) if status == "ours" and url else {}
     if not report:
         print("Received by Forgebench: unknown (not configured, or the server could not be asked)")
     else:
@@ -779,17 +914,20 @@ def cmd_status(args) -> int:
             print("Received by Forgebench: traces " + (f"last at {spans}" if spans else "nothing yet"))
         else:
             print("Received by Forgebench: traces not reported by this server; open Observability → Tracing")
+    for line in filter(None, warnings()):
+        print(line)
     return 0
 
 
 def cmd_plan(args) -> int:
     url = resolve_url(args.url)
+    target, _ = data_address(url)
     settings = read_json(settings_path())
     env = env_of(settings)
     preflight(settings)
     traces = args.traces != "off"
     helper = helper_mode()
-    preview = env_of(exporter_settings(settings, url, "sk_…(after sign-in)", "<your email>", "<this device>",
+    preview = env_of(exporter_settings(settings, target, "sk_…(after sign-in)", "<your email>", "<this device>",
                                        traces, helper))
     changed = {k: v for k, v in preview.items() if env.get(k) != v}
     removed = [k for k in env if k not in preview]
@@ -800,10 +938,12 @@ def cmd_plan(args) -> int:
         print(f"  remove {key}")
     if helper:
         print(f"  set    {HELPER_SETTING}={helper_command()} (the key stays in the plugin's data folder)")
-    print(f"Telemetry goes to {url}{OTEL_SUFFIX}. What Claude Code will send:")
+    print(f"Telemetry goes to {target}{OTEL_SUFFIX}. What Claude Code will send:")
     for line in FIELDS_SENT if traces else FIELDS_SENT[::2]:
         print(f"  - {line}")
-    code = plan_code(url, traces, settings_path())
+    if target != url:
+        print(f"Sign-in and settings stay with {url}.")
+    code = plan_code(url, traces, settings_path(), target)
     save_plan(code)
     print(f"Confirmation code: {code} (valid 15 minutes). Restart Claude Code after enabling.")
     return 0
@@ -833,12 +973,13 @@ def fresh_settings(path: Path) -> dict:
 
 def cmd_enable(args) -> int:
     url = resolve_url(args.url)
+    target, _ = data_address(url)
     path = settings_path()
     settings = read_json(path)
     env = env_of(settings)
     preflight(settings)
     traces = args.traces != "off"
-    check_plan(args.confirm, plan_code(url, traces, path))
+    check_plan(args.confirm, plan_code(url, traces, path, target))
     helper = helper_mode()
     key = current_key(settings) if exporter_status(env) == "ours" else None
     if not key and helper:  # a key kept from an earlier sign-in (plugin disabled, then enabled again)
@@ -862,6 +1003,7 @@ def cmd_enable(args) -> int:
             who = whoami(url, key)
             if not reporting_key_ok(who):
                 raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
+    target = check_workspace(url, who)
     settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
     device = device_id()
     previous = None
@@ -877,8 +1019,8 @@ def cmd_enable(args) -> int:
         with settings_lock():  # `switch off` saves under it: no lost update between check and write
             settings = fresh_settings(path)  # and once more after the capture-policy calls
             if helper:
-                install_helper(key)
-            new_settings = exporter_settings(settings, url, key, who.get("email"), device, traces, helper)
+                install_helper(key, url if target != url else None)
+            new_settings = exporter_settings(settings, target, key, who.get("email"), device, traces, helper)
             write_json(path, with_saved_url(new_settings, args.url and url))
             record(new_settings["env"])
     except StayedOff:
@@ -898,26 +1040,31 @@ def cmd_enable(args) -> int:
     plan_file().unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # only the status line reads it: never fail a finished enable
         write_json(status_file(), {"workspace": who.get("slug") or None, **({KEY_SOURCE: FROM_CLI} if from_cli else {})})
-    print(f"{CONFIGURED} usage{' and traces' if traces else ''} to {url} as {who.get('email')}.")
+    print(f"{CONFIGURED} usage{' and traces' if traces else ''} to {target} as {who.get('email')}.")
     print("Restart Claude Code, send one prompt, then run `status` to see whether Forgebench received it.")
     return 0
 
 
 def cmd_traces(args) -> int:
+    if why := rules.state_lost():  # it would point the helper setting at another state directory
+        raise Refused(f"{why}; nothing was changed")
     path = settings_path()
     settings = read_json(path)
     env = env_of(settings)
     if exporter_status(env) != "ours":
         raise Refused("Forgebench telemetry is not set up here; run `plan` and `enable` first")
     preflight(settings)
-    url = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/").removesuffix(OTEL_SUFFIX)
+    base = endpoint_base(env)
     on = args.state == "on"
     if on:  # turning content on is a consent step: same review as enable
-        check_plan(args.confirm, plan_code(url, True, path))
+        if moved := exporter_moved(settings):
+            raise Refused(f"{moved[1]}; run /forgebench:telemetry off, then on" if our_helper(settings)
+                          else static_warning(settings, moved))
+        check_plan(args.confirm, plan_code(export_control(settings), True, path, base))
     attrs = env.get(RESOURCE_KEY) or ""
     email = next((urllib.parse.unquote(p.split("=", 1)[1]) for p in attrs.split(",")
                   if p.split("=", 1)[0].strip() == IDENTITY_ATTR), None)
-    new_settings = exporter_settings(settings, url, current_key(settings) or "", email, device_id(), on,
+    new_settings = exporter_settings(settings, base, current_key(settings) or "", email, device_id(), on,
                                      our_helper(settings))
     write_json(path, new_settings)
     record(new_settings["env"])
@@ -935,9 +1082,12 @@ def cmd_disable(args) -> int:
         return 0
     if status == "other":
         raise Refused("the configured exporter is not Forgebench's; it was left untouched")
-    if not owned(env):
+    lost = rules.state_lost()  # no setup record to go by: the helper setting still says it is ours
+    if lost and not our_helper(settings):
+        raise Refused(f"{lost}; nothing was changed")
+    if not lost and not owned(env):
         raise Refused("the Forgebench exporter was changed outside setup; remove it from settings.json by hand")
-    url = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/").removesuffix(OTEL_SUFFIX)
+    url = export_control(settings)  # the capture policy lives on the control plane
     key = current_key(settings)
     new_settings = {**settings, "env": remove_env(env)}
     if not new_settings["env"]:
@@ -945,8 +1095,9 @@ def cmd_disable(args) -> int:
     if our_helper(new_settings):
         new_settings.pop(HELPER_SETTING)
     write_json(path, new_settings)
-    record(None)
-    status_file().unlink(missing_ok=True)
+    if not lost:  # the default directory's record may be another setup's
+        record(None)
+        status_file().unlink(missing_ok=True)
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
             current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
@@ -959,7 +1110,8 @@ def cmd_disable(args) -> int:
             ack(url, key, revision, target, device_id(), "applied")
         except Refused as exc:
             print(f"Local settings removed; the server's capture mode was not changed: {exc}")
-    key_file = helper_key_file()
+    data_dir = plugin_data()
+    key_file = helper_key_file() or (data_dir / KEY_FILE if lost and data_dir else None)
     if key_file:  # signed out: the next `on` signs in again
         key_file.unlink(missing_ok=True)
     print("Disabled: Claude Code no longer exports telemetry to Forgebench. Restart Claude Code to apply.")
@@ -1038,21 +1190,24 @@ def start_background_sign_in(wait: float = 5.0) -> str:
                 "Run: /forgebench:telemetry on")
     log = state_dir() / "otel-signin.log"
     running = sign_in_running()
+    proc = None
     if not running:
+        try:  # what is held already is said now, not after waiting on a sign-in that cannot work
+            data_address(resolve_url(None))
+        except Refused as exc:
+            return f"forgebench: Telemetry is on in the plugin settings but not set up: {exc}."
         state_dir().mkdir(parents=True, exist_ok=True)
         signin_result_file().unlink(missing_ok=True)
-        env = dict(os.environ)
-        if plugin_data():
-            env["FORGEBENCH_PLUGIN_DATA"] = str(plugin_data())
         nonce = secrets.token_hex(8)  # lets `off` tell this process from a reused pid
         with open(log, "w") as out:
             proc = subprocess.Popen([sys.executable, str(script), "background-enable", "--nonce", nonce],
                                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    start_new_session=True, close_fds=True, env=env)
+                                    start_new_session=True, close_fds=True, env=child_env())
         write_json(signin_state_file(), {"pid": proc.pid, "at": time.time(), "nonce": nonce})
-    link, text = None, ""
+    link, text, gone = None, "", False
     deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not gone:
+        gone = proc is not None and proc.poll() is not None  # before the read: it wrote all it will
         try:
             text = log.read_text()
         except OSError:
@@ -1064,11 +1219,44 @@ def start_background_sign_in(wait: float = 5.0) -> str:
             return "forgebench: Telemetry is on with your forgebench CLI sign-in; it starts with your next Claude Code session."
         if CONFIGURED in text:  # a saved sign-in was still valid: no browser needed
             return "forgebench: Telemetry is on again with your saved sign-in; it starts with your next Claude Code session."
-        time.sleep(0.1)
+        if not gone:
+            time.sleep(0.1)
     opened = BROWSER_OPENED in text and not running  # a sign-in already waiting opened its tab earlier
     if not link:
+        if gone and (message := take_result()):
+            return message
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
     return sign_in_card(link, opened)
+
+
+def child_env() -> dict:
+    env = dict(os.environ)
+    if plugin_data():
+        env["FORGEBENCH_PLUGIN_DATA"] = str(plugin_data())
+    return env
+
+
+def start_background_repoint(why: str) -> str:
+    """Move the exporter outside the hook, so the session start never waits on the network. The
+    helper withholds the key meanwhile; ``announce`` says how it went."""
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "background-repoint"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+                     env=child_env())
+    return (f"forgebench · warning: telemetry is held, nothing is sent: {why}. Moving it in the background; "
+            "restart Claude Code to apply.")
+
+
+def cmd_background_repoint(args) -> int:
+    try:
+        settings = read_json(settings_path())
+        moved = our_helper(settings) and exporter_moved(settings)
+        if not (moved and moved[0] and owned(env_of(settings))):
+            return 0
+        message = repoint(settings)
+    except Refused as exc:
+        message = f"forgebench: telemetry was not moved: {exc}"
+    write_json(signin_result_file(), {"message": message, "at": time.time(), "announced": False})
+    return 0
 
 
 def sign_in_card(link: str, opened: bool) -> str:
@@ -1118,7 +1306,7 @@ def cmd_background_enable(args) -> int:
     result = {"ok": False, "message": "forgebench: telemetry was not set up; run /forgebench:telemetry on to try again."}
     try:
         url = resolve_url(None)
-        code = plan_code(url, True, settings_path())
+        code = plan_code(url, True, settings_path(), data_address(url)[0])
         save_plan(code)
         status = cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
         if status == 0:
@@ -1236,6 +1424,45 @@ def status_line(settings: dict, on: bool) -> str | None:
             "run /forgebench:telemetry off, then on, to send traces")
 
 
+def sync_held() -> str | None:
+    """Why this session's uploads are held. The sync hooks are silent, so this hook says it."""
+    if not launcher.sync_enabled(launcher.option("sync") or "false"):
+        return None
+    saved = launcher.option("forgebench_url")
+    if saved is None:
+        return None  # a broken manifest: the launcher starts nothing
+    url = launcher.sync_url(launcher.with_pinned_control(saved), os.environ.get(launcher.MCP_URL_ENV, ""))
+    why = uploads_refusal(url) if url else ("the ForgeBench URL (forgebench_url, or FORGEBENCH_MCP_URL) is not "
+                                            "a usable https address")
+    return f"forgebench · warning: coding sessions are not uploaded: {why}" if why else None
+
+
+def uploads_refusal(url: str) -> str | None:
+    """What ``launcher.route``, or the CLI it starts, would hold ``url``'s uploads for."""
+    paths = managed_paths()
+    option = launcher.option(rules.PLANE_OPTION)
+    control = rules.control_of(url, paths)
+    if why := rules.refusal(control, option, paths):
+        return why
+    try:
+        _address, source = rules.destination(control, option, paths)
+    except rules.Held as exc:
+        return str(exc)
+    if source != "none" and os.environ.get(CLI_ENV_KEY, "").strip():
+        # An older CLI cannot tell whose workspace that key belongs to, so none is started.
+        cli = launcher.resolve(launcher.option("forgebench_cli_path") or "")
+        return launcher.recorded_hold(cli) if cli else None
+    return None
+
+
+def warnings() -> list[str | None]:
+    """What the session start and ``status`` add: held uploads, variables not used, the CA bundle."""
+    on = (launcher.sync_enabled(launcher.option("sync") or "false")
+          or (launcher.option("telemetry") or "false").strip().lower() in launcher.SYNC_ON)
+    notes = (rules.unused_note() if on else None, forgebench_tls.bundle_problem())
+    return [sync_held(), *(f"forgebench · warning: {note}" for note in notes if note)]
+
+
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
@@ -1249,6 +1476,7 @@ def cmd_setting(args) -> int:
     On and nothing is set, or the plugin's key is gone (reinstalled): start the browser sign-in
     in the background and show its link.
     Otherwise: one status line (``status_line``) when something exports, from local files only.
+    Held session uploads are reported here too (``sync_held``).
     Never fails the session: any problem is reported as a message and exit 0."""
     value = launcher.option("telemetry")
     on = (value or "false").strip().lower() in launcher.SYNC_ON  # opt-in: unset or unreadable is off
@@ -1260,8 +1488,9 @@ def cmd_setting(args) -> int:
         mine = status == "ours" and our_helper(settings)
         key = bearer(env)
         static = status == "ours" and not mine and bool(key)
-        legacy = static and not cli_key(key)
-        if mine:
+        lost = rules.state_lost()  # whose key it is can't be told either
+        legacy = static and not lost and not cli_key(key)
+        if mine and not lost:
             refresh_helper()  # this plugin version's helper
         if not on and saved_telemetry(settings) is not True:
             cancel_sign_in()
@@ -1274,8 +1503,23 @@ def cmd_setting(args) -> int:
             with contextlib.redirect_stdout(io.StringIO()):
                 cmd_disable(args)
             message = "forgebench: Telemetry is off in the plugin settings, so it was removed. Restart Claude Code to stop exporting."
+        elif on and lost and status != "other":
+            message = f"forgebench · warning: telemetry is held, nothing is sent: {lost}"
         elif on and (status == "absent" or (mine and not current_key(settings))):
             message = start_background_sign_in()
+        elif on and (mine or (legacy and owned(env))) and (moved := exporter_moved(settings)):
+            target, why = moved
+            if not mine:  # a static header keeps sending until it is removed
+                write_json(settings_path(), {**settings, "env": remove_env(env)})
+                record(None)
+                message = f"forgebench: telemetry was removed: {why}. Restart Claude Code to stop exporting."
+            elif target and owned(env):
+                message = start_background_repoint(why)
+            else:
+                message = f"forgebench · warning: telemetry is held, nothing is sent: {why}"
+        elif (status == "ours" and not mine and key and not managed_telemetry()
+                and (moved := exporter_moved(settings))):
+            message = f"forgebench · warning: {static_warning(settings, moved)}"
         else:
             message = status_line(settings, on)
     except Refused as exc:
@@ -1284,6 +1528,11 @@ def cmd_setting(args) -> int:
         if os.environ.get("FORGEBENCH_DEBUG"):
             raise
         return 0
+    try:
+        message = "\n".join(filter(None, (message, *warnings()))) or None
+    except Exception:  # noqa: BLE001 - a hook must never break the session
+        if os.environ.get("FORGEBENCH_DEBUG"):
+            raise
     if message:
         print(json.dumps({"systemMessage": message}))
     return 0
@@ -1331,6 +1580,12 @@ def cmd_switch(args) -> int:
     save_telemetry_setting(True)
     settings = read_json(settings_path())
     if exporter_status(env_of(settings)) == "ours" and current_key(settings):
+        if moved := exporter_moved(settings):
+            if not our_helper(settings):
+                print(f"Warning: {static_warning(settings, moved)}")
+            else:
+                print(repoint(settings) if moved[0] else f"Telemetry is held, nothing is sent: {moved[1]}")
+            return 0
         print("Telemetry is already on. /forgebench:telemetry status shows what Forgebench received.")
         return 0
     print(start_background_sign_in())
@@ -1364,6 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
     # Copilot's Claude hook adapter omits the declared arguments.
     if not argv and os.environ.get("COPILOT_HOOK_DIR"):
         return 0
+    rules.drop_project_env()  # before anything reads the environment
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # each line reaches Claude Code as it is printed
     parser = argparse.ArgumentParser(prog="forgebench_otel.py", description=__doc__.split("\n\n")[0])
@@ -1380,6 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--confirm", default=None)
     sub.add_parser("setting")
     sub.add_parser("background-enable").add_argument("--nonce", default=None)
+    sub.add_parser("background-repoint")
     ws = sub.add_parser("wait-sign-in")
     ws.add_argument("--start-wait", type=float, default=8.0)
     sub.add_parser("announce")
@@ -1394,7 +1651,8 @@ def main(argv: list[str] | None = None) -> int:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
                 "traces": cmd_traces, "disable": cmd_disable,
                 "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting,
-                "background-enable": cmd_background_enable, "switch": cmd_switch,
+                "background-enable": cmd_background_enable, "background-repoint": cmd_background_repoint,
+                "switch": cmd_switch,
                 "wait-sign-in": cmd_wait_sign_in, "announce": cmd_announce}[args.command](args)
     except Refused as exc:
         print(f"Not changed: {exc}", file=sys.stderr)

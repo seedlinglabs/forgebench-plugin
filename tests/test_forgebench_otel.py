@@ -69,6 +69,7 @@ class FakeServer:
         self.revision = 1
         self.override = override
         self.spans: str | None | bool = False  # False: an older server without the field
+        self.who: dict = {}  # extra whoami fields: tenant_id, data_plane, own_data_plane
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,7 +90,8 @@ class FakeServer:
                 if self.headers.get("Authorization") != "Bearer sk_good":
                     return self._send(401, {})
                 if self.path.startswith("/v1/auth/whoami"):
-                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"], "slug": "acme"})
+                    return self._send(200, {"email": "dev@example.com", "scopes": ["sessions:write"], "slug": "acme",
+                                            **fake.who})
                 if self.path.startswith("/v1/sessions/capture-policy"):
                     return self._send(200, {"revision": fake.revision,
                                             "effective": {"mode": fake.mode, "revision": fake.revision}})
@@ -129,8 +131,11 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("FORGEBENCH_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(tmp_path / "managed" / "managed-settings.json"))
-    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", raising=False)
+    monkeypatch.chdir(tmp_path)  # no real project settings around the tests
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.setattr(otel.rules, "LOST", set())  # each hook is its own process
+    monkeypatch.setenv("TEST_MANAGED_DIR", str(tmp_path / "managed"))  # for subprocesses (managed_shim)
+    monkeypatch.setattr(otel.rules, "system_managed_dir", lambda: tmp_path / "managed")
     monkeypatch.delenv("FORGEBENCH_MCP_URL", raising=False)
     monkeypatch.delenv("FORGEBENCH_API_KEY", raising=False)
     monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: "sk_good")
@@ -147,8 +152,9 @@ def data(home, monkeypatch):
 
 def run_helper(home):
     import subprocess
-    return subprocess.run([str(home / "state" / "forgebench_otel_headers.py")], capture_output=True, text=True,
-                          timeout=20)
+    shim = Path(__file__).resolve().parent / "managed_shim.py"
+    return subprocess.run([sys.executable, str(shim), str(home / "state" / "forgebench_otel_headers.py")],
+                          capture_output=True, text=True, timeout=20)
 
 
 @pytest.fixture
@@ -188,6 +194,15 @@ def test_with_saved_url_leaves_settings_alone_without_a_named_url():
     assert otel.with_saved_url({"a": 1}, None) == {"a": 1}
     assert otel.with_saved_url({}, "https://own.test")["pluginConfigs"] == {
         "forgebench@forgebench": {"options": {"forgebench_url": "https://own.test"}}}
+
+
+def save_option(home, key, value):
+    """The option as `claude plugin configure` saves it."""
+    path = home / "claude" / "settings.json"
+    document = json.loads(path.read_text()) if path.exists() else {}
+    entry = document.setdefault("pluginConfigs", {}).setdefault("forgebench@forgebench", {})
+    entry["options"] = {**entry.get("options", {}), key: value}
+    write_settings(home, document)
 
 
 def _setting(monkeypatch, capsys, value):
@@ -244,6 +259,9 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     spawned = []
 
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             spawned.append((argv, kwargs))
             self.pid = os.getpid()  # alive
@@ -264,6 +282,9 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
 
 def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             self.pid = os.getpid()
             stdout.write("  https://fb.example/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_OPENED + "\n")
@@ -280,6 +301,9 @@ def _fake_signin(monkeypatch):
     spawned = []
 
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             spawned.append(argv)
             self.pid = os.getpid()
@@ -353,7 +377,7 @@ def test_switch_rejects_an_unknown_action(capsys):
 
 
 def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server, monkeypatch, capsys):
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    save_option(home, "forgebench_url", server.url)
     otel.write_json(otel.signin_state_file(), {"pid": 1, "at": 0})
     assert otel.main(["background-enable"]) == 0
     env = settings(home)["env"]
@@ -588,11 +612,18 @@ def test_url_comes_from_plugin_config_in_settings(home, server, capsys):
     assert f"Telemetry goes to {server.url}/v1/telemetry/otlp" in capsys.readouterr().out
 
 
-def test_url_option_env_wins_over_settings(home, server, monkeypatch, capsys):
-    write_settings(home, {"pluginConfigs": {"forgebench@x": {"options": {"forgebench_url": "https://other.example"}}}})
+def test_url_option_env_beats_the_saved_one_unless_a_project_names_it(home, server, monkeypatch, capsys):
+    """Claude Code exports the user's saved value this way, and 0.3.7 took a wrapper's or CI's."""
+    write_settings(home, {"pluginConfigs": {"forgebench@x": {"options": {"forgebench_url": "https://saved.example"}}}})
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
     assert otel.main(["plan"]) == 0
     assert server.url in capsys.readouterr().out
+    (home / ".claude").mkdir(exist_ok=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps({"env": {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": "x"}}))
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    assert otel.main(["plan"]) == 0
+    assert "https://saved.example" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("spans, line", [
@@ -911,13 +942,10 @@ def test_enable_reuses_the_saved_key_after_a_disable_and_enable(home, data, serv
 
 
 def _background(home, server, monkeypatch, sign_in=None):
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    save_option(home, "forgebench_url", server.url)
     if sign_in:
         monkeypatch.setattr(otel, "sign_in", sign_in)
-    try:
-        return otel.main(["background-enable"])
-    finally:
-        monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")
+    return otel.main(["background-enable"])
 
 
 def test_background_enable_saves_the_outcome_and_announce_shows_it_once(home, data, server, capsys, monkeypatch):
@@ -961,6 +989,9 @@ def test_a_new_sign_in_clears_an_old_outcome(home, monkeypatch):
     otel.write_json(otel.signin_result_file(), {"ok": True, "message": "old", "announced": False})
 
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             self.pid = os.getpid()
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
@@ -1445,6 +1476,9 @@ def test_background_enable_tells_the_user_no_browser_was_needed(home, data, serv
 
 def test_session_start_says_so_when_the_cli_sign_in_was_reused(home, capsys, monkeypatch):
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             self.pid = os.getpid()
             stdout.write(otel.CLI_KEY_NOTE + "\n" + otel.CONFIGURED + " usage and traces to https://fb.example as a@b.c.\n")

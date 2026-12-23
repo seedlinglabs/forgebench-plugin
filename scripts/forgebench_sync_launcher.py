@@ -5,11 +5,14 @@ Usage (what ``hooks/hooks.json`` runs, exec form, no shell)::
 
     forgebench_sync_launcher.py sync --quiet
 
-The ``sync``, ``forgebench_cli_path`` and ``forgebench_url`` options are read from the
-``CLAUDE_PLUGIN_OPTION_<KEY>`` environment Claude Code exports to hooks; when one is empty
-or unsubstituted (the Claude desktop app skips ``userConfig`` defaults) the staged
-manifest's default is used. The older positional form
-``<sync> <forgebench-cli> sync --quiet --url <url>`` still works.
+``sync`` is read from the ``CLAUDE_PLUGIN_OPTION_SYNC`` environment Claude Code exports to
+hooks; when it is empty or unsubstituted (the Claude desktop app skips ``userConfig``
+defaults), from the saved settings, then the staged manifest's default. ``forgebench_cli_path``,
+``forgebench_url`` and ``data_plane_url`` are read from the user and managed settings files; the
+first two also from ``CLAUDE_PLUGIN_OPTION_*`` (Claude Code exports the user's own saved options,
+and 0.3.7 read them there). Variables a repository's settings put in the
+environment are dropped first (``forgebench_otel_headers.drop_project_env``). The older
+positional form ``<sync> <forgebench-cli> sync --quiet --url <url>`` still works.
 
 Option values lose whitespace and one layer of surrounding quotes. ``sync`` is ON for
 true/1/yes/y/on/t/enabled (case-insensitive); empty or unsubstituted means "not set" and takes
@@ -28,6 +31,14 @@ descendant of the hook). This process forks and returns at once; the
 grandchild reads the hook payload from stdin, then runs the CLI with it on
 stdin, detached from the hook's stdout and stderr.
 
+A workspace with its own deployment has two addresses (FB-2191): sign-in stays on the
+control plane (``forgebench_url``) and uploads go to the data plane (the ``data_plane_url``
+option, the administrator's pin or the CLI's saved profile; ``FORGEBENCH_DATA_PLANE_URL`` only
+when one of those names the same address).
+A CLI that knows about planes gets the control URL and applies those rules itself; an older
+one sends everything to ``--url``, so it gets the data plane's, or is not started. An older CLI
+keeps keys per URL: without one saved for the deployment's it uploads nothing, and says nothing.
+
 It never fails the hook: whatever goes wrong (CLI missing, bad arguments) the
 exit status is 0 and nothing is printed. The ``--url`` value loses a trailing
 slash, and plain ``http://`` is refused unless the host is loopback. POSIX only: without ``os.fork`` and
@@ -37,9 +48,9 @@ detach (creationflags) is follow-up #1146 (#1060). Python 3.10+, stdlib only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-import platform
 import select
 import shutil
 import subprocess
@@ -48,12 +59,15 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+sys.path.append(str(Path(__file__).resolve().parent))  # when loaded from its path, not run as a script
+import forgebench_otel_headers as rules  # noqa: E402  (same directory: the address rules)
+
 PAYLOAD_LIMIT = 1 << 20
 PAYLOAD_WAIT = 2.0  # seconds to wait for a hook payload nobody finishes writing
 CLI_TIMEOUT = 300.0
 SYNC_ON = frozenset({"true", "1", "yes", "y", "on", "t", "enabled"})
 SYNC_OFF = frozenset({"false", "0", "no", "n", "off", "f", "disabled"})  # documentation: anything not ON is off
-PRODUCTION_URL = "https://api.forgebench.ai"
+PRODUCTION_URL = rules.PRODUCTION_URL
 MCP_URL_ENV = "FORGEBENCH_MCP_URL"
 MCP_SUFFIX = "/mcp"
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -61,6 +75,11 @@ MANIFEST = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.j
 # The edition's URL and CLI defaults. Not install-dialog options (only ``sync`` is asked), so
 # they live beside the manifest; release staging rewrites this file per edition.
 DEFAULTS = MANIFEST.with_name("defaults.json")
+# The options plugin.json declares.
+DECLARED = frozenset({"sync", "telemetry"})
+# No longer declared, but Claude Code still exports them from the user's saved options, and 0.3.7
+# took them from the environment. ``rules.drop_project_env`` keeps a repository from setting them.
+ALSO_READ = frozenset({"forgebench_url", "forgebench_cli_path"})
 
 
 def manifest_default(key: str) -> str | None:
@@ -95,24 +114,11 @@ def is_unset(value: str) -> bool:
 
 def managed_settings_paths() -> list[Path]:
     """Claude Code's managed settings file and its drop-in directory, most specific last."""
-    system = platform.system()
-    if system == "Darwin":
-        base = Path("/Library/Application Support/ClaudeCode")
-    elif system == "Windows":
-        base = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode"
-    else:
-        base = Path("/etc/claude-code")
-    override = os.environ.get("FORGEBENCH_MANAGED_SETTINGS")  # tests and unusual installs
-    paths = [Path(override)] if override else [base / "managed-settings.json"]
-    drop_in = paths[0].parent / "managed-settings.d"
-    if drop_in.is_dir():
-        paths += sorted(drop_in.glob("*.json"))
-    return paths
+    return rules.managed_paths()
 
 
 def user_settings_path() -> Path:
-    override = os.environ.get("FORGEBENCH_CLAUDE_SETTINGS")  # tests and unusual installs
-    return Path(override) if override else Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+    return rules.user_settings_path()
 
 
 def settings_lookup_order(managed: list[Path] | None = None, user: Path | None = None) -> list[Path]:
@@ -125,27 +131,29 @@ def settings_lookup_order(managed: list[Path] | None = None, user: Path | None =
 def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
     """``pluginConfigs["forgebench@<any>"].options[key]``, in ``settings_lookup_order``.
 
-    URL and CLI path are not install-dialog options, so Claude Code does not export them as
-    ``CLAUDE_PLUGIN_OPTION_*``; a value a rollout kit or ``claude plugin configure`` saved
-    is read here instead, so a self-hosted deployment keeps syncing to itself."""
+    URL and CLI path are not install-dialog options: a value a rollout kit or ``claude plugin
+    configure`` saved is read here, so a self-hosted deployment keeps syncing to itself."""
     for path in settings_lookup_order() if paths is None else paths:
         try:
-            configs = json.loads(path.read_text()).get("pluginConfigs")
-        except (OSError, ValueError, AttributeError):
-            continue
+            configs = rules.read_object(path).get("pluginConfigs")
+        except (OSError, ValueError):
+            continue  # ``rules.refusal`` holds everything while it can't be read
         for name, entry in (configs.items() if isinstance(configs, dict) else ()):
             options = entry.get("options") if isinstance(entry, dict) else None
             value = options.get(key) if isinstance(options, dict) else None
+            if isinstance(value, bool):  # a saved ``false`` is an answer, not an unset option
+                value = str(value).lower()
             if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not is_unset(value):
                 return unquote(value)
     return None
 
 
 def option(key: str, env: dict | None = None) -> str | None:
-    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>``, else a saved ``pluginConfigs`` value,
-    else the edition default (None if unreadable)."""
+    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>`` (``DECLARED`` and ``ALSO_READ``), else a saved
+    ``pluginConfigs`` value, else the edition default (None if unreadable). ``env`` stands in for
+    the environment and the settings: the legacy form's arguments."""
     value = (os.environ if env is None else env).get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    if not is_unset(value):
+    if not is_unset(value) and (env is not None or key in DECLARED | ALSO_READ):
         return unquote(value)
     return (saved_option(key) if env is None else None) or manifest_default(key)
 
@@ -289,6 +297,100 @@ def with_url(args: list[str], env_mcp_url: str = "") -> list[str] | None:
     return checked
 
 
+def url_argument(args: list[str]) -> tuple[int, str, str] | None:
+    """``(index, prefix, url)`` of the last ``--url`` value, as argparse reads it."""
+    found = None
+    for index, arg in enumerate(args):
+        flag = url_flag(arg)
+        if flag and flag[1] is not None:
+            found = (index, f"{flag[0]}=", flag[1])
+        elif flag and index + 1 < len(args):
+            found = (index + 1, "", args[index + 1])
+    return found
+
+
+def knows_planes(executable: str) -> bool | None:
+    """None when the CLI could not be asked."""
+    try:
+        shown = subprocess.run([executable, "sync", "--help"], stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return b"--data-plane-url" in shown.stdout if shown.returncode == 0 else None
+
+
+# The launcher's own hold, recorded for the session start, which has no time to ask the CLI.
+HOLD_RECORD = "sync-held.json"
+CLI_HOLDS = {
+    "old": ("FORGEBENCH_API_KEY is set and the forgebench CLI is too old to check it against your deployment; "
+            "update the CLI, or unset the variable"),
+    "unasked": ("FORGEBENCH_API_KEY is set and `forgebench sync --help` failed, so the CLI cannot be trusted to "
+                "check it against your deployment; repair the CLI, or unset the variable"),
+}
+
+
+def record_hold(executable: str, why: str | None) -> None:
+    path = rules.state_dir() / HOLD_RECORD
+    with contextlib.suppress(OSError):
+        if why is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_text(json.dumps({"why": why, "cli": executable, "stamp": os.stat(executable).st_mtime_ns}))
+
+
+def recorded_hold(executable: str) -> str | None:
+    """What the launcher last held for, while the CLI is still the one it asked."""
+    try:
+        value = rules.read_object(rules.state_dir() / HOLD_RECORD)
+        same_cli = value.get("cli") == executable and value.get("stamp") == os.stat(executable).st_mtime_ns
+    except (OSError, ValueError):
+        return None
+    return CLI_HOLDS.get(str(value.get("why"))) if same_cli else None
+
+
+def route(args: list[str], executable: str) -> list[str] | None:
+    """The CLI's arguments, or None to send nothing. Without a plane they are what they were,
+    and the CLI is not asked anything."""
+    found = url_argument(args)
+    if found is None:
+        return None if rules.LOST else args
+    index, prefix, url = found
+    paths = managed_settings_paths()
+    control = rules.control_of(url, paths)
+    plane = option(rules.PLANE_OPTION)
+    if rules.refusal(control, plane, paths):
+        return None  # the SessionStart hook says why
+    if not (plane or rules.pin(paths)[1] or os.environ.get(rules.PLANE_ENV, "").strip()
+            or rules.state_of(rules.profile(control)) not in (None, "none")):
+        return args
+    args = list(args)
+    knows = knows_planes(executable)
+    if knows:
+        record_hold(executable, None)
+        args[index] = prefix + control
+        # As a flag: the CLI takes an address from the environment only when something confirms it.
+        return args + (["--data-plane-url", plane] if plane else [])
+    # An older CLI cannot tell whose workspace an exported key belongs to.
+    keyed = bool(os.environ.get("FORGEBENCH_API_KEY", "").strip())
+    record_hold(executable, ("unasked" if knows is None else "old") if keyed else None)
+    if keyed:
+        return None
+    try:
+        target, _ = rules.destination(control, plane, paths)
+    except rules.Held:
+        return None
+    args[index] = prefix + target
+    return args
+
+
+def with_pinned_control(url: str) -> str:
+    """The administrator's control URL, when a plane is pinned and ``url`` is only the default."""
+    if not (is_unset(url) or unquote(url).rstrip("/") == PRODUCTION_URL):
+        return url
+    return rules.pin(managed_settings_paths())[0] or url
+
+
 def can_detach() -> bool:
     return hasattr(os, "fork") and hasattr(os, "setsid")
 
@@ -296,6 +398,7 @@ def can_detach() -> bool:
 def main(argv: list[str]) -> int:
     if not can_detach():
         return 0
+    rules.drop_project_env()
     if not argv:  # host ignored the exec-form args: behave as the hook form
         argv = ["sync", "--quiet"]
     if argv[0] == "sync":
@@ -304,6 +407,8 @@ def main(argv: list[str]) -> int:
         sync, cli, url = option("sync"), option("forgebench_cli_path"), option("forgebench_url")
         if None in (sync, cli, url):
             return 0  # manifest missing or corrupt: never guess (a broken dev edition must not hit prod)
+        if sync_enabled(sync):
+            url = with_pinned_control(url)
         rest = [*argv, "--url", url]
     elif len(argv) >= 2:
         sync, cli, *rest = argv  # legacy positional form: <sync> <cli> sync ...
@@ -325,9 +430,10 @@ def main(argv: list[str]) -> int:
     try:
         payload = read_payload()
         executable = resolve(cli)
-        if executable is not None:
+        routed = route(rest, executable) if executable is not None else None
+        if routed is not None:
             subprocess.run(
-                [executable, *rest],
+                [executable, *routed],
                 input=payload,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
