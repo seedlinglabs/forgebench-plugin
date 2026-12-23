@@ -473,3 +473,42 @@ def test_the_main_checkouts_local_settings_reach_a_linked_worktree(home, monkeyp
     monkeypatch.setenv("FORGEBENCH_API_KEY", "x")
     otel.rules.drop_project_env()
     assert "FORGEBENCH_API_KEY" not in os.environ
+
+
+# --- an address that contradicts the administrator's pin --------------------------------------------------
+
+SECRET = "https://dev:hunter2@other.test"
+
+
+@pytest.mark.parametrize("how", ["option", "env"])
+@pytest.mark.parametrize("address", ["https://other.test", SECRET])
+def test_session_start_says_uploads_are_held_when_an_address_contradicts_the_pin(home, capsys, monkeypatch,
+                                                                                 how, address):
+    _pin(home, FORGEBENCH_URL=CONTROL, FORGEBENCH_DATA_PLANE_URL=PLANE)
+    save_option(home, "forgebench_url", CONTROL)
+    if how == "option":
+        save_option(home, "data_plane_url", address)
+    else:
+        monkeypatch.setenv("FORGEBENCH_DATA_PLANE_URL", address)
+    message = _setting(monkeypatch, capsys, "false")
+    assert "coding sessions are not uploaded" in message and "your administrator pinned" in message, message
+    assert "\n" not in message and "hunter2" not in message and "other.test" not in message
+
+
+def test_session_start_is_silent_when_the_option_agrees_with_the_pin(home, capsys, monkeypatch):
+    _pin(home, FORGEBENCH_URL=CONTROL, FORGEBENCH_DATA_PLANE_URL=PLANE)
+    save_option(home, "data_plane_url", PLANE + "/")
+    monkeypatch.delenv("FORGEBENCH_DATA_PLANE_URL", raising=False)
+    assert _setting(monkeypatch, capsys, "false") is None
+
+
+def test_held_telemetry_does_not_repeat_a_password_either(home, data, planes, capsys, monkeypatch):
+    control, plane = planes
+    _confirm(home, control, plane)
+    assert enable(control, capsys) == 0
+    capsys.readouterr()
+    _pin(home, FORGEBENCH_DATA_PLANE_URL=plane.url)
+    save_option(home, "data_plane_url", SECRET)
+    message = _setting(monkeypatch, capsys, "true")
+    assert "telemetry is held" in message and "hunter2" not in message, message
+    assert "hunter2" not in run_helper(home).stderr

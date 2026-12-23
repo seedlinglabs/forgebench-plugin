@@ -156,7 +156,8 @@ like `forgebench_url`), and last the address `forgebench login` confirmed on thi
 the server by itself, nor from `FORGEBENCH_DATA_PLANE_URL` alone. While the address is unknown, unconfirmed or
 different from what ForgeBench lists for the workspace, nothing is sent: `/forgebench:telemetry status` says why, and
 the headers helper withholds the reporting key. A managed or user settings file that cannot be parsed, or a CLI
-`config.json` that cannot be read, counts as unknown.
+`config.json` that cannot be read, counts as unknown. When an address set here differs from the pin, the session
+start line says that sessions are not uploaded, without repeating that address.
 
 Session sync runs the `forgebench` CLI. A CLI that knows about deployments (`forgebench sync --help` lists
 `--data-plane-url`) is given the control URL and applies the same rules itself. An older CLI sends everything to the

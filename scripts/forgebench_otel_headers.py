@@ -361,17 +361,26 @@ def unreadable(paths: list[Path]) -> list[str]:
     return broken
 
 
+def pin_conflict(option: str | None, paths: list[Path]) -> str | None:
+    """Why an address set here and the administrator's pin disagree. It never repeats that
+    address: a URL can carry a password."""
+    pinned = pin(paths)[1]
+    if not pinned:
+        return None
+    for name, value in (("your data_plane_url option", option), (PLANE_ENV, os.environ.get(PLANE_ENV))):
+        if value and value.strip() and not same(origin(value), origin(pinned)):
+            return f"{name} differs from the data plane your administrator pinned"
+    return None
+
+
 def env_refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
     """Why ``$FORGEBENCH_DATA_PLANE_URL`` is not taken: a project's settings can set it, so it
     counts only when the pin, the saved option or a confirmed profile names the same address."""
     value = os.environ.get(PLANE_ENV, "").strip()
     if not value:
         return None
-    pinned = pin(paths)[1]
-    if pinned:
-        if same(origin(value), origin(pinned)):
-            return None
-        return f"{PLANE_ENV} is {value}, but your administrator pinned the data plane to {pinned}"
+    if pin(paths)[1]:
+        return pin_conflict(None, paths)
     record = profile(control)
     confirmed = record.get("origin") if state_of(record) == "confirmed" else None
     if any(same(origin(value), origin(other)) for other in (option, confirmed) if other):
@@ -415,9 +424,8 @@ def destination(control: str, option: str | None, paths: list[Path]) -> tuple[st
         address, source = origin(pinned), "admin"
         if address is None:
             raise Held(f"the administrator's {PLANE_ENV} ({pinned}) is not an https origin")
-        for name, value in named:
-            if not same(origin(value), address):
-                raise Held(f"{name} is {value}, but your administrator pinned the data plane to {address}")
+        if why := pin_conflict(option, paths):
+            raise Held(why)
     elif named:
         if why := env_refusal(control, option, paths):
             raise Held(why)

@@ -1375,7 +1375,9 @@ def sync_held() -> str | None:
     if not url:
         return None
     paths = managed_paths()
-    why = rules.refusal(rules.control_of(url, paths), launcher.option(rules.PLANE_OPTION), paths)
+    option = launcher.option(rules.PLANE_OPTION)
+    # A CLI that knows about planes is started and holds by itself on the pin: say that here too.
+    why = rules.refusal(rules.control_of(url, paths), option, paths) or rules.pin_conflict(option, paths)
     return f"forgebench · warning: coding sessions are not uploaded: {why}" if why else None
 
 
