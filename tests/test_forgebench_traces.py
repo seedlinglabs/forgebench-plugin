@@ -2221,3 +2221,42 @@ def test_off_saved_before_the_session_lock_reads_no_transcript(home, server, tmp
     monkeypatch.setattr(traces, "collect", lambda *a, **kw: read.append(a) or ([], lambda: None))
     traces.run(payload(transcript), sleep=no_sleep)
     assert read == [] and server.requests == []
+
+
+def test_a_reopen_ahead_of_the_clock_does_not_supersede_a_later_closed_moment(home):
+    """Opus L1: ``reopened_at`` stored ahead of the clock (it stepped back after the reopen)
+    supersedes nothing: a moment found closed now still closes the gate."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    traces.otel.write_json(traces.consent_path(), {"not_before": now - 10, "reopened_at": now + 3600})
+    traces.write_mark(now - 1, None, closed=True)  # found closed now, "before" the stored reopen
+    with traces.consent_record() as data:
+        pass
+    assert data.get("closed") is True
+
+
+def test_close_then_reopen_then_an_older_closed_mark_closes_nothing(home, monkeypatch):
+    """Sonnet L1 (end to end): closed, reopened by ``watermark()``, then a closed side record
+    from before the reopen is merged late: it does not close the gate again."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    traces.otel.write_json(traces.consent_path(), {"not_before": now - 100})
+    traces.bump_watermark(None, now=now - 50, closed=True)
+    assert json.loads(traces.consent_path().read_text())["closed"] is True
+    traces.watermark("session-simple")  # open check: reopens
+    assert not json.loads(traces.consent_path().read_text()).get("closed")
+    traces.write_mark(now - 20, None, closed=True)
+    with traces.consent_record() as data:
+        pass
+    assert not data.get("closed")
+
+
+def test_a_bump_named_in_the_future_is_stored_at_most_at_the_clock(home):
+    """Sonnet low: ``_apply_bump`` clamps a future moment to the clock before storing it."""
+    traces.private_dir(traces.traces_dir())
+    traces.otel.write_json(traces.consent_path(), {"not_before": 0})
+    traces.bump_watermark(None, now=time.time() + 3600)
+    traces.bump_watermark("session-simple", now=time.time() + 3600)
+    data = json.loads(traces.consent_path().read_text())
+    assert data["not_before"] <= time.time()
+    assert all(value <= time.time() for value in data["sessions"].values())

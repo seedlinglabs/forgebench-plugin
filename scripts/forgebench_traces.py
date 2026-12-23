@@ -659,13 +659,16 @@ def _set_closed(data: dict, at: float, clock: float) -> None:
     moment no later than the last reopen (``reopened_at``: the gate was found open after it,
     e.g. a side record merged late, or a firing that waited for the lock) is already superseded:
     it closes nothing again, it only keeps the watermark at or after it (at the reopen, if that
-    dated consent earlier: fail closed)."""
+    dated consent earlier: fail closed). A ``reopened_at`` ahead of ``clock`` (the clock stepped
+    back after the reopen) says nothing and supersedes nothing (fail closed)."""
     at = min(at, clock)
     reopened = _finite(data.get("reopened_at"))
+    if reopened is not None and reopened > clock:
+        reopened = None
     if not data.get("closed") and reopened is not None and at <= reopened:
         current, _ = _mark(data.get("not_before"), clock, 0.0)
         if current < at:
-            data["not_before"] = max(at, min(reopened, clock))
+            data["not_before"] = max(at, reopened)
         return
     data["closed"] = True
     previous = _finite(data.get("closed_at"))
