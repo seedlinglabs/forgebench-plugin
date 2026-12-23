@@ -27,11 +27,13 @@ against the stored upstream copy (hash checked) and fails on any changed hunk wi
 against spans captured from the unmodified upstream hook on the real Langfuse SDK 4.18.0, and
 that no `langfuse`/`opentelemetry` import or `random.getrandbits(64)` is left.
 
-ForgeBench's own behaviour around the parser (consent watermark, emission keys in span ids,
-saving the parser state only after the batch is stashed, a log without content) lives in
-`scripts/forgebench_traces.py` (`_wrap`), which replaces module attributes the vendored code
-looks up at call time (`emit_turn`, `EmissionCursor`, `save_session_state`, `info`, `debug`);
-this file is not edited for it.
+ForgeBench's own behaviour around the parser (consent watermark, history without turns from
+before consent, emission keys in span ids, saving the parser state only after the batch is
+stashed, a log without content) lives in `scripts/forgebench_traces.py` (`_wrap`), which
+replaces module attributes the vendored code looks up at call time (`emit_turn`,
+`build_session_history`, `build_turn_history_messages` while that runs, `EmissionCursor`,
+`save_session_state`, `info`, `debug`); this file is not edited for it. `load_hook` refuses a
+parser whose `STATE_DIR` fell back to upstream's `~/.claude/state`.
 
 ## Updating to a newer upstream commit
 

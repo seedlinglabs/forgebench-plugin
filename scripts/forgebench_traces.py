@@ -15,25 +15,45 @@ agents, levels and timings from the transcript). The Langfuse SDK is replaced by
 
 Consent. Runs only while all of these hold, checked again at every firing: the plugin's
 Telemetry and Full-transcript traces (``transcript_traces``, default off) settings are on (a
-value saved in Claude Code's user settings, ``pluginConfigs["forgebench@…"].options``, which is
-where ``/config`` stores them, wins over off; see "Settings" below), no organisation-managed
+value saved off in Claude Code's user settings, ``pluginConfigs["forgebench@…"].options``, which is
+where ``/config`` stores them, wins over this session's environment; see "Settings" below), no organisation-managed
 settings configure telemetry, Claude Code's settings carry the plugin's own exporter with trace
 capture through this hook (Claude Code's own trace export off), and this running session's
 environment matches (prompt logging on, the same endpoint, no native trace export). Never both:
 while Claude Code exports traces itself, in the settings or in this session, the hook is silent.
 
 Only turns after consent. A turn is sent only if it started after the last moment the hook
-knew consent was missing: the consent watermark in ``claude-traces/consent.json`` (timestamps
-only). It moves forward when traces are switched to this hook (enable, ``traces on``, session
-start), at every firing that finds the gate closed (machine-wide, or for one session when only
-that session's environment says no), and is set to "now" when no record exists. Turns that
-started earlier (the backlog of a running or resumed session, turns from while it was off, turns
-Claude Code already exported itself) are skipped while the transcript position still advances,
-so they are never sent later either.
+knew consent was missing: the consent watermark in ``claude-traces/<profile>/consent.json``
+(timestamps, a ``closed`` flag and a key fingerprint). It moves forward when traces are switched
+to this hook (enable, ``traces on``, session start), at every firing that finds the gate closed
+(machine-wide, or for one session when only that session's environment says no), and when the
+reporting key changes (the parser state is then deleted too). A firing that finds the gate closed
+for the machine, and a prompt typed while an option is saved off (UserPromptSubmit, through
+``forgebench_otel.py announce``), set ``closed``; the first open firing after that moves the
+watermark to when the settings file was last saved (the /config save that turned it on), so a
+turn that started while off is never sent, even one interrupted without a Stop. No record yet
+(consent given in a way this machine did not see): from when the settings file was last saved.
+A stored value that is not a finite number counts as now (fail closed); one more than CLOCK_SKEW
+ahead of the clock is reset to now. Turns that started earlier (the backlog of a running or
+resumed session, turns from while it was off, turns Claude Code already exported) are skipped
+while the transcript position still advances, so they are never sent later either; a turn whose
+prompt has no timestamp is skipped too. Their messages are also left out of later turns'
+generation input history (``ConsentHistory``); ``history_trimmed`` counts them together with the
+messages dropped for size.
 
-Opt-out removes the data. A firing that finds the gate closed machine-wide deletes the outbox,
+Who decides. Only a value saved off (``pluginConfigs`` in the user settings), managed settings,
+or the settings' exporter (absent, not ours, not hook mode, not https) close the gate for the
+machine. An option off only in this process's environment (a session started before it was
+saved on) closes this session only: nothing is deleted. Settings that cannot be read right now
+(empty, mid-write, not a JSON object) or a missing key skip the firing and change nothing. With
+two editions installed side by side, the hook of the edition whose URL the exporter does not use
+does nothing.
+
+Opt-out removes the data. A firing that finds the gate closed for the machine deletes the outbox,
 the transcript parser's state (it holds transcript rows), queued Windows payloads and deferred
-session ends; only ``consent.json``, lock files and the log (counts and status only) stay.
+session ends; only ``consent.json``, lock files and the log (counts and status only) stay. Each
+Claude configuration (user settings path) has its own ``claude-traces/<profile>/`` folder, so an
+opt-out in one never touches another's.
 
 Never sent: a user id (the server takes it from the key), images, Langfuse keys, and the
 metadata in ``DROPPED_METADATA`` (working directory, project, git branch, transcript paths,
@@ -42,7 +62,7 @@ host).
 Size: at most MAX_BATCH_SPANS spans and MAX_BATCH_BYTES bytes per request. A generation's input
 history over MAX_FIELD_CHARS characters loses its oldest messages (leading system messages and
 the newest message stay), so its JSON stays valid; the number dropped is sent as metadata
-``history_trimmed``. If what is left is still too long, its longest strings are cut at a
+``history_trimmed`` (with the messages left out for consent, above). If what is left is still too long, its longest strings are cut at a
 character boundary and end with ``[... truncated N characters]``, still valid JSON. A span too
 large for a request on its own is left out and logged.
 
@@ -52,19 +72,22 @@ The worker takes a per-session lock, reads the transcript from where the last fi
 (upstream's state: offset, emitted observations, held async turns), stashes each batch in the
 outbox and only then saves that state (a crash in between re-reads the same turns; ids are
 deterministic, so the resend is byte-identical). Then it posts the outbox, oldest first. The
-outbox belongs to one endpoint and one key (a non-reversible fingerprint names it): batches
-stashed under another key are deleted, never sent with a different key. Redirects are never
+outbox belongs to one endpoint and one key (non-reversible fingerprints name it): batches
+stashed for this endpoint under another key are deleted, never sent with a different key;
+another endpoint's batches are kept (age and size bounds only) and never sent here. Redirects are never
 followed (a 3xx is a failure: the key never goes to another address). A batch counts as sent
 only on a 2xx with a JSON object answer. Network errors leave everything for a later firing.
-5xx, 429, 3xx, 404, 405, 408 and 425 count an attempt for that batch and back it off
-(``Retry-After`` honoured) while later batches go on; after MAX_ATTEMPTS it is dropped and
-logged. 401 keeps the batches (the key may be valid again). Other 4xx drop the batch. The outbox
+5xx, 429, 3xx, 404, 405, 408, 425 and a 2xx without a JSON object back that batch off
+(``Retry-After`` honoured) while later batches go on. Such an answer counts as an attempt
+against the batch only when another batch was sent in the same drain; after MAX_ATTEMPTS it is
+dropped and logged. When nothing gets through (PROBE_FAILURES such answers in a row: an outage),
+the drain stops and nothing counts: the batches stay up to the age bound. 401 keeps the batches (the key may be valid again). Other 4xx drop the batch. The outbox
 is bounded by age, count and bytes. A SessionEnd that cannot get the session's lock is kept and
 replayed by a later firing, so held async turns are still flushed. Nothing is printed and the
 exit status is always 0.
 
-Files (under ``~/.forgebench-session-reviewer/claude-traces/``, directories 0700, files 0600):
-``outbox/<fingerprint>/``, ``state/`` (the parser's state and nothing else), ``consent.json``,
+Files (under ``~/.forgebench-session-reviewer/claude-traces/<profile>/``, directories 0700,
+files 0600): ``outbox/<endpoint>/<endpoint and key>/``, ``state/`` (the parser's state and nothing else), ``consent.json``,
 ``locks/`` (swept after 30 days unused), ``pending/`` (Windows), ``deferred-ends/`` and
 ``forgebench_traces.log`` (counts, outcomes and HTTP status only: no span names, paths, session
 ids, keys or content).
@@ -73,8 +96,12 @@ Settings: Claude Code saves the plugin's options from ``/config`` (and the insta
 the user settings file under ``pluginConfigs["<plugin>@<marketplace>"].options`` and passes them
 to hooks as ``CLAUDE_PLUGIN_OPTION_<NAME>`` environment variables with the value they had when
 the session started. This hook re-reads the saved value at every firing: saving an option off
-stops the hook at the next firing, mid-session. Saving it on mid-session does not start the
-hook before the next session start, because that session still exports traces itself.
+stops the hook at the next firing, mid-session. Saving Full-transcript traces on for the first
+time does not start the hook before the next session start (that session started with Claude
+Code's own trace export, which it keeps). In a session that started in hook mode, off and on
+again through /config resumes at the next firing; the watermark keeps the turns from while it
+was off out (see above). If the vendored parser cannot use its state folder it would fall back
+to ``~/.claude/state`` (the official Langfuse plugin's folder): the firing is skipped instead.
 
 Windows: the hook entry is the same as the plugin's other hooks (``${CLAUDE_PLUGIN_ROOT}/scripts/
 <script>.py`` run directly, which needs Python registered for ``.py`` files); the detached
