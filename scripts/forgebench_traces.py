@@ -626,6 +626,8 @@ def _merge_marks(data: dict, clock: float) -> list[Path]:
     marks.sort()
     for at_ns, _, match in marks:
         _apply_bump(data, at_ns / 1e9, None if match[3] == "m" else match[3], match[2] == "c", clock)
+    if any(match[3] != "m" for _, _, match in marks):
+        _prune_sessions(data, clock)
     return [marks_dir() / name for _, name, _ in marks]
 
 
@@ -705,8 +707,14 @@ def _apply_bump(data: dict, at: float, session_tag: str | None, closed: bool, cl
     sessions = _sessions(data)
     current, _ = _mark(sessions.get(session_tag), clock, 0.0)
     sessions[session_tag] = value = max(current, at)
-    data["sessions"] = {k: v for k, v in sessions.items() if _number(v) > clock - LOCK_MAX_AGE}
+    data["sessions"] = sessions
     return value
+
+
+def _prune_sessions(data: dict, clock: float) -> None:
+    """Session watermarks older than LOCK_MAX_AGE go (their sessions are long over). Once per
+    write, after every bump is applied, never per side record."""
+    data["sessions"] = {k: v for k, v in _sessions(data).items() if _number(v) > clock - LOCK_MAX_AGE}
 
 
 def bump_watermark(session_id: str | None = None, now: float | None = None, closed: bool = False,
@@ -720,7 +728,11 @@ def bump_watermark(session_id: str | None = None, now: float | None = None, clos
     tag = None if session_id is None else _session_tag(session_id)
     try:
         with consent_record(timeout) as data:
-            return _apply_bump(data, now, tag, closed, time.time())
+            clock = time.time()
+            value = _apply_bump(data, now, tag, closed, clock)
+            if tag is not None:
+                _prune_sessions(data, clock)
+            return value
     except TimeoutError:
         write_mark(now, tag, closed)
         return now

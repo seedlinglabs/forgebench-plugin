@@ -10,6 +10,7 @@ hook returning at once and detaching (POSIX, as a subprocess) and the Windows br
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -2260,3 +2261,22 @@ def test_a_bump_named_in_the_future_is_stored_at_most_at_the_clock(home):
     data = json.loads(traces.consent_path().read_text())
     assert data["not_before"] <= time.time()
     assert all(value <= time.time() for value in data["sessions"].values())
+
+
+def test_sessions_are_pruned_once_per_merge_not_per_mark(home, monkeypatch):
+    """Opus L4: merging many session marks prunes the session table once (linear), not once per
+    mark (quadratic)."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    traces.otel.write_json(traces.consent_path(), {"not_before": 0})
+    count = 300
+    for index in range(count):
+        tag = hashlib.sha256(str(index).encode()).hexdigest()[:16]
+        traces.write_mark(now - index, tag)
+    calls = []
+    real = traces._number
+    monkeypatch.setattr(traces, "_number", lambda value: calls.append(1) or real(value))
+    with traces.consent_record() as data:
+        pass
+    assert len(data["sessions"]) == count
+    assert len(calls) < 3 * count
