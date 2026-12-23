@@ -1958,3 +1958,123 @@ def test_a_subagent_transcript_never_sends_its_rows_from_before_consent(tmp_path
     assert text == json.dumps(clean)  # nothing else changed: the same spans as without the copied rows
     assert any(s["name"] == "Subagent LLM Call" for s in clean)
     assert json.dumps(clean) == json.dumps(_nested_spans(tmp_path / "c", _nested_with(tmp_path / "c", []), None))
+
+
+# --------------------------------------------------------------------------- review round 6: watermark never lowered (Sonnet H1)
+
+
+def test_merging_a_side_record_never_lowers_a_later_watermark(home):
+    """Sonnet H1: a mark from before the stored watermark (machine and session) leaves it as is."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    tag = traces._session_tag("session-simple")
+    traces.otel.write_json(traces.consent_path(), {"not_before": now - 1, "sessions": {tag: now - 1}})
+    traces.write_mark(now - 50)
+    traces.write_mark(now - 50, tag)
+    with traces.consent_record() as data:
+        pass
+    assert data["not_before"] == now - 1 and data["sessions"][tag] == now - 1
+    assert not list(traces.marks_dir().iterdir())
+
+
+def test_a_bump_read_before_the_lock_wait_never_lowers_the_watermark(home):
+    """Sonnet H1: ``now`` read before waiting for the lock, while another holder stored a later
+    value: the later value stays (machine-wide and per session)."""
+    traces.private_dir(traces.traces_dir())
+    later = time.time() - 0.5
+    tag = traces._session_tag("session-simple")
+    traces.otel.write_json(traces.consent_path(), {"not_before": later, "sessions": {tag: later}})
+    assert traces.bump_watermark(None, now=later - 2) == later
+    assert traces.bump_watermark("session-simple", now=later - 2) == later
+    data = json.loads(traces.consent_path().read_text())
+    assert data["not_before"] == later and data["sessions"][tag] == later
+
+
+# --------------------------------------------------------------------------- review round 6: marks (Sonnet L1/L2, Opus L1/L2)
+
+
+def test_a_closed_side_record_merged_after_a_reopen_closes_nothing_again(home):
+    """Sonnet L1: a closed moment from before the reopen that already dated consent (merged
+    late) does not set ``closed`` again; a closed moment after the reopen still does."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    traces.otel.write_json(traces.consent_path(), {"not_before": now - 10, "reopened_at": now - 5})
+    traces.write_mark(now - 20, None, closed=True)
+    with traces.consent_record() as data:
+        pass
+    assert not data.get("closed") and data["not_before"] == now - 10
+    # the reopen dated consent before this closed moment: from the reopen (fail closed)
+    traces.write_mark(now - 7, None, closed=True)
+    with traces.consent_record() as data:
+        pass
+    assert not data.get("closed") and data["not_before"] == now - 5
+    traces.write_mark(now - 1, None, closed=True)  # after the reopen: closed again
+    with traces.consent_record() as data:
+        pass
+    assert data.get("closed") is True and data["closed_at"] == now - 1
+
+
+def test_leaked_and_set_aside_files_in_the_marks_folder_are_swept(home):
+    """Sonnet L2: files that are not marks (a temp file of a killed writer, an entry set aside)
+    are deleted once older than MARK_JUNK_AGE; newer ones are left alone."""
+    directory = traces.private_dir(traces.marks_dir())
+    old, new = directory / ".mark-abc123", directory / ".mark-new456"
+    old.write_text("{")
+    new.write_text("{")
+    stale = time.time() - traces.MARK_JUNK_AGE - 60
+    os.utime(old, (stale, stale))
+    with traces.consent_record() as data:
+        pass
+    assert not old.exists() and new.exists() and data == {}
+
+
+def test_a_synchronous_holder_merges_many_marks_quickly_and_removes_a_bounded_number(home):
+    """Opus L1: thousands of marks (a lock held for long) never make a prompt or Stop outlive its
+    hook timeout: merged from their names only, at most MARKS_PER_HOLDER removed per synchronous
+    holder; the rest are merged again (same result) and removed by later holders."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    tag = traces._session_tag("session-simple")
+    count = 3000
+    for i in range(count):
+        traces.write_mark(now - 100 + i * 0.01, tag if i % 2 else None, closed=(i == count - 2))
+    start = time.monotonic()
+    with traces.consent_record(traces.PROMPT_LOCK_TIMEOUT) as data:
+        pass
+    took = time.monotonic() - start
+    assert took < 1.5, took
+    left = len(list(traces.marks_dir().iterdir()))
+    assert left == count - traces.MARKS_PER_HOLDER
+    assert data["not_before"] == pytest.approx(now - 100 + (count - 2) * 0.01)
+    assert data["sessions"][tag] == pytest.approx(now - 100 + (count - 1) * 0.01) and data["closed"] is True
+    with traces.consent_record() as again:  # the worker: every mark removed, nothing changed
+        pass
+    assert again == data and not list(traces.marks_dir().iterdir())
+
+
+@posix_only
+def test_an_entry_that_only_looks_like_a_mark_never_closes_every_firing(home, server, tmp_path):
+    """Opus L2: a directory with a mark's name (or a mark that cannot be removed) is set aside,
+    never counted as a closed check at every firing: later turns are still sent."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    forged = traces.private_dir(traces.marks_dir()) / f"{time.time_ns():020d}-c-m-0123abcd.json"
+    forged.mkdir()
+    traces.write_mark(time.time() - 3600)
+    stuck = next(p for p in traces.marks_dir().iterdir() if p.is_file())
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name == stuck.name:
+            raise PermissionError("held open")
+        return real_unlink(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        for n in (2, 3):
+            append_turn(transcript, n, time.time() + 0.01)
+            traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 2.", "Prompt 3."]
+    assert not forged.exists() and not stuck.exists()
+    assert not [p for p in traces.marks_dir().iterdir() if traces.MARK_NAME.match(p.name)]

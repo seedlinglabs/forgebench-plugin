@@ -31,13 +31,13 @@ and when the reporting key changes (the parser state is then deleted too). A fir
 gate closed for the machine, and a prompt typed while it is (UserPromptSubmit, through
 ``forgebench_otel.py announce``), set ``closed`` and ``closed_at``. Every synchronous hook path
 tries the consent lock for PROMPT_LOCK_TIMEOUT only; when it is busy, the moment is written
-beside it (``consent-marks/``) and merged by the next holder, so it is never lost or waited for; the first open check after that (the next prompt or firing) moves the watermark to
+beside it (``consent-marks/``, the moment in an empty file's name) and merged by the next holder, so it is never lost or waited for (a closed moment from before the last reopen closes nothing again); the first open check after that (the next prompt or firing) moves the watermark to
 the later of ``closed_at`` and the /config save that turned it on (the settings file's mtime when
 later than ``closed_at``, else that moment), once, so a turn that started while off is never sent,
 even one interrupted without a Stop, and a later unrelated settings write moves nothing. No record yet
 (consent given in a way this machine did not see): from when the settings file was last saved.
 A stored value that is not a finite number counts as now (fail closed); a watermark or
-``closed_at`` ahead of the clock counts as now. Turns that started earlier (the backlog of a running or
+``closed_at`` ahead of the clock (read under the consent lock) counts as now; a watermark is never lowered. Turns that started earlier (the backlog of a running or
 resumed session, turns from while it was off, turns Claude Code already exported) are skipped
 while the transcript position still advances, so they are never sent later either; a turn whose
 prompt has no timestamp is skipped too. A compaction summary counts as starting when the
@@ -138,6 +138,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -528,15 +529,18 @@ def _number(value: Any) -> float:
     return 0.0 if number is None else number
 
 
-def _mark(value: Any, now: float, missing: float) -> tuple[float, bool]:
-    """A stored watermark made safe: ``missing`` when absent, "now" when it is not a finite
-    number (fail closed: never "send everything"), and "now" when it lies in the future (a clock
-    that was ahead must not hold turns back). Second value: whether it had to be repaired."""
+def _mark(value: Any, clock: float, missing: float) -> tuple[float, bool]:
+    """A stored watermark made safe: ``missing`` when absent, ``clock`` when it is not a finite
+    number (fail closed: never "send everything"), and ``clock`` when it lies ahead of it (a
+    clock that was ahead must not hold turns back). ``clock`` is the real time read under the
+    consent lock, never a caller's earlier ``now``: a value another holder stored while this
+    caller waited is not "in the future" and is never lowered. Second value: whether it had to
+    be repaired."""
     if value is None:
         return missing, True
     number = _finite(value)
-    if number is None or number > now:
-        return now, True
+    if number is None or number > clock:
+        return clock, True
     return number, False
 
 
@@ -557,52 +561,80 @@ def marks_dir() -> Path:
     return traces_dir() / MARKS
 
 
+# A side record is an empty file whose name holds the moment: ``<ns>-<c|o>-<session tag|m>-<rand>.json``
+# (``c``: the gate was found closed; ``m``: machine-wide), so merging one never opens it.
+MARK_NAME = re.compile(r"^(\d{1,20})-([co])-([0-9a-f]{16}|m)-[0-9a-f]{8}\.json$")
+MARKS_PER_HOLDER = 200  # a synchronous holder removes at most this many (merged again: idempotent)
+MARK_JUNK_AGE = 300  # anything else in ``consent-marks/`` (set aside, not ours) goes after this
+
+
 def write_mark(at: float, session_tag: str | None = None, closed: bool = False) -> None:
     """The consent lock was busy on a synchronous hook path: the moment (a watermark move, and
-    whether the gate was found closed) is written as its own file, atomically and without the
-    lock, and merged into ``consent.json`` by the next holder of the lock (``consent_record``)."""
+    whether the gate was found closed) is written as its own empty file, created atomically
+    under its final name and without the lock, and merged into ``consent.json`` by the next
+    holder of the lock (``consent_record``)."""
     directory = private_dir(marks_dir())
-    fd, tmp = tempfile.mkstemp(prefix=".mark-", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"at": at, "session": session_tag, "closed": bool(closed)}, stream)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, directory / f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}.json")
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    moment = _finite(at)
+    moment = time.time() if moment is None else min(max(moment, 0.0), 1e10)
+    tag = session_tag if session_tag and re.fullmatch(r"[0-9a-f]{16}", session_tag) else "m"
+    name = f"{int(moment * 1e9):020d}-{'c' if closed else 'o'}-{tag}-{uuid.uuid4().hex[:8]}.json"
+    os.close(os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
     log("consent lock busy: the moment was recorded beside it, merged later")
 
 
-def _merge_marks(data: dict, now: float) -> list[Path]:
-    """Apply the side records (``write_mark``) to ``data``; returns their files (removed once
-    ``data`` is saved). A time in the future counts as now; one that cannot be read, or a file
-    that cannot be parsed, counts as a closed check now (fail closed)."""
+def _set_aside(path: Path) -> None:
+    """A mark that cannot be removed (or an entry that only looks like one) is renamed so it is
+    never merged again; swept after MARK_JUNK_AGE."""
+    with contextlib.suppress(OSError):
+        os.replace(path, path.with_name(f".bad-{uuid.uuid4().hex[:8]}-{path.name}"))
+
+
+def _sweep_mark_junk(entry: os.DirEntry, clock: float) -> None:
+    with contextlib.suppress(OSError):
+        if clock - entry.stat(follow_symlinks=False).st_mtime <= MARK_JUNK_AGE:
+            return
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, ignore_errors=True)
+        else:
+            os.unlink(entry.path)
+
+
+def _merge_marks(data: dict, clock: float) -> list[Path]:
+    """Apply the side records (``write_mark``) to ``data``, oldest first, from their names only;
+    returns their files, oldest first (removed once ``data`` is saved). An entry with a mark's
+    name that is not a regular file is set aside, never applied (it cannot be ours, and must not
+    close the gate at every firing); anything else older than MARK_JUNK_AGE is deleted."""
     try:
-        paths = sorted(marks_dir().glob("*.json"))
+        with os.scandir(marks_dir()) as listing:
+            entries = list(listing)
     except OSError:
         return []
-    for path in paths:
+    marks = []
+    for entry in entries:
+        match = MARK_NAME.match(entry.name)
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            record = None
-        if not isinstance(record, dict):
-            record = {"closed": True}
-        at = _finite(record.get("at"))
-        at = now if at is None or at > now else at
-        session = record.get("session")
-        _apply_bump(data, at, session if isinstance(session, str) and session else None,
-                    bool(record.get("closed")), merge=True)
-    return paths
+            regular = entry.is_file(follow_symlinks=False)
+        except OSError:
+            regular = False
+        if match and regular:
+            marks.append((int(match[1]), entry.name, match))
+        elif match:
+            _set_aside(Path(entry.path))
+        else:
+            _sweep_mark_junk(entry, clock)
+    marks.sort()
+    for at_ns, _, match in marks:
+        _apply_bump(data, at_ns / 1e9, None if match[3] == "m" else match[3], match[2] == "c", clock)
+    return [marks_dir() / name for _, name, _ in marks]
 
 
 @contextlib.contextmanager
 def consent_record(timeout: float = CONSENT_LOCK_TIMEOUT) -> Iterator[dict]:
     """``consent.json`` under its lock, with the side records of busy moments merged in
-    (``write_mark``); written back if anything changed. TimeoutError when the lock is not
-    acquired within ``timeout`` seconds."""
+    (``write_mark``); written back if anything changed. A synchronous holder (``timeout`` at most
+    PROMPT_LOCK_TIMEOUT) removes at most MARKS_PER_HOLDER of them; the rest are merged again by
+    the next holder (the same result). TimeoutError when the lock is not acquired within
+    ``timeout`` seconds."""
     private_dir(traces_dir())
     with file_lock(traces_dir() / "locks" / "consent.lock", timeout):
         data = _read_consent()
@@ -611,49 +643,65 @@ def consent_record(timeout: float = CONSENT_LOCK_TIMEOUT) -> Iterator[dict]:
         yield data
         if json.dumps(data, sort_keys=True) != before:
             otel.write_json(consent_path(), data)
-        for path in merged:
-            with contextlib.suppress(OSError):
+        for path in merged[:MARKS_PER_HOLDER] if timeout <= PROMPT_LOCK_TIMEOUT else merged:
+            try:
                 path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                _set_aside(path)
 
 
-def _set_closed(data: dict, now: float, merge: bool = False) -> None:
-    """The gate was found closed for the machine at ``now`` (kept: the latest such moment; a
-    stored one later than ``now``, from a clock that was ahead, gives way to ``now``). ``merge``:
-    a side record from earlier (``write_mark``), which never lowers a later stored moment."""
+def _set_closed(data: dict, at: float, clock: float) -> None:
+    """The gate was found closed for the machine at ``at`` (kept: the latest such moment; a
+    stored one ahead of ``clock``, from a clock that was ahead, gives way to ``clock``). A closed
+    moment no later than the last reopen (``reopened_at``: the gate was found open after it,
+    e.g. a side record merged late, or a firing that waited for the lock) is already superseded:
+    it closes nothing again, it only keeps the watermark at or after it (at the reopen, if that
+    dated consent earlier: fail closed)."""
+    at = min(at, clock)
+    reopened = _finite(data.get("reopened_at"))
+    if not data.get("closed") and reopened is not None and at <= reopened:
+        current, _ = _mark(data.get("not_before"), clock, 0.0)
+        if current < at:
+            data["not_before"] = max(at, min(reopened, clock))
+        return
     data["closed"] = True
     previous = _finite(data.get("closed_at"))
-    if merge:
-        data["closed_at"] = now if previous is None else max(previous, now)
-    else:
-        data["closed_at"] = now if previous is None or previous > now else max(previous, now)
+    data["closed_at"] = at if previous is None else max(min(previous, clock), at)
 
 
-def _reopen(data: dict, now: float) -> float:
+def _reopen(data: dict, clock: float) -> float:
     """The first open check after a closed one (``closed`` set): consent dates from the later of
     the last moment the gate was found closed (``closed_at``) and the moment the settings were
     saved on. The settings file's mtime is that moment only if it is later than ``closed_at``
     (a save after the closed check); a file restored with an older time (``cp -p``, a dotfile
     sync) says nothing, and then it is now. Recorded once, so later unrelated writes to the
-    settings (``/model``, a permission rule) never move it. Clears the flag."""
+    settings (``/model``, a permission rule) never move it. Clears the flag and records the
+    reopen (``reopened_at``)."""
     data.pop("closed", None)
     closed_at = _finite(data.pop("closed_at", None))
-    closed_at = 0.0 if closed_at is None else min(closed_at, now)  # a clock that was ahead: now
-    saved = settings_saved_at(now)
-    on_at = saved if saved > closed_at else now
+    closed_at = 0.0 if closed_at is None else min(closed_at, clock)  # a clock that was ahead: now
+    saved = settings_saved_at(clock)
+    on_at = saved if saved > closed_at else clock
+    data["reopened_at"] = clock
     return max(closed_at, on_at)
 
 
-def _apply_bump(data: dict, now: float, session_tag: str | None, closed: bool, merge: bool = False) -> float:
+def _apply_bump(data: dict, at: float, session_tag: str | None, closed: bool, clock: float) -> float:
+    """Consent was missing at ``at``: the watermark (machine-wide, or the session's) becomes the
+    later of its stored value and ``at``; never lower. Both are clamped to ``clock`` only."""
+    at = min(at, clock)
     if session_tag is None:
-        current, _ = _mark(data.get("not_before"), now, 0.0)
-        data["not_before"] = value = max(current, now)
         if closed:
-            _set_closed(data, now, merge)
-    else:
-        sessions = _sessions(data)
-        current, _ = _mark(sessions.get(session_tag), now, 0.0)
-        sessions[session_tag] = value = max(current, now)
-        data["sessions"] = {k: v for k, v in sessions.items() if _number(v) > time.time() - LOCK_MAX_AGE}
+            _set_closed(data, at, clock)  # first: it compares the stored watermark with ``at``
+        current, _ = _mark(data.get("not_before"), clock, 0.0)
+        data["not_before"] = max(current, at)
+        return data["not_before"]
+    sessions = _sessions(data)
+    current, _ = _mark(sessions.get(session_tag), clock, 0.0)
+    sessions[session_tag] = value = max(current, at)
+    data["sessions"] = {k: v for k, v in sessions.items() if _number(v) > clock - LOCK_MAX_AGE}
     return value
 
 
@@ -668,7 +716,7 @@ def bump_watermark(session_id: str | None = None, now: float | None = None, clos
     tag = None if session_id is None else _session_tag(session_id)
     try:
         with consent_record(timeout) as data:
-            return _apply_bump(data, now, tag, closed)
+            return _apply_bump(data, now, tag, closed, time.time())
     except TimeoutError:
         write_mark(now, tag, closed)
         return now
@@ -694,34 +742,35 @@ def note_turn_start(now: float | None = None) -> None:
     now = time.time() if now is None else now
     try:
         with consent_record(PROMPT_LOCK_TIMEOUT) as data:
+            clock = time.time()
             if scope == MACHINE:
-                _set_closed(data, now)
+                _set_closed(data, now, clock)
             elif data.get("closed"):
-                machine, _ = _mark(data.get("not_before"), now, 0.0)
-                data["not_before"] = max(machine, _reopen(data, now))
+                machine, _ = _mark(data.get("not_before"), clock, 0.0)
+                data["not_before"] = max(machine, _reopen(data, clock))
     except TimeoutError:
         if scope == MACHINE:
             write_mark(now, None, closed=True)
 
 
-def watermark(session_id: str, now: float | None = None) -> float:
+def watermark(session_id: str) -> float:
     """Turns of ``session_id`` that started before this time are never sent (an open firing).
 
     No record yet (consent given in a way this machine did not see): from when the settings were
     last saved (consent is no older than that). After a firing or a prompt that found the gate
     closed (``closed``): from when the settings were saved on again, so a turn that started while
     off is not sent, even one interrupted without a Stop (``_reopen``). A stored value that is not
-    a number counts as now; one far in the future is reset to now."""
-    now = time.time() if now is None else now
+    a number, or one ahead of the clock (read under the lock), counts as now."""
     with consent_record() as data:
-        machine, repaired = _mark(data.get("not_before"), now, settings_saved_at(now))
+        clock = time.time()
+        machine, repaired = _mark(data.get("not_before"), clock, settings_saved_at(clock))
         if data.get("closed"):
-            machine, repaired = max(machine, _reopen(data, now)), True
+            machine, repaired = max(machine, _reopen(data, clock)), True
         if repaired:
             data["not_before"] = machine
         sessions = _sessions(data)
         tag = _session_tag(session_id)
-        session, repaired = _mark(sessions.get(tag), now, 0.0) if tag in sessions else (0.0, False)
+        session, repaired = _mark(sessions.get(tag), clock, 0.0) if tag in sessions else (0.0, False)
         if repaired:
             sessions[tag] = session
             data["sessions"] = sessions
@@ -743,8 +792,9 @@ def switch_account(endpoint: str, key: str, now: float | None = None) -> bool:
         data["account"] = fingerprint
         if previous is None:
             return False
-        current, _ = _mark(data.get("not_before"), now, 0.0)
-        data["not_before"] = max(current, now)
+        clock = time.time()
+        current, _ = _mark(data.get("not_before"), clock, 0.0)
+        data["not_before"] = max(current, min(now, clock))
         data.pop("sessions", None)
     for name in ("state", "deferred-ends"):
         shutil.rmtree(traces_dir() / name, ignore_errors=True)
