@@ -13,18 +13,33 @@ skills, async agents, levels and timings from the transcript). The Langfuse SDK 
 by ``forgebench_langfuse_otlp.py``, which produces the same spans, and the spans go to
 ``<forgebench>/v1/telemetry/otlp/v1/traces`` as OTLP/JSON with the plugin's reporting key.
 
-Runs only while the plugin's Telemetry setting is on and trace capture is on (the same switch
-as before: ``/forgebench:telemetry``, ``forgebench_otel.py traces on|off``). Claude Code's own
-trace export stays off, so a turn is never sent twice. Never sent: a user id (the server takes
-it from the key), images, Langfuse keys.
+Opt-in on top of telemetry: runs only while the plugin's Telemetry setting is on, trace capture
+is on (``/forgebench:telemetry``, ``forgebench_otel.py traces on|off``) and the plugin's
+Full-transcript traces setting (``transcript_traces``, default off) is on. With that setting on,
+the session-start hook turns Claude Code's own trace export off; with it off, Claude Code's own
+(FB-911) traces are exported as before and this hook sends nothing. Never both: the hook is also
+silent while the running session still exports traces itself. Never sent: a user id (the server
+takes it from the key), images, Langfuse keys, and the metadata in ``DROPPED_METADATA`` (working
+directory, project, git branch, transcript paths, host).
+
+Size: at most MAX_BATCH_SPANS spans and MAX_BATCH_BYTES bytes per request. A generation's input
+history over MAX_FIELD_CHARS characters loses its oldest messages (leading system messages and
+the newest message stay), so its JSON stays valid; the number dropped is sent as metadata
+``history_trimmed``. The receiver applies the same rule. A span still too large for a request
+on its own is left out and logged.
 
 The hook returns at once. POSIX: a double fork (like ``forgebench_sync_launcher.py``) so the
 work survives the hook's process tree being killed; Windows: a detached child process. The
 worker takes a per-session lock, reads only the new part of the transcript (upstream's state:
 offset, emitted observations, held async turns), stashes each batch, then posts it. A batch
-that could not be delivered (network error, 5xx, 429) stays stashed and is sent again,
-byte for byte, by the next run. Span ids are deterministic, so a resend never conflicts.
-It never fails the hook: every outcome is exit status 0 and nothing is printed.
+that could not be delivered (network error, 5xx, 429) or whose key was refused (401: a key can
+be issued again) stays stashed for up to OUTBOX_MAX_AGE and is sent again, byte for byte, by a
+later run; other 4xx answers drop it (logged once). Span ids are deterministic, so a resend
+never conflicts. It never fails the hook: every outcome is exit status 0 and nothing is printed.
+
+Windows: the hook entry is the same as the plugin's other hooks (``${CLAUDE_PLUGIN_ROOT}/scripts/
+<script>.py`` run directly, which needs Python registered for ``.py`` files); the detached
+worker and the ``msvcrt`` lock are covered by tests with mocks only, not on a Windows machine.
 
 Python 3.10+, stdlib only.
 """
@@ -62,9 +77,22 @@ TRACES_SUFFIX = "/v1/traces"  # appended to the OTLP base Claude Code's own expo
 SOURCE_ATTR, SOURCE = "forgebench.source", "claude-code-hook"
 DEVICE_ATTR, DEVICE_HEADER = "forgebench.device.id", "x-forgebench-device-id"
 USER_AGENT = "forgebench-plugin-traces"
-MAX_BATCH_SPANS = 500  # below the receiver's 1000
-MAX_BATCH_BYTES = 7 * 1024 * 1024  # below the receiver's 8 MiB body cap
+MAX_BATCH_SPANS = 500  # the receiver takes at most 500 hook spans per request
+MAX_BATCH_BYTES = 4 * 1024 * 1024  # uncompressed; the receiver caps hook requests at 8 MiB
+# Per field, in characters (as the receiver counts them). A generation's input history over it
+# loses its oldest messages here, by the same rule as the receiver, so the JSON stays valid.
+MAX_FIELD_CHARS = 64_000
+INPUT_ATTR = "langfuse.observation.input"
+TYPE_ATTR = "langfuse.observation.type"
+METADATA_PREFIX = "langfuse.observation.metadata."
+TRIMMED_ATTR = METADATA_PREFIX + "history_trimmed"
+# Metadata never sent (the receiver drops the same keys): local paths, host and identity.
+DROPPED_METADATA = frozenset({
+    "cwd", "project", "git_branch", "transcript_path", "subagent_transcript_path",
+    "session_id", "parent_trace_id", "parent_span_id", "hostname", "host", "user_id", "user_email",
+})
 POST_TIMEOUT = 10.0
+NATIVE_PROCESS_KEYS = ("OTEL_TRACES_EXPORTER", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA")
 BACKOFF = (0.5, 2.0)  # waits before the 2nd and 3rd attempt (network errors, 5xx, 429)
 SESSION_LOCK_TIMEOUT = 60.0
 OUTBOX_LOCK_TIMEOUT = 60.0
@@ -115,8 +143,11 @@ def log(message: str) -> None:
 def traces_target() -> tuple[str, str, str] | None:
     """``(endpoint, key, device_id)`` when this machine may send traces, else None.
 
-    Needs the plugin's Telemetry setting on (and not switched off in the settings file), the
-    plugin's own exporter in Claude Code's settings with trace capture on, and a reporting key."""
+    Needs the plugin's Telemetry setting on (and not switched off in the settings file), its
+    Full-transcript traces setting on (likewise), the plugin's own exporter in Claude Code's
+    settings with trace capture on through the hook (Claude Code's own trace export off), the
+    same in this session's environment, and a reporting key. Never both at once: while Claude
+    Code exports traces itself, in the settings or in this running session, the hook is silent."""
     value = launcher.option("telemetry")
     if (value or "false").strip().lower() not in launcher.SYNC_ON:
         return None
@@ -124,13 +155,13 @@ def traces_target() -> tuple[str, str, str] | None:
         settings = otel.read_json(otel.settings_path())
     except otel.Refused:
         return None
-    if otel.telemetry_switched_off(settings):
+    if otel.telemetry_switched_off(settings) or not otel.transcript_traces(settings):
         return None
     env = otel.env_of(settings)
-    if otel.exporter_status(env) != "ours" or not otel.traces_on(env):
-        return None
-    if otel.has_native_traces(env):
-        return None  # Claude Code exports traces itself (the CLI's setup): never send a turn twice
+    if otel.exporter_status(env) != "ours" or not otel.hook_traces(env):
+        return None  # off, or Claude Code exports traces itself: never send a turn twice
+    if native_traces_in_session():
+        return None  # this session started with Claude Code's own trace export on
     base = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/")
     url = launcher.sync_url(base.removesuffix(otel.OTEL_SUFFIX))
     if not url:
@@ -141,6 +172,14 @@ def traces_target() -> tuple[str, str, str] | None:
         log("traces skipped: no reporting key on this machine (turn Telemetry off and on to sign in again)")
         return None
     return url + otel.OTEL_SUFFIX + TRACES_SUFFIX, key, otel.device_id()
+
+
+def native_traces_in_session(environ: dict | None = None) -> bool:
+    """Claude Code applies its settings' ``env`` when a session starts and hooks inherit it: a
+    session started before the switch to Full-transcript traces still exports traces itself."""
+    environ = os.environ if environ is None else environ
+    return (environ.get("OTEL_TRACES_EXPORTER", "").strip().lower() == "otlp"
+            or environ.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "").strip() == "1")
 
 
 # --------------------------------------------------------------------------- spans
@@ -178,7 +217,63 @@ def collect_spans(hook: Any, session_id: str, transcript: Path, session_end: boo
     client = hook.Langfuse()
     hook.emit_new_turns_from_transcript(client, hook_config(hook), session_id, transcript,
                                         flush_deferred_agent_turns=session_end)
-    return [otlp.encode_span(span) for span in client.finished_spans]
+    return [prepare_span(otlp.encode_span(span)) for span in client.finished_spans]
+
+
+def _string_attr(span: dict, key: str) -> str | None:
+    for attr in span["attributes"]:
+        if attr["key"] == key:
+            value = attr["value"].get("stringValue")
+            return value if isinstance(value, str) else None
+    return None
+
+
+def trim_history(text: str, cap: int = MAX_FIELD_CHARS) -> tuple[str, int]:
+    """A generation's input history (a JSON list of chat messages) cut to ``cap`` characters by
+    dropping its oldest messages: leading ``system`` messages and the newest message are always
+    kept, the JSON stays valid and is re-serialised exactly as the SDK serialises (``json.dumps``
+    defaults). Returns ``(text, number of messages dropped)``; text that fits, is not a JSON
+    list, or still does not fit with only the newest message left is returned with what could
+    be dropped (0 when nothing). Deterministic, so a resend stays byte-identical."""
+    if len(text) <= cap:
+        return text, 0
+    try:
+        messages = json.loads(text)
+    except ValueError:
+        return text, 0
+    if not isinstance(messages, list) or len(messages) < 2:
+        return text, 0
+    lead = 0
+    while lead < len(messages) - 1 and isinstance(messages[lead], dict) and messages[lead].get("role") == "system":
+        lead += 1
+    sizes = [len(json.dumps(m)) for m in messages]
+    total = 2 + sum(sizes) + 2 * (len(messages) - 1)  # "[" + items joined by ", " + "]"
+    dropped = 0
+    while total > cap and lead + dropped < len(messages) - 1:
+        total -= sizes[lead + dropped] + 2
+        dropped += 1
+    if not dropped:
+        return text, 0
+    return json.dumps(messages[:lead] + messages[lead + dropped:]), dropped
+
+
+def prepare_span(span: dict) -> dict:
+    """What leaves the machine: no local-path or identity metadata (``DROPPED_METADATA``), and a
+    generation's input history within ``MAX_FIELD_CHARS`` (oldest messages dropped, their count
+    in ``langfuse.observation.metadata.history_trimmed``)."""
+    span["attributes"] = [a for a in span["attributes"]
+                          if not (a["key"].startswith(METADATA_PREFIX)
+                                  and a["key"][len(METADATA_PREFIX):] in DROPPED_METADATA)]
+    if _string_attr(span, TYPE_ATTR) == "generation":
+        text = _string_attr(span, INPUT_ATTR)
+        if text is not None:
+            trimmed, dropped = trim_history(text)
+            if dropped:
+                for attr in span["attributes"]:
+                    if attr["key"] == INPUT_ATTR:
+                        attr["value"] = {"stringValue": trimmed}
+                span["attributes"].append({"key": TRIMMED_ATTR, "value": otlp.any_value(dropped)})
+    return span
 
 
 def resource_attributes(device: str, session_id: str) -> dict:
@@ -193,14 +288,18 @@ def encode_body(spans: list[dict], resource: dict) -> bytes:
 
 
 def batches(spans: list[dict], resource: dict) -> list[bytes]:
-    """Request bodies, in span order, each under MAX_BATCH_SPANS and MAX_BATCH_BYTES (a single
-    span larger than that goes alone)."""
+    """Request bodies, in span order, each at most MAX_BATCH_SPANS spans and MAX_BATCH_BYTES
+    bytes. A span that cannot fit in a request on its own (after ``prepare_span``) is left out
+    and logged: a request over the cap is never sent."""
     out: list[bytes] = []
     current: list[dict] = []
     empty = len(encode_body([], resource))
     size = empty
     for span in spans:
         span_size = len(json.dumps(span, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
+        if empty + span_size > MAX_BATCH_BYTES:
+            log(f"span {span.get('name')!r} left out: {span_size} bytes, over the {MAX_BATCH_BYTES}-byte request cap")
+            continue
         if current and (len(current) >= MAX_BATCH_SPANS or size + span_size > MAX_BATCH_BYTES):
             out.append(encode_body(current, resource))
             current, size = [], empty
@@ -306,8 +405,9 @@ def prune(directory: Path, now: float | None = None) -> None:
 
 def post(endpoint: str, key: str, device: str, body: bytes, timeout: float | None = None) -> tuple[str, str]:
     """One POST. Returns ``(outcome, detail)``: ``sent`` (2xx; detail names rejected spans, if
-    any), ``drop`` (4xx other than 429: resending the same bytes cannot help) or ``retry``
-    (network error, timeout, 5xx, 429)."""
+    any), ``hold`` (401: the key may be re-issued, so the batch waits in the outbox, up to
+    OUTBOX_MAX_AGE), ``drop`` (other 4xx except 429: resending the same bytes cannot help) or
+    ``retry`` (network error, timeout, 5xx, 429)."""
     request = urllib.request.Request(endpoint, data=body, method="POST", headers={
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -323,6 +423,8 @@ def post(endpoint: str, key: str, device: str, body: bytes, timeout: float | Non
         reason = _error_text(exc)
         if exc.code == 429 or exc.code >= 500:
             return "retry", f"HTTP {exc.code}{reason}"
+        if exc.code == 401:
+            return "hold", f"HTTP {exc.code}{reason}"
         return "drop", f"HTTP {exc.code}{reason}"
     except Exception as exc:  # noqa: BLE001 - URLError, timeouts, connection resets, TLS errors
         return "retry", f"{type(exc).__name__}"
@@ -363,7 +465,8 @@ def send_with_retry(endpoint: str, key: str, device: str, body: bytes,
 
 def drain(endpoint: str, key: str, device: str, sleep=time.sleep) -> int:
     """Send every stashed batch for ``endpoint``, oldest first, each byte for byte as stashed.
-    Stops at the first batch that still cannot be delivered (it and the rest stay stashed).
+    Stops at the first batch that still cannot be delivered or whose key was refused (it and the
+    rest stay stashed, until OUTBOX_MAX_AGE).
     Returns the number of batches that left the outbox."""
     directory = outbox_dir(endpoint)
     prune(directory)
@@ -376,6 +479,10 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep) -> int:
         outcome, detail = send_with_retry(endpoint, key, device, body, sleep=sleep)
         if outcome == "retry":
             log(f"batch {path.name} kept for the next run: {detail}")
+            break
+        if outcome == "hold":  # the rest would be refused too; a new key sends them all
+            log(f"batch {path.name} kept: the reporting key was refused ({detail}); "
+                "turn Telemetry off and on to sign in again")
             break
         if outcome == "drop":
             log(f"batch {path.name} refused, not resent: {detail}")
@@ -450,8 +557,10 @@ def read_payload_windows(stream=None, limit: int = PAYLOAD_LIMIT, wait: float = 
 
 
 def telemetry_on() -> bool:
-    value = launcher.option("telemetry")
-    return (value or "false").strip().lower() in launcher.SYNC_ON
+    """Telemetry and Full-transcript traces both on (as this process sees the options): the
+    cheap first check, before anything is read or started. The worker checks it all again."""
+    return all((launcher.option(name) or "false").strip().lower() in launcher.SYNC_ON
+               for name in ("telemetry", otel.TRANSCRIPT_OPTION))
 
 
 def spawn_windows(payload: bytes) -> None:
@@ -485,7 +594,7 @@ def worker_from_file(path: str) -> int:
 
 def hook_main() -> int:
     if not telemetry_on():
-        return 0  # off: nothing read, nothing started
+        return 0  # off (or Full-transcript traces off): nothing read, nothing started
     if is_windows():
         try:
             spawn_windows(read_payload_windows())

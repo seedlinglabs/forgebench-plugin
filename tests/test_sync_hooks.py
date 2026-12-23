@@ -126,8 +126,10 @@ def test_hooks_are_exec_form_and_call_the_launcher():
 def test_install_dialog_asks_only_sync_and_url_defaults_live_beside_the_manifest():
     plugin = _json(".claude-plugin/plugin.json")
     config = plugin["userConfig"]
-    assert set(config) == {"sync", "telemetry"}  # on/off rows only; URLs are not install questions
+    assert set(config) == {"sync", "telemetry", "transcript_traces"}  # on/off rows only; URLs are not install questions
     assert config["telemetry"]["type"] == "boolean" and config["telemetry"]["default"] is False  # opt-in
+    # FB-2166: full-transcript traces are a separate opt-in on top of telemetry
+    assert config["transcript_traces"]["type"] == "boolean" and config["transcript_traces"]["default"] is False
     assert config["sync"]["type"] == "boolean" and config["sync"]["default"] is True  # D15: on for compatibility
     defaults = _json(".claude-plugin/defaults.json")
     assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp"}

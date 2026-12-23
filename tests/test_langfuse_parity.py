@@ -13,6 +13,11 @@ Intended differences, asserted explicitly:
 - resource: ``forgebench.source``, ``forgebench.device.id``, ``session.id`` added, and a stable
   ``service.instance.id`` (random per process in the SDK);
 - scope: no ``public_key`` attribute (no Langfuse key on the client);
+- no ``cwd``, ``project``, ``git_branch``, ``transcript_path`` (and the other
+  ``traces.DROPPED_METADATA`` keys) metadata: less data leaves the machine, and the server drops
+  them anyway;
+- a generation's input history over 64,000 characters loses its oldest messages (with
+  ``history_trimmed`` metadata); no captured scenario is that long, so none is trimmed;
 - enums as integers (OTLP/JSON rule); the goldens were dumped with protobuf enum names.
 """
 
@@ -92,13 +97,20 @@ def _golden(name: str) -> dict:
     return json.loads((PARITY / "golden" / f"{name}.otlp.json").read_text(encoding="utf-8"))
 
 
+def _dropped_metadata(key: str) -> bool:
+    """Metadata the plugin never sends (local paths, host, identity; the server drops the same)."""
+    prefix = traces.METADATA_PREFIX
+    return key.startswith(prefix) and key[len(prefix):] in traces.DROPPED_METADATA
+
+
 def _golden_spans(doc: dict) -> list[dict]:
     spans = [span for rs in doc["resourceSpans"] for ss in rs["scopeSpans"] for span in ss["spans"]]
     for span in spans:
         span["kind"] = ENUMS[span["kind"]]
         if span.get("status", {}).get("code"):
             span["status"]["code"] = ENUMS[span["status"]["code"]]
-        span["attributes"] = [a for a in span["attributes"] if a["key"] != "user.id"]  # never sent
+        span["attributes"] = [a for a in span["attributes"] if a["key"] != "user.id"  # never sent
+                              and not _dropped_metadata(a["key"])]
     return spans
 
 

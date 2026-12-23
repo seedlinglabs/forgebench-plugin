@@ -60,13 +60,6 @@ CLI_DIGEST_TRACES_ON = "6ceca9914ce09e58326c43a4ee67cf7d42e85d85e68700b97f105bfb
 CLI_DIGEST_TRACES_OFF = "d4135cc42eff24a7d898d0a5b4e37c7d533df81b95e32d2119409c1c81360532"
 
 
-def cli_native_traces_env(env: dict) -> dict:
-    """What `forgebench setup --traces on` (and plugin versions before FB-2166) write: Claude
-    Code's own trace export on. The plugin now sends traces from its Stop/SessionEnd hook."""
-    return {**env, "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1", "OTEL_TRACES_EXPORTER": "otlp",
-            "OTEL_LOG_TOOL_CONTENT": "1", "OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1"}
-
-
 class FakeServer:
     """Answers whoami, capture policy (GET/PATCH/ack) and telemetry status."""
 
@@ -145,6 +138,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(otel.rules, "system_managed_dir", lambda: tmp_path / "managed")
     monkeypatch.delenv("FORGEBENCH_MCP_URL", raising=False)
     monkeypatch.delenv("FORGEBENCH_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", raising=False)
     monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: "sk_good")
     return tmp_path
 
@@ -390,10 +384,8 @@ def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server,
     env = settings(home)["env"]
     assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == server.url + "/v1/telemetry/otlp"
     assert env["OTEL_LOG_USER_PROMPTS"] == "1"  # traces on
-    # traces are on by default when the plugin turns telemetry on, not only usage; they come
-    # from the plugin's Stop/SessionEnd hook, so Claude Code's own trace export stays off
-    assert otel.traces_on(env)
-    assert env["OTEL_TRACES_EXPORTER"] == "none" and "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" not in env
+    # traces are on by default when the plugin turns telemetry on, not only usage
+    assert env["OTEL_TRACES_EXPORTER"] == "otlp" and env["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] == "1"
     assert not otel.signin_state_file().exists()
 
 
@@ -467,23 +459,12 @@ def test_setting_leaves_another_exporter_alone(home, capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("traces, digest", [(True, CLI_DIGEST_TRACES_ON), (False, CLI_DIGEST_TRACES_OFF)])
-def test_signature_matches_the_cli(traces, digest):
-    """The CLI's own setups (usage only; usage + native traces) keep their digests."""
-    env = otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", False)
-    assert otel.signature(cli_native_traces_env(env) if traces else env) == digest
-
-
-@pytest.mark.parametrize("traces", [True, False])
-def test_env_never_turns_on_native_traces(traces):
-    """Traces come from the plugin's hook (FB-2166): Claude Code's own trace export stays off
-    either way, and the trace switch only sets the logs' prompt and tool-detail content."""
-    env = otel.apply_env(cli_native_traces_env(BASE_ENV), "https://fb.example", "sk_test", "a,b@x.com", "dev-1",
-                         traces)
+def test_env_and_digest_match_the_cli(traces, digest):
+    env = otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", traces)
+    assert otel.signature(env) == digest
     assert env["OTEL_RESOURCE_ATTRIBUTES"] == "team=pay,enduser.id=a%2Cb@x.com,forgebench.device.id=dev-1"
-    assert env["OTEL_TRACES_EXPORTER"] == "none"
-    assert "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" not in env and "OTEL_LOG_TOOL_CONTENT" not in env
-    assert otel.traces_on(env) is traces
-    assert env["OTEL_LOG_USER_PROMPTS"] == env["OTEL_LOG_TOOL_DETAILS"] == ("1" if traces else "false")
+    assert env["OTEL_TRACES_EXPORTER"] == ("otlp" if traces else "none")
+    assert ("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" in env) is traces
 
 
 def test_remove_keeps_foreign_keys():
@@ -518,8 +499,7 @@ def test_enable_writes_env_preserves_settings_and_acks(home, server, capsys):
     assert value["theme"] == "dark" and env["FOO"] == "1"
     assert env["OTEL_EXPORTER_OTLP_ENDPOINT"] == server.url + "/v1/telemetry/otlp"
     assert env["OTEL_EXPORTER_OTLP_HEADERS"] == "Authorization=Bearer sk_good"
-    assert env["OTEL_LOG_USER_PROMPTS"] == "1" and env["OTEL_TRACES_EXPORTER"] == "none"
-    assert "OTEL_LOG_TOOL_CONTENT" not in env and "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" not in env
+    assert env["OTEL_LOG_TOOL_CONTENT"] == "1" and env["OTEL_TRACES_EXPORTER"] == "otlp"
     device = (home / "state" / "device_id").read_text().strip()
     assert f"forgebench.device.id={device}" in env["OTEL_RESOURCE_ATTRIBUTES"]
     assert "enduser.id=dev@example.com" in env["OTEL_RESOURCE_ATTRIBUTES"]
@@ -912,11 +892,9 @@ def test_helper_removes_the_same_keys_as_disable():
     module = importlib.util.module_from_spec(helper)
     helper.loader.exec_module(module)
     assert set(module.REMOVED_ENV) == {*otel.OTEL_ENV_KEYS, otel.TRACE_BETA_KEY, otel.TOOL_CONTENT_KEY}
-    assert set(module.CONTENT_KEYS) == set(otel.CONTENT_ON)
+    assert set(module.CONTENT_KEYS) | {"OTEL_LOG_TOOL_CONTENT"} == set(otel.CONTENT_ON)
     full = otel.apply_env(BASE_ENV, "https://fb.example", "sk", "a@b.c", "dev-1", True)
     assert module.without_export({"env": full}) == {"env": otel.remove_env(full)}
-    native = cli_native_traces_env(full)  # what an older plugin wrote
-    assert module.without_export({"env": native}) == {"env": otel.remove_env(native)}
 
 
 def test_preflight_refuses_another_headers_helper(home, server, capsys):
@@ -1169,7 +1147,7 @@ def test_setting_off_keeps_the_traces_the_cli_setup_wrote(home, server, capsys, 
     exporter is the CLI's, not the plugin's."""
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
-    env = cli_native_traces_env(otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", False))
+    env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
     write_settings(home, {"env": env})
     otel.record(env)
     (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
@@ -1180,47 +1158,6 @@ def test_setting_off_keeps_the_traces_the_cli_setup_wrote(home, server, capsys, 
         assert settings(home)["env"]["OTEL_LOG_USER_PROMPTS"] == "1"
     assert otel.owned(settings(home)["env"])
     assert not [c for c in server.calls if c[0] == "PATCH"]
-
-
-def test_setting_on_upgrades_native_traces_to_the_hook(home, data, server, capsys, monkeypatch):
-    """A plugin before FB-2166 turned Claude Code's own trace export on. The next session start
-    turns it off (the Stop/SessionEnd hook sends traces now, so nothing is sent twice) and keeps
-    trace capture, the logs' content and the ownership record."""
-    assert enable(server, capsys) == 0
-    capsys.readouterr()
-    old = cli_native_traces_env(settings(home)["env"])
-    write_settings(home, {**settings(home), "env": old})
-    otel.record(old)
-    message = _setting(monkeypatch, capsys, "true")
-    assert message.endswith(" · traces on · acme")
-    env = settings(home)["env"]
-    assert env == {**{k: v for k, v in old.items() if k not in otel.NATIVE_TRACE_KEYS}, "OTEL_TRACES_EXPORTER": "none"}
-    assert otel.traces_on(env) and otel.owned(env)
-    assert _setting(monkeypatch, capsys, "true") == message and settings(home)["env"] == env  # once
-
-
-def test_setting_on_leaves_the_cli_native_traces_alone(home, server, capsys, monkeypatch):
-    """`forgebench setup --traces on` is the CLI's: the plugin never rewrites it."""
-    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
-    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
-    env = cli_native_traces_env(otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", False))
-    write_settings(home, {"env": env})
-    otel.record(env)
-    (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
-    assert _setting(monkeypatch, capsys, "true").endswith(" · traces on")
-    assert settings(home) == {"env": env}
-
-
-def test_setting_on_upgrades_an_older_plugins_static_native_traces(home, server, capsys, monkeypatch):
-    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
-    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
-    env = cli_native_traces_env(otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", False))
-    write_settings(home, {"env": env})
-    otel.record(env)  # plugin 0.3.1: static header with its own key (not the CLI's)
-    _setting(monkeypatch, capsys, "true")
-    new = settings(home)["env"]
-    assert new["OTEL_TRACES_EXPORTER"] == "none" and not set(otel.NATIVE_TRACE_KEYS) & set(new)
-    assert otel.traces_on(new) and otel.owned(new)
 
 
 def test_setting_off_names_an_unrecorded_exporter_on_the_telemetry_path(home, capsys, monkeypatch):
@@ -1562,3 +1499,182 @@ def test_off_then_on_copies_the_cli_key_again(home, data, server, spies, capsys)
     assert enable(server, capsys) == 0
     assert spies["sign_in"] == 0 and (data / "otel-key").read_text().strip() == "sk_good"
     assert json.loads(otel.status_file().read_text())["key_source"] == "cli"
+
+
+# ----------------------------------------------------------------- Full-transcript traces (FB-2166)
+
+
+def _transcript(monkeypatch, value: str | None) -> None:
+    if value is None:
+        monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", value)
+
+
+def _hook_env(env: dict) -> dict:
+    """What the hook-only build (FB-2166 round 1) wrote: native trace export off, content on."""
+    out = {k: v for k, v in env.items() if k not in otel.NATIVE_TRACE_KEYS}
+    return {**out, "OTEL_TRACES_EXPORTER": "none", "OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1"}
+
+
+def test_transcript_option_is_declared_off_by_default():
+    manifest = json.loads((SCRIPTS.parent / ".claude-plugin" / "plugin.json").read_text())
+    option = manifest["userConfig"]["transcript_traces"]
+    assert option["type"] == "boolean" and option["default"] is False
+    assert "thinking" in option["description"] and "tool" in option["description"]
+
+
+@pytest.mark.parametrize("env_value, saved, expected", [
+    (None, None, False), ("true", None, True), ("false", True, False), (None, True, True),
+    ("true", False, False), ("${user_config.transcript_traces}", None, False), ("'true'", None, True),
+])
+def test_transcript_setting_reads_the_option_and_the_saved_value(monkeypatch, env_value, saved, expected):
+    _transcript(monkeypatch, env_value)
+    settings_value = ({"pluginConfigs": {"forgebench@forgebench": {"options": {"transcript_traces": saved}}}}
+                      if saved is not None else {})
+    assert otel.transcript_traces(settings_value) is expected
+
+
+def test_transcript_off_keeps_the_native_trace_env_and_digest():
+    env = otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", True, False)
+    assert env == otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", True)
+    assert otel.signature(env) == CLI_DIGEST_TRACES_ON
+
+
+@pytest.mark.parametrize("start", ["native", "off", "plain"])
+def test_transcript_on_turns_native_trace_export_off(start):
+    base = {"native": otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", True),
+            "off": otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", False),
+            "plain": BASE_ENV}[start]
+    env = otel.apply_env(base, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", True, True)
+    assert env["OTEL_TRACES_EXPORTER"] == "none"
+    assert not set(otel.NATIVE_TRACE_KEYS) & set(env)
+    assert env["OTEL_LOG_USER_PROMPTS"] == env["OTEL_LOG_TOOL_DETAILS"] == "1"
+    assert otel.traces_on(env) and otel.hook_traces(env) and not otel.has_native_traces(env)
+    assert env["OTEL_RESOURCE_ATTRIBUTES"] == "team=pay,enduser.id=a%2Cb@x.com,forgebench.device.id=dev-1"
+    off = otel.apply_env(env, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", False, True)
+    assert off == otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", False)
+
+
+def test_trace_mode_round_trips_to_exactly_the_develop_env():
+    native = otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", True)
+    hook = otel.with_trace_mode(native, True)
+    assert hook == otel.apply_env(BASE_ENV, "https://fb.example", "sk_test", "a,b@x.com", "dev-1", True, True)
+    assert otel.with_trace_mode(hook, False) == native
+    assert otel.signature(otel.with_trace_mode(hook, False)) == CLI_DIGEST_TRACES_ON
+
+
+def test_plan_shows_the_full_transcript_fields_and_its_own_code(home, server, capsys, monkeypatch):
+    assert otel.main(["plan", "--url", server.url]) == 0
+    native = capsys.readouterr().out
+    assert "each model request (model, tokens, timing)" in native and "thinking" not in native
+    _transcript(monkeypatch, "true")
+    assert otel.main(["plan", "--url", server.url]) == 0
+    full = capsys.readouterr().out
+    assert "Full-transcript traces on" in full and "thinking" in full
+    assert "  set    OTEL_TRACES_EXPORTER=none" in full and "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA" not in full
+    code_native = native.split("Confirmation code: ")[1].split()[0]
+    code_full = full.split("Confirmation code: ")[1].split()[0]
+    assert code_native != code_full  # consent to more content is a new review
+    assert otel.main(["enable", "--url", server.url, "--confirm", code_native]) == 2
+
+
+def test_enable_with_transcript_on_writes_the_hook_env(home, server, capsys, monkeypatch):
+    _transcript(monkeypatch, "true")
+    assert enable(server, capsys) == 0
+    assert "full-transcript traces" in capsys.readouterr().out
+    env = settings(home)["env"]
+    assert otel.hook_traces(env) and env["OTEL_TRACES_EXPORTER"] == "none"
+    assert otel.owned(env)
+    assert otel.main(["status", "--url", server.url]) == 0
+    assert "traces on (full transcript, sent by the plugin's hook)" in capsys.readouterr().out
+
+
+def test_session_start_switches_develop_native_traces_to_the_hook_and_back(home, data, server, capsys, monkeypatch):
+    """Upgrade from develop (transcript on), and back (transcript off): only the plugin's trace
+    keys change, the rest of the env and the ownership record follow, and it happens once."""
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    native = settings(home)["env"]
+    assert otel.has_native_traces(native)
+    _transcript(monkeypatch, "true")
+    message = _setting(monkeypatch, capsys, "true")
+    assert message.endswith(" · traces on (full transcript) · acme")
+    hook = settings(home)["env"]
+    assert hook == otel.with_trace_mode(native, True) and otel.owned(hook)
+    assert _setting(monkeypatch, capsys, "true") == message and settings(home)["env"] == hook  # once
+    _transcript(monkeypatch, "false")
+    message = _setting(monkeypatch, capsys, "true")
+    assert message.endswith(" · traces on · acme")
+    assert settings(home)["env"] == native and otel.owned(native)
+
+
+def test_session_start_restores_native_traces_from_the_hook_only_build(home, data, server, capsys, monkeypatch):
+    """The hook-only build (round 1) wrote hook traces with no setting: transcript off (the
+    default) puts Claude Code's own trace export back exactly as develop writes it."""
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    native = settings(home)["env"]
+    old = _hook_env(native)
+    write_settings(home, {**settings(home), "env": old})
+    otel.record(old)
+    _transcript(monkeypatch, None)
+    assert _setting(monkeypatch, capsys, "true").endswith(" · traces on · acme")
+    assert settings(home)["env"] == native
+
+
+def test_session_start_leaves_traces_off_alone(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys, traces="off") == 0
+    capsys.readouterr()
+    env = settings(home)["env"]
+    _transcript(monkeypatch, "true")
+    assert "traces off" in _setting(monkeypatch, capsys, "true")
+    assert settings(home)["env"] == env
+
+
+def test_session_start_never_rewrites_the_cli_native_traces(home, server, capsys, monkeypatch):
+    """`forgebench setup --traces on` is the CLI's: the transcript setting never rewrites it."""
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
+    write_settings(home, {"env": env})
+    otel.record(env)
+    (home / "state" / "credentials.json").write_text(json.dumps({server.url: "sk_good"}))
+    _transcript(monkeypatch, "true")
+    _setting(monkeypatch, capsys, "true")
+    assert settings(home) == {"env": env}
+
+
+def test_session_start_switches_an_older_plugins_static_exporter(home, server, capsys, monkeypatch):
+    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
+    env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
+    write_settings(home, {"env": env})
+    otel.record(env)  # plugin 0.3.1: static header with its own key (not the CLI's)
+    _transcript(monkeypatch, "true")
+    _setting(monkeypatch, capsys, "true")
+    new = settings(home)["env"]
+    assert new == otel.with_trace_mode(env, True) and otel.owned(new)
+
+
+def test_session_start_leaves_an_unrecorded_exporter_alone(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    edited = {**settings(home)["env"], "OTEL_LOGS_EXPORT_INTERVAL": "1"}  # hand-edited: not ours to change
+    write_settings(home, {**settings(home), "env": edited})
+    _transcript(monkeypatch, "true")
+    _setting(monkeypatch, capsys, "true")
+    assert settings(home)["env"] == edited
+
+
+def test_traces_on_follows_the_transcript_setting(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys, traces="off") == 0
+    capsys.readouterr()
+    _transcript(monkeypatch, "true")
+    assert otel.main(["plan", "--url", server.url]) == 0
+    code = plan_code(capsys)
+    assert otel.main(["traces", "on", "--confirm", code]) == 0
+    assert otel.hook_traces(settings(home)["env"])
+    assert otel.main(["traces", "off"]) == 0
+    env = settings(home)["env"]
+    assert not otel.traces_on(env) and not otel.has_native_traces(env)

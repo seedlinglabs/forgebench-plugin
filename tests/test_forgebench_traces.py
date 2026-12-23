@@ -87,12 +87,15 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv("FORGEBENCH_CLAUDE_SETTINGS", raising=False)
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", "true")
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "true")
+    for name in traces.NATIVE_PROCESS_KEYS:  # this test process is not a Claude Code session
+        monkeypatch.delenv(name, raising=False)
     traces._log = None
     return tmp_path
 
 
-def write_settings(home: Path, url: str, traces_on: bool = True, **extra) -> dict:
-    env = traces.otel.apply_env({}, url, "sk_good", "dev@example.com", "dev-1", traces_on)
+def write_settings(home: Path, url: str, traces_on: bool = True, transcript: bool = True, **extra) -> dict:
+    env = traces.otel.apply_env({}, url, "sk_good", "dev@example.com", "dev-1", traces_on, transcript)
     value = {"env": env, **extra}
     (home / "claude").mkdir(parents=True, exist_ok=True)
     (home / "claude" / "settings.json").write_text(json.dumps(value))
@@ -222,7 +225,7 @@ def test_post_200_with_rejected_spans_is_reported_not_retried(server):
     assert traces.post(server.endpoint, "k", "d", b"{}") == ("sent", "3 span(s) rejected: span id conflict")
 
 
-@pytest.mark.parametrize("status, outcome", [(401, "drop"), (403, "drop"), (409, "drop"), (413, "drop"),
+@pytest.mark.parametrize("status, outcome", [(401, "hold"), (400, "drop"), (422, "drop"), (403, "drop"), (409, "drop"), (413, "drop"),
                                              (429, "retry"), (500, "retry"), (503, "retry")])
 def test_post_errors(server, status, outcome):
     server.script = [(status, {"detail": "nope"})]
@@ -259,14 +262,39 @@ def test_stash_then_resend_byte_identical(home, server):
     assert not list(traces.outbox_dir(endpoint).glob("*.json"))
 
 
-def test_refused_batches_are_dropped_and_logged_once(home, server):
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_refused_batches_are_dropped_and_logged_once(home, server, status):
     endpoint = server.endpoint
     traces.stash(traces.outbox_dir(endpoint), b"{}")
-    server.script = [(401, {"detail": "bad key"})]
+    server.script = [(status, {"detail": "bad"})]
     assert traces.drain(endpoint, "k", "d", sleep=no_sleep) == 1
     assert len(server.requests) == 1 and not list(traces.outbox_dir(endpoint).glob("*.json"))
     log = (traces.traces_dir() / "forgebench_traces.log").read_text()
-    assert log.count("refused, not resent: HTTP 401") == 1 and "Bearer" not in log
+    assert log.count(f"refused, not resent: HTTP {status}") == 1 and "Bearer" not in log
+
+
+def test_a_refused_key_keeps_the_batches_for_a_new_key(home, server):
+    """401: the key may be issued again (Telemetry off and on). The batches wait, untried after
+    the first, and go out byte for byte once a key is accepted; still bounded by the outbox age."""
+    endpoint = server.endpoint
+    bodies = [b'{"a":1}', b'{"b":2}']
+    for body in bodies:
+        traces.stash(traces.outbox_dir(endpoint), body)
+    server.script = [(401, {"detail": "bad key"})]
+    waits = []
+    assert traces.drain(endpoint, "old", "d", sleep=waits.append) == 0
+    assert len(server.requests) == 1 and waits == []  # no retry loop on 401, the rest not tried
+    assert len(list(traces.outbox_dir(endpoint).glob("*.json"))) == 2
+    log = (traces.traces_dir() / "forgebench_traces.log").read_text()
+    assert "reporting key was refused (HTTP 401" in log and "Bearer" not in log
+    server.requests.clear()
+    assert traces.drain(endpoint, "new", "d", sleep=no_sleep) == 2
+    assert [r["body"] for r in server.requests] == bodies
+    assert server.requests[0]["headers"]["authorization"] == "Bearer new"
+    held = traces.stash(traces.outbox_dir(endpoint), b"{}")
+    os.utime(held, (0, 0))  # older than OUTBOX_MAX_AGE: dropped, never sent
+    server.requests.clear()
+    assert traces.drain(endpoint, "new", "d", sleep=no_sleep) == 0 and server.requests == []
 
 
 def test_outbox_is_per_endpoint_and_pruned(home):
@@ -305,6 +333,25 @@ def test_gate(home, server, monkeypatch):
     assert traces.traces_target() is None  # Claude Code exports traces itself: never twice
     write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"telemetry": False}}})
     assert traces.traces_target() is None  # switched off in the settings file
+    write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}}})
+    assert traces.traces_target() is None  # Full-transcript traces saved off
+    write_settings(home, server.url)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
+    assert traces.traces_target() is None  # Full-transcript traces off: FB-911 native traces only
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES")
+    assert traces.traces_target() is None  # off by default
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "true")
+    write_settings(home, server.url, transcript=False)
+    assert traces.traces_target() is None  # settings still on native traces (not switched yet)
+    write_settings(home, server.url)
+    assert traces.traces_target() is not None
+    monkeypatch.setenv("OTEL_TRACES_EXPORTER", "otlp")
+    assert traces.traces_target() is None  # this session started with native trace export on
+    monkeypatch.setenv("OTEL_TRACES_EXPORTER", "none")
+    monkeypatch.setenv("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
+    assert traces.traces_target() is None
+    monkeypatch.delenv("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA")
+    assert traces.traces_target() is not None
     (home / "claude" / "settings.json").write_text(json.dumps({"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://other/otlp"}}))
     assert traces.traces_target() is None  # not Forgebench's exporter
 
@@ -364,10 +411,12 @@ def test_bad_payloads_never_fail(home, server):
 # --------------------------------------------------------------------------- hook process
 
 
-def _hook_env(home: Path, telemetry: str = "true") -> dict:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_PLUGIN_OPTION_", "FORGEBENCH_"))}
+def _hook_env(home: Path, telemetry: str = "true", transcript: str = "true") -> dict:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_PLUGIN_OPTION_", "FORGEBENCH_"))
+           and k not in traces.NATIVE_PROCESS_KEYS}
     env.update({"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "claude"),
                 "FORGEBENCH_STATE_DIR": str(home / "state"), "CLAUDE_PLUGIN_OPTION_TELEMETRY": telemetry,
+                "CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES": transcript,
                 "FORGEBENCH_MANAGED_SETTINGS": str(home / "managed" / "managed-settings.json")})
     return env
 
@@ -390,11 +439,12 @@ def test_hook_returns_at_once_and_the_detached_worker_sends(home, server, tmp_pa
 
 
 @posix_only
-def test_hook_with_telemetry_off_starts_nothing(home, server, tmp_path):
+@pytest.mark.parametrize("telemetry, transcript", [("false", "true"), ("true", "false")])
+def test_hook_with_telemetry_or_transcript_off_starts_nothing(home, server, tmp_path, telemetry, transcript):
     write_settings(home, server.url)
-    transcript = simple_transcript(tmp_path)
-    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
-                          env=_hook_env(home, "false"), capture_output=True, timeout=20)
+    transcript_path = simple_transcript(tmp_path)
+    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript_path)).encode(),
+                          env=_hook_env(home, telemetry, transcript), capture_output=True, timeout=20)
     assert proc.returncode == 0 and proc.stdout == b""
     time.sleep(0.5)
     assert server.requests == [] and not (home / "state" / "claude-traces").exists()
@@ -468,3 +518,89 @@ def test_windows_lock_uses_msvcrt(tmp_path, monkeypatch):
     with pytest.raises(TimeoutError):
         with traces.file_lock(tmp_path / "x.lock", 0.2):
             pass
+
+
+# --------------------------------------------------------------------------- size limits (FB-2166 1A/3A)
+
+
+def _history(n: int, size: int, system: bool = False) -> list[dict]:
+    messages = [{"role": "system", "content": "be brief"}] if system else []
+    for i in range(n):
+        messages.append({"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}:" + "é" * size})
+    return messages
+
+
+def test_trim_history_drops_the_oldest_messages_and_keeps_valid_json():
+    messages = _history(20, 2000, system=True)
+    text = json.dumps(messages)
+    assert len(text) > traces.MAX_FIELD_CHARS  # é is \u00e9: 6 characters each, as sent
+    trimmed, dropped = traces.trim_history(text)
+    kept = json.loads(trimmed)
+    assert len(trimmed) <= traces.MAX_FIELD_CHARS and dropped > 0
+    assert kept == [messages[0]] + messages[1 + dropped:]  # system prompt kept, then the newest
+    assert trimmed == json.dumps(kept)  # serialised as the SDK serialises
+    longer = json.dumps(kept[:1] + [messages[dropped]] + kept[1:])
+    assert len(longer) > traces.MAX_FIELD_CHARS  # the fewest messages were dropped
+    assert traces.trim_history(text) == (trimmed, dropped)  # deterministic
+
+
+def test_trim_history_leaves_what_it_cannot_or_need_not_trim():
+    small = json.dumps(_history(3, 10))
+    assert traces.trim_history(small) == (small, 0)
+    for text in ("x" * 70_000, json.dumps({"role": "user", "content": "x" * 70_000}),
+                 json.dumps([{"role": "user", "content": "x" * 70_000}])):
+        assert traces.trim_history(text) == (text, 0)
+    last_too_big = json.dumps(_history(3, 10) + [{"role": "user", "content": "x" * 70_000}])
+    trimmed, dropped = traces.trim_history(last_too_big)
+    assert dropped == 3 and json.loads(trimmed) == [{"role": "user", "content": "x" * 70_000}]  # newest kept
+
+
+def _span(kind: str, value: str, extra: list | None = None) -> dict:
+    return {"traceId": "0" * 31 + "1", "spanId": "0" * 15 + "1", "name": "LLM Call", "kind": 1,
+            "attributes": [{"key": "langfuse.observation.type", "value": {"stringValue": kind}},
+                           {"key": "langfuse.observation.input", "value": {"stringValue": value}},
+                           *(extra or [])], "status": {}, "flags": 256}
+
+
+def test_prepare_span_trims_generation_history_and_marks_it():
+    text = json.dumps(_history(40, 3000))
+    span = traces.prepare_span(_span("generation", text))
+    attrs = {a["key"]: a["value"] for a in span["attributes"]}
+    dropped = int(attrs["langfuse.observation.metadata.history_trimmed"]["intValue"])
+    assert dropped > 0 and json.loads(attrs["langfuse.observation.input"]["stringValue"]) == _history(40, 3000)[dropped:]
+    assert span["attributes"][-1]["key"] == "langfuse.observation.metadata.history_trimmed"
+    tool = traces.prepare_span(_span("tool", text))  # only a generation's history is trimmed
+    assert tool["attributes"][1]["value"]["stringValue"] == text and len(tool["attributes"]) == 2
+
+
+def test_prepare_span_never_sends_local_path_metadata():
+    keys = ["cwd", "project", "git_branch", "transcript_path", "subagent_transcript_path", "tool_name"]
+    extra = [{"key": "langfuse.observation.metadata." + k, "value": {"stringValue": "/Users/x"}} for k in keys]
+    span = traces.prepare_span(_span("span", "{}", extra))
+    assert [a["key"] for a in span["attributes"]][2:] == ["langfuse.observation.metadata.tool_name"]
+
+
+def test_parity_scenarios_send_no_local_path_metadata(tmp_path):
+    for name in ("tool_turn", "nested_subagents", "simple_turn__attached_traceparent"):
+        spans = [s for f in run_scenario(name, tmp_path / name) for s in f]
+        keys = {a["key"] for s in spans for a in s["attributes"]}
+        assert not {k for k in keys if k.startswith(traces.METADATA_PREFIX)
+                    and k[len(traces.METADATA_PREFIX):] in traces.DROPPED_METADATA}
+        assert "/repo" not in json.dumps(spans)
+
+
+def test_batches_never_exceed_the_request_caps(home, monkeypatch):
+    assert traces.MAX_BATCH_SPANS == 500 and traces.MAX_BATCH_BYTES == 4 * 1024 * 1024
+    resource = traces.resource_attributes("d", "s")
+    spans = [_span("span", f"{i}:" + "x" * 9000) for i in range(1200)]  # ~11 MB, 1200 spans
+    bodies = traces.batches(spans, resource)
+    counts = [len(json.loads(b)["resourceSpans"][0]["scopeSpans"][0]["spans"]) for b in bodies]
+    assert all(len(b) <= traces.MAX_BATCH_BYTES for b in bodies) and all(c <= 500 for c in counts)
+    assert sum(counts) == 1200
+    monkeypatch.setattr(traces, "MAX_BATCH_BYTES", 5000)
+    small = [_span("span", "a"), _span("span", "x" * 6000), _span("span", "b")]
+    bodies = traces.batches(small, resource)  # the oversized one is left out, never sent
+    sent = [s for b in bodies for s in json.loads(b)["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+    assert [s["attributes"][1]["value"]["stringValue"] for s in sent] == ["a", "b"]
+    assert all(len(b) <= 5000 for b in bodies)
+    assert "left out" in (traces.traces_dir() / "forgebench_traces.log").read_text()
