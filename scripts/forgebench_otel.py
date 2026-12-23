@@ -1497,8 +1497,9 @@ def cmd_wait_sign_in(args) -> int:
 def cmd_announce(args) -> int:
     """UserPromptSubmit hook: a sign-in outcome nobody has been told yet (one started by
     `/forgebench:telemetry on`, or a session that ended first), shown once. No network. Also
-    records a turn that starts while Full-transcript traces are saved off (the trace hook then
-    never sends it, even if they are saved on before its Stop)."""
+    records a turn that starts while the trace hook is off for this configuration (the hook then
+    never sends it, even if traces are saved on before its Stop), and when they are on again
+    after that (consent dates from the save that turned them on)."""
     try:
         import forgebench_traces  # same directory; imported late (it imports this module)
         forgebench_traces.note_turn_start()  # a turn starting while traces are saved off

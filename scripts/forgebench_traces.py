@@ -26,20 +26,25 @@ Only turns after consent. A turn is sent only if it started after the last momen
 knew consent was missing: the consent watermark in ``claude-traces/<profile>/consent.json``
 (timestamps, a ``closed`` flag and a key fingerprint). It moves forward when traces are switched
 to this hook (enable, ``traces on``, session start), at every firing that finds the gate closed
-(machine-wide, or for one session when only that session's environment says no), and when the
-reporting key changes (the parser state is then deleted too). A firing that finds the gate closed
-for the machine, and a prompt typed while an option is saved off (UserPromptSubmit, through
-``forgebench_otel.py announce``), set ``closed``; the first open firing after that moves the
-watermark to when the settings file was last saved (the /config save that turned it on), so a
-turn that started while off is never sent, even one interrupted without a Stop. No record yet
+(machine-wide, or for one session when only that session's environment says no, also on the hook's cheap path),
+and when the reporting key changes (the parser state is then deleted too). A firing that finds the
+gate closed for the machine, and a prompt typed while it is (UserPromptSubmit, through
+``forgebench_otel.py announce``, a lock tried for PROMPT_LOCK_TIMEOUT only), set ``closed`` and
+``closed_at``; the first open check after that (the next prompt or firing) moves the watermark to
+the later of ``closed_at`` and the /config save that turned it on (the settings file's mtime when
+later than ``closed_at``, else that moment), once, so a turn that started while off is never sent,
+even one interrupted without a Stop, and a later unrelated settings write moves nothing. No record yet
 (consent given in a way this machine did not see): from when the settings file was last saved.
 A stored value that is not a finite number counts as now (fail closed); one more than CLOCK_SKEW
 ahead of the clock is reset to now. Turns that started earlier (the backlog of a running or
 resumed session, turns from while it was off, turns Claude Code already exported) are skipped
 while the transcript position still advances, so they are never sent later either; a turn whose
-prompt has no timestamp is skipped too. Their messages are also left out of later turns'
-generation input history (``ConsentHistory``); ``history_trimmed`` counts them together with the
-messages dropped for size.
+prompt has no timestamp is skipped too. A compaction summary counts as starting when the
+earliest row it summarises did (``compaction_starts``). Their messages are also left out of later
+turns' generation input history (``ConsentHistory``); ``history_trimmed`` (on the turn's own
+generations only) counts them together with the messages dropped for size. This covers what the
+hook builds from the transcript: a reply the model wrote after consent may still quote earlier
+content.
 
 Who decides. Only a value saved off (``pluginConfigs`` in the user settings), managed settings,
 or the settings' exporter (absent, not ours, not hook mode, not https) close the gate for the
@@ -47,13 +52,15 @@ machine. An option off only in this process's environment (a session started bef
 saved on) closes this session only: nothing is deleted. Settings that cannot be read right now
 (empty, mid-write, not a JSON object) or a missing key skip the firing and change nothing. With
 two editions installed side by side, the hook of the edition whose URL the exporter does not use
-does nothing.
+does nothing (decided before any option is looked at).
 
 Opt-out removes the data. A firing that finds the gate closed for the machine deletes the outbox,
 the transcript parser's state (it holds transcript rows), queued Windows payloads and deferred
 session ends; only ``consent.json``, lock files and the log (counts and status only) stay. Each
-Claude configuration (user settings path) has its own ``claude-traces/<profile>/`` folder, so an
-opt-out in one never touches another's.
+Claude configuration (user settings path, symlinks resolved) has its own
+``claude-traces/<profile>/`` folder, so an opt-out in one never touches another's; a folder whose
+settings file is gone is deleted after PROFILE_MAX_AGE unused, and the single-folder layout of
+earlier builds at the first firing.
 
 Never sent: a user id (the server takes it from the key), images, Langfuse keys, and the
 metadata in ``DROPPED_METADATA`` (working directory, project, git branch, transcript paths,
@@ -87,7 +94,7 @@ replayed by a later firing, so held async turns are still flushed. Nothing is pr
 exit status is always 0.
 
 Files (under ``~/.forgebench-session-reviewer/claude-traces/<profile>/``, directories 0700,
-files 0600): ``outbox/<endpoint>/<endpoint and key>/``, ``state/`` (the parser's state and nothing else), ``consent.json``,
+files 0600): ``outbox/<endpoint>/<endpoint and key>/``, ``state/`` (the parser's state and nothing else), ``consent.json``, ``profile.json``,
 ``locks/`` (swept after 30 days unused), ``pending/`` (Windows), ``deferred-ends/`` and
 ``forgebench_traces.log`` (counts, outcomes and HTTP status only: no span names, paths, session
 ids, keys or content).
@@ -189,6 +196,10 @@ PAYLOAD_LIMIT = launcher.PAYLOAD_LIMIT
 PAYLOAD_WAIT = launcher.PAYLOAD_WAIT
 OPEN, SESSION, MACHINE, FOREIGN, UNKNOWN = "open", "session", "machine", "foreign", "unknown"  # gate results
 PURGED = ("outbox", "state", "pending", "deferred-ends")  # what opt-out deletes
+PROFILE_FILE = "profile.json"
+PROFILE_MAX_AGE = 30 * 24 * 3600  # a configuration whose settings file is gone: its folder goes
+CONSENT_LOCK_TIMEOUT = 10.0
+PROMPT_LOCK_TIMEOUT = 0.5  # UserPromptSubmit: skip rather than hold the prompt
 
 _log: logging.Logger | None = None
 
@@ -196,16 +207,90 @@ _log: logging.Logger | None = None
 # --------------------------------------------------------------------------- paths and logging
 
 
+def settings_key(settings: Path | None = None) -> str:
+    """The user settings file of one Claude Code configuration, spelled one way: symlinks
+    resolved and, on Windows, case folded (``CLAUDE_CONFIG_DIR`` reached two ways is one profile)."""
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(settings or otel.settings_path()))))
+
+
 def profile_tag(settings: Path | None = None) -> str:
     """Names one Claude Code configuration (its user settings file: ``CLAUDE_CONFIG_DIR``)."""
-    path = os.path.abspath(os.path.expanduser(str(settings or otel.settings_path())))
-    return hashlib.sha256(f"forgebench-profile\0{path}".encode()).hexdigest()[:16]
+    return hashlib.sha256(f"forgebench-profile\0{settings_key(settings)}".encode()).hexdigest()[:16]
+
+
+def traces_root() -> Path:
+    return otel.state_dir() / "claude-traces"
 
 
 def traces_dir() -> Path:
     """This Claude Code configuration's own folder: an opt-out in one configuration never touches
     another's consent, parser state or outbox."""
-    return otel.state_dir() / "claude-traces" / profile_tag()
+    return traces_root() / profile_tag()
+
+
+def remove_legacy_layout() -> bool:
+    """Earlier builds kept one folder for every configuration (``claude-traces/outbox``,
+    ``state``…); its parser state holds transcript rows. Deleted at the first firing. True if
+    anything was there."""
+    found = False
+    for name in PURGED:
+        path = traces_root() / name
+        if path.is_dir() and not path.is_symlink():
+            found = True
+            shutil.rmtree(path, ignore_errors=True)
+    if found:
+        log("the folder layout of an earlier build was deleted")
+    return found
+
+
+def note_profile() -> None:
+    """``profile.json`` in this configuration's folder names its settings file (so a folder
+    whose configuration is gone can be recognised) and its mtime is the last firing."""
+    path = traces_dir() / PROFILE_FILE
+    record = {"settings": settings_key()}
+    try:
+        if json.loads(path.read_text(encoding="utf-8")) == record:
+            os.utime(path)
+            return
+    except (OSError, ValueError):
+        pass
+    with contextlib.suppress(OSError):
+        otel.write_json(path, record)
+
+
+def _last_use(directory: Path) -> float:
+    newest = 0.0
+    for root, _dirs, files in os.walk(directory):
+        for name in (*files, "."):
+            with contextlib.suppress(OSError):
+                newest = max(newest, os.stat(os.path.join(root, name)).st_mtime)
+    return newest
+
+
+def sweep_profiles(now: float | None = None) -> None:
+    """Folders of other configurations whose settings file no longer exists (a deleted
+    ``CLAUDE_CONFIG_DIR``) or is unknown, unused for PROFILE_MAX_AGE, are deleted: nothing would
+    ever fire there again to send or purge them."""
+    now = time.time() if now is None else now
+    mine = traces_dir().name
+    try:
+        folders = [p for p in traces_root().iterdir()
+                   if p.is_dir() and not p.is_symlink() and p.name != mine and len(p.name) == 16
+                   and all(c in "0123456789abcdef" for c in p.name)]
+    except OSError:
+        return
+    for folder in folders:
+        marker = folder / PROFILE_FILE
+        try:
+            settings = json.loads(marker.read_text(encoding="utf-8")).get("settings")
+            used = marker.stat().st_mtime
+        except (OSError, ValueError, AttributeError):
+            settings, used = None, _last_use(folder)
+        if isinstance(settings, str) and settings and os.path.exists(settings):
+            continue
+        if now - used > PROFILE_MAX_AGE:
+            shutil.rmtree(folder, ignore_errors=True)
+            log("the folder of a configuration that no longer exists was deleted")
 
 
 def endpoint_fingerprint(endpoint: str) -> str:
@@ -337,7 +422,15 @@ def own_exporter(env: dict) -> bool:
     return bool(own) and own == launcher.sync_url(endpoint)
 
 
-def gate(environ: dict | None = None) -> tuple[tuple[str, str, str] | None, str]:
+def foreign_exporter(settings: dict) -> bool:
+    """The settings' exporter is a Forgebench one of another edition (prod and dev installed side
+    by side): decided first, so a non-owning edition's options (saved off, or off in its
+    environment) never delete or move anything of the owner's."""
+    env = otel.env_of(settings)
+    return otel.exporter_status(env) == "ours" and not own_exporter(env)
+
+
+def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tuple[str, str, str] | None, str]:
     """``((endpoint, key, device_id), OPEN)`` when this session may send traces now. Else why not:
 
     - MACHINE: the saved settings or managed settings say off (an option saved off, managed
@@ -345,13 +438,16 @@ def gate(environ: dict | None = None) -> tuple[tuple[str, str, str] | None, str]
       Claude configuration may send: the caller moves the watermark and deletes stored data.
     - SESSION: only this running session says no (its environment from session start: an option
       off only there, other telemetry settings). This session sends nothing; nothing is deleted.
-    - FOREIGN: the exporter belongs to another edition of the plugin: this hook does nothing.
+    - FOREIGN: the exporter belongs to another edition of the plugin: this hook does nothing
+      (checked before anything else).
     - UNKNOWN: the settings cannot be read right now, or there is no key: skip this firing only.
     """
-    settings = read_settings()
+    settings = read_settings() if settings is None else settings
     if settings is None:
         log("traces skipped: the settings file cannot be read right now; nothing changed")
         return None, UNKNOWN
+    if foreign_exporter(settings):
+        return None, FOREIGN
     states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
     if SAVED_OFF in states:
         return None, MACHINE
@@ -361,8 +457,6 @@ def gate(environ: dict | None = None) -> tuple[tuple[str, str, str] | None, str]
     env = otel.env_of(settings)
     if otel.exporter_status(env) != "ours" or not otel.hook_traces(env):
         return None, MACHINE  # off, or Claude Code exports traces itself: never send a turn twice
-    if not own_exporter(env):
-        return None, FOREIGN
     if STALE_OFF in states:
         return None, SESSION  # off only in this session's environment (it started before the switch)
     if native_traces_in_session(environ) or not session_allows(env, environ):
@@ -450,10 +544,11 @@ def _sessions(data: dict) -> dict:
 
 
 @contextlib.contextmanager
-def consent_record() -> Iterator[dict]:
-    """``consent.json`` under its lock; written back if the caller changed it."""
+def consent_record(timeout: float = CONSENT_LOCK_TIMEOUT) -> Iterator[dict]:
+    """``consent.json`` under its lock; written back if the caller changed it. TimeoutError when
+    the lock is not acquired within ``timeout`` seconds."""
     private_dir(traces_dir())
-    with file_lock(traces_dir() / "locks" / "consent.lock", 10.0):
+    with file_lock(traces_dir() / "locks" / "consent.lock", timeout):
         data = _read_consent()
         before = json.dumps(data, sort_keys=True)
         yield data
@@ -461,18 +556,40 @@ def consent_record() -> Iterator[dict]:
             otel.write_json(consent_path(), data)
 
 
+def _set_closed(data: dict, now: float) -> None:
+    """The gate was found closed for the machine at ``now`` (kept: the latest such moment)."""
+    data["closed"] = True
+    previous = _finite(data.get("closed_at"))
+    data["closed_at"] = now if previous is None or previous > now else max(previous, now)
+
+
+def _reopen(data: dict, now: float) -> float:
+    """The first open check after a closed one (``closed`` set): consent dates from the later of
+    the last moment the gate was found closed (``closed_at``) and the moment the settings were
+    saved on. The settings file's mtime is that moment only if it is later than ``closed_at``
+    (a save after the closed check); a file restored with an older time (``cp -p``, a dotfile
+    sync) says nothing, and then it is now. Recorded once, so later unrelated writes to the
+    settings (``/model``, a permission rule) never move it. Clears the flag."""
+    data.pop("closed", None)
+    closed_at = _finite(data.pop("closed_at", None))
+    closed_at = 0.0 if closed_at is None else min(closed_at, now + CLOCK_SKEW)
+    saved = settings_saved_at(now)
+    on_at = saved if saved > closed_at else now
+    return max(closed_at, on_at)
+
+
 def bump_watermark(session_id: str | None = None, now: float | None = None, closed: bool = False) -> float:
     """Record that consent was missing at ``now`` (machine-wide, or for one session). Turns
     that started earlier are never sent. ``closed``: the gate was found closed for the machine;
-    the first open firing after it also moves the watermark to when the settings were saved on
-    (``watermark``). Returns the new value."""
+    the first open check after it moves the watermark to when the settings were saved on
+    (``_reopen``). Returns the new value."""
     now = time.time() if now is None else now
     with consent_record() as data:
         if session_id is None:
             current, _ = _mark(data.get("not_before"), now, 0.0)
             data["not_before"] = value = max(current, now)
             if closed:
-                data["closed"] = True
+                _set_closed(data, now)
         else:
             sessions = _sessions(data)
             tag = _session_tag(session_id)
@@ -482,25 +599,32 @@ def bump_watermark(session_id: str | None = None, now: float | None = None, clos
     return value
 
 
-def mark_closed() -> None:
-    """A turn started while the saved settings say off (UserPromptSubmit): recorded, so it is not
-    sent if traces are saved on before its Stop, or if it never gets one (interrupted). Nothing
-    happens on a Claude configuration that never ran the trace hook."""
-    if not traces_dir().exists():
-        return
-    with consent_record() as data:
-        data["closed"] = True
-
-
-def note_turn_start() -> None:
-    """The UserPromptSubmit check: ``mark_closed`` when an option is saved off now."""
+def note_turn_start(now: float | None = None) -> None:
+    """The UserPromptSubmit check (``forgebench_otel.py announce``), on a Claude configuration
+    that ran the trace hook before. Gate closed for the machine now (an option saved off,
+    managed settings, exporter not in hook mode): ``closed`` is set, so this turn is not sent
+    if traces are saved on before its Stop, or if it never gets one (interrupted). Gate open
+    again after a closed check: consent is dated now, from the settings' save (``_reopen``),
+    before a later unrelated settings write can move the file's mtime. The consent lock is only
+    tried briefly: a busy lock skips the check rather than hold the prompt."""
     if not traces_dir().exists():
         return
     settings = read_settings()
     if settings is None:
         return
-    if SAVED_OFF in (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings)):
-        mark_closed()
+    _, scope = gate(settings=settings)
+    if scope not in (MACHINE, OPEN):
+        return
+    now = time.time() if now is None else now
+    try:
+        with consent_record(PROMPT_LOCK_TIMEOUT) as data:
+            if scope == MACHINE:
+                _set_closed(data, now)
+            elif data.get("closed"):
+                machine, _ = _mark(data.get("not_before"), now, 0.0)
+                data["not_before"] = max(machine, _reopen(data, now))
+    except TimeoutError:
+        return
 
 
 def watermark(session_id: str, now: float | None = None) -> float:
@@ -509,13 +633,13 @@ def watermark(session_id: str, now: float | None = None) -> float:
     No record yet (consent given in a way this machine did not see): from when the settings were
     last saved (consent is no older than that). After a firing or a prompt that found the gate
     closed (``closed``): from when the settings were saved on again, so a turn that started while
-    off is not sent, even one interrupted without a Stop. A stored value that is not a number
-    counts as now; one far in the future is reset to now."""
+    off is not sent, even one interrupted without a Stop (``_reopen``). A stored value that is not
+    a number counts as now; one far in the future is reset to now."""
     now = time.time() if now is None else now
     with consent_record() as data:
         machine, repaired = _mark(data.get("not_before"), now, settings_saved_at(now))
-        if data.pop("closed", None):
-            machine, repaired = max(machine, settings_saved_at(now)), True
+        if data.get("closed"):
+            machine, repaired = max(machine, _reopen(data, now)), True
         if repaired:
             data["not_before"] = machine
         sessions = _sessions(data)
@@ -566,6 +690,7 @@ def close_machine(now: float | None = None) -> None:
     """The gate is closed for the whole machine (opt-out, traces off, managed settings…): move
     the watermark and delete stored batches and parser state. Nothing at all happens (no file
     is created) on a machine that never ran the trace hook."""
+    remove_legacy_layout()
     if not traces_dir().exists():
         return
     bump_watermark(None, now, closed=True)
@@ -609,18 +734,81 @@ def _log_category(message: Any) -> str:
     return str(message).split(":", 1)[0].split("(", 1)[0].strip()[:60]
 
 
+COMPACT_BOUNDARY = "compact_boundary"
+COMPACT_TEXT = "This session is being continued from a previous conversation"
+
+
+def is_compaction_summary(row: dict) -> bool:
+    """A user row Claude Code writes when it compacts the conversation (auto or ``/compact``):
+    flagged ``isCompactSummary`` (older builds: ``isVisibleInTranscriptOnly``), or starting with
+    the summary's fixed opening. Its text summarises every earlier row of the transcript."""
+    if row.get("isCompactSummary") or (row.get("type") == "user" and row.get("isVisibleInTranscriptOnly")):
+        return True
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, list):
+        content = next((b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"), None)
+    return isinstance(content, str) and content.lstrip().startswith(COMPACT_TEXT)
+
+
+def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
+    """For each compaction summary in the whole transcript (``is_compaction_summary``, or the
+    first prompt-like user row after a ``compact_boundary`` row): the earliest start of anything
+    it summarises, i.e. of every message row before it (forked or resumed content included),
+    and its own. None when one of them has no timestamp (never assumed after consent). A turn
+    that opens with such a row is treated as having started then, so a summary of content from
+    before consent, or from while traces were off, is never sent nor kept in later history."""
+    rows = hook.read_subagent_jsonl(transcript) or []
+    out: dict[str, float | None] = {}
+    earliest: float | None = math.inf
+    after_boundary = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "system" and row.get("subtype") == COMPACT_BOUNDARY:
+            after_boundary = True
+            continue
+        role = hook.get_user_or_assistant_role_from_row(row)
+        if role not in ("user", "assistant"):
+            continue
+        stamp = hook.parse_timestamp(row)
+        own = stamp.timestamp() if stamp is not None else None
+        prompt = (role == "user" and not row.get("isMeta") and not hook.is_tool_result(row)
+                  and not hook.is_task_notification_row(row))
+        if prompt and (after_boundary or is_compaction_summary(row)):
+            start = None if earliest is None or own is None else min(earliest, own)
+            if isinstance(row.get("uuid"), str) and row["uuid"]:
+                out[row["uuid"]] = start
+            after_boundary = False
+        if earliest is not None:
+            earliest = None if own is None else min(earliest, own)
+    return out
+
+
 def _wrap(hook: Any) -> None:
     """Module attributes the vendored code looks up at call time; the vendored file is unchanged."""
-    context: dict[str, Any] = {"watermark": None, "pending": None, "skipped": 0, "history_cut": {}}
+    context: dict[str, Any] = {"watermark": None, "pending": None, "skipped": 0, "history_cut": {},
+                               "summaries": {}, "cut": 0, "depth": 0}
     hook._forgebench = context
     real_emit_turn = hook.emit_turn
     real_save = hook.save_session_state
     real_build_history = hook.build_session_history
     real_turn_messages = hook.build_turn_history_messages
+    real_turn_observations = hook.emit_turn_observations
+    real_generation = hook.emit_generation_observation
 
     def before_consent(turn: Any) -> bool:
-        """The turn started before the watermark (or has no start time: never assumed after)."""
-        started = hook.parse_timestamp(turn.user_msg)
+        """The turn started before the watermark (or has no start time: never assumed after). A
+        turn that opens with a compaction summary started when the earliest row it summarises
+        did (``compaction_starts``)."""
+        row = turn.user_msg
+        uuid_ = row.get("uuid")
+        if uuid_ in context["summaries"]:
+            started = context["summaries"][uuid_]
+            return started is None or started < context["watermark"]
+        if is_compaction_summary(row):
+            return True  # a summary the scan could not place: never assumed after
+        started = hook.parse_timestamp(row)
         return started is None or started.timestamp() < context["watermark"]
 
     def emit_turn(langfuse, session_id, turn_num, turn, *args, progress=None, **kwargs):
@@ -630,13 +818,28 @@ def _wrap(hook: Any) -> None:
         if before_consent(turn):
             context["skipped"] += 1
             return dict(progress or {})  # consumed, never sent
-        cut = context["history_cut"].get(turn.user_msg.get("uuid"), 0)
-        first = len(langfuse.finished_spans)
+        context["cut"] = context["history_cut"].get(turn.user_msg.get("uuid"), 0)
         try:
             return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
         finally:
-            for span in langfuse.finished_spans[first:]:
-                span.forgebench_history_cut = cut  # counted in history_trimmed (prepare_span)
+            context["cut"] = 0
+
+    def emit_turn_observations(*args, **kwargs):
+        context["depth"] += 1  # 1: the turn's own steps; deeper: a subagent's or workflow agent's
+        try:
+            return real_turn_observations(*args, **kwargs)
+        finally:
+            context["depth"] -= 1
+
+    def emit_generation_observation(*args, **kwargs):
+        observation = real_generation(*args, **kwargs)
+        if context["depth"] == 1 and context["cut"]:
+            # counted in history_trimmed (prepare_span): only the turn's own generations carry
+            # the cut session history; a subagent's history comes from its own transcript
+            span = getattr(observation, "_otel_span", None)
+            if span is not None:
+                span.forgebench_history_cut = context["cut"]
+        return observation
 
     class ConsentHistory(hook.SessionHistory):
         """Upstream's session history without the messages of turns from before the watermark:
@@ -697,6 +900,8 @@ def _wrap(hook: Any) -> None:
             context["pending"].append((key, session_state))
 
     hook.emit_turn = emit_turn
+    hook.emit_turn_observations = emit_turn_observations
+    hook.emit_generation_observation = emit_generation_observation
     hook.build_session_history = build_session_history
     hook.EmissionCursor = EmissionCursor
     hook.save_session_state = save_session_state
@@ -723,12 +928,14 @@ def collect(hook: Any, session_id: str, transcript: Path, session_end: bool,
     context = hook._forgebench
     context["watermark"], context["pending"], context["skipped"] = not_before, [], 0
     context["history_cut"] = {}
+    context["summaries"] = {} if not_before is None else compaction_starts(hook, transcript)
     try:
         client = hook.Langfuse()
         hook.emit_new_turns_from_transcript(client, hook_config(hook), session_id, transcript,
                                             flush_deferred_agent_turns=session_end)
     finally:
         pending, context["pending"], context["watermark"] = context["pending"], None, None
+        context["summaries"] = {}
     if context["skipped"]:
         log(f"{context['skipped']} turn(s) from before consent skipped, not sent")
     spans = [prepare_span(otlp.encode_span(span), getattr(span, "forgebench_history_cut", 0))
@@ -1349,6 +1556,16 @@ def private_umask() -> Iterator[None]:
         os.umask(old)
 
 
+def close_session(payload: dict) -> None:
+    """Only this session may not send (its environment says off): its own watermark moves, so
+    its turns (which Claude Code may have exported itself) are never sent later, e.g. when it is
+    resumed with the hook on. Nothing is deleted. Nothing happens on a configuration that never
+    ran the trace hook."""
+    session_id = payload.get("session_id")
+    if isinstance(session_id, str) and session_id and traces_dir().exists():
+        bump_watermark(session_id)
+
+
 def run(payload: dict, target: tuple[str, str, str] | None = None, sleep=time.sleep) -> int:
     """The detached work for one hook firing. Returns the number of batches that left the
     outbox."""
@@ -1363,11 +1580,12 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
             if scope == MACHINE:
                 close_machine()
             elif scope == SESSION:
-                session_id = payload.get("session_id")
-                if isinstance(session_id, str) and session_id and traces_dir().exists():
-                    bump_watermark(session_id)
+                close_session(payload)
             return 0
     private_dir(traces_dir())
+    remove_legacy_layout()
+    note_profile()
+    sweep_profiles()
     switch_account(target[0], target[1])
     try:
         hook = load_hook()
@@ -1436,11 +1654,14 @@ def telemetry_on() -> bool:
 
 
 def cheap_state() -> str:
-    """ON (start the worker), SAVED_OFF (the saved settings say off: delete now) or anything else
-    (unreadable settings, off only in this process's environment: do nothing)."""
+    """ON (start the worker), SAVED_OFF (the saved settings say off: delete now), STALE_OFF (off
+    only in this process's environment: this session's watermark moves), FOREIGN (another
+    edition's exporter: nothing at all, decided first) or UNKNOWN (unreadable settings)."""
     settings = read_settings()
     if settings is None:
         return UNKNOWN
+    if foreign_exporter(settings):
+        return FOREIGN
     states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
     return SAVED_OFF if SAVED_OFF in states else STALE_OFF if STALE_OFF in states else ON
 
@@ -1481,12 +1702,20 @@ def worker_from_file(path: str) -> int:
 
 
 def hook_main() -> int:
+    with contextlib.suppress(Exception):
+        remove_legacy_layout()
     state = cheap_state()
     if state == SAVED_OFF:
         with contextlib.suppress(Exception), private_umask():
             close_machine()  # opt-out saved: stored batches and transcript state go now
+    elif state == STALE_OFF:
+        # off only in this session's environment (it started before the option was saved on,
+        # so Claude Code may export its traces itself): this session's watermark moves; the
+        # payload is read here, bounded, and nothing else is started
+        with contextlib.suppress(Exception), private_umask():
+            close_session(parse_payload(read_payload_windows() if is_windows() else launcher.read_payload()))
     if state != ON:
-        return 0  # off, off only for this session, or the settings unreadable: nothing read or started
+        return 0  # off, another edition's exporter, or the settings unreadable: nothing started
     if is_windows():
         try:
             with private_umask():

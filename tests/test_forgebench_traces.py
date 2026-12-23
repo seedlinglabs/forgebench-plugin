@@ -1433,3 +1433,285 @@ def test_missing_parents_are_created_private_whatever_the_umask(home):
         os.umask(old)
     for path in (traces.otel.state_dir(), traces.traces_dir().parent, traces.traces_dir(), traces.traces_dir() / "locks"):
         assert path.stat().st_mode & 0o777 == 0o700, path
+
+
+# --------------------------------------------------------------------------- review round 4: compaction (Opus H1)
+
+
+def _compaction(when: float, text: str, trigger: str = "auto", flagged: bool = True, reply: bool = True,
+                n: str = "c") -> list[dict]:
+    """What Claude Code writes when it compacts: a ``compact_boundary`` row, the summary as a user
+    row (``isCompactSummary``), and (auto-compaction mid-turn, or a resumed model) a reply."""
+    summary = {"type": "user", "timestamp": iso(when + 0.5), "sessionId": "session-simple", "uuid": f"summary-{n}",
+               "message": {"role": "user", "content": "Summary of the conversation so far: " + text}}
+    if flagged:
+        summary.update({"isCompactSummary": True, "isVisibleInTranscriptOnly": True})
+        summary["message"]["content"] = f"{traces.COMPACT_TEXT} that ran out of context. " + text
+    rows = [{"type": "system", "subtype": "compact_boundary", "timestamp": iso(when), "sessionId": "session-simple",
+             "uuid": f"boundary-{n}", "content": "Conversation compacted", "compactMetadata": {"trigger": trigger}},
+            summary]
+    if reply:
+        rows.append({"type": "assistant", "timestamp": iso(when + 1), "sessionId": "session-simple",
+                     "uuid": f"after-{n}", "requestId": f"req-{n}",
+                     "message": {"id": f"msg-{n}", "role": "assistant", "model": "claude-test",
+                                 "content": [{"type": "text", "text": "Continuing."}],
+                                 "usage": {"input_tokens": 1, "output_tokens": 1}}})
+    return rows
+
+
+def _append_rows(transcript: Path, rows: list[dict]) -> None:
+    with transcript.open("a", encoding="utf-8") as stream:
+        stream.write("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _on_off_on_with_secret(home, server, tmp_path) -> Path:
+    """Turn 1 sent, saved off, turn 2 "SECRET-WHILE-OFF" (Stop while closed), saved on again."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    _saved_transcript_option(home, False)
+    append_turn(transcript, 2, time.time() - 5)
+    transcript.write_text(transcript.read_text().replace("Prompt 2.", "SECRET-WHILE-OFF prompt"))
+    traces.run(payload(transcript), sleep=no_sleep)
+    time.sleep(0.02)
+    _saved_transcript_option(home, True)
+    time.sleep(0.02)
+    return transcript
+
+
+@pytest.mark.parametrize("trigger, flagged", [("auto", True), ("manual", True), ("auto", False)])
+def test_a_compaction_summary_of_content_from_while_off_is_never_sent(home, server, tmp_path, trigger, flagged):
+    """Opus H1 (N1c): after the re-enable, turn 3 is compacted mid-turn (auto), or /compact
+    runs and the model replies (manual), or an older build writes the summary without its flag:
+    the summary covers turn 2, from while off. It is not sent as a turn, and not in turn 4's
+    history; turns 3 and 4 are."""
+    transcript = _on_off_on_with_secret(home, server, tmp_path)
+    now = time.time()
+    append_turn(transcript, 3, now)
+    _append_rows(transcript, _compaction(now + 2, "the user shared SECRET-WHILE-OFF earlier", trigger, flagged))
+    traces.run(payload(transcript), sleep=no_sleep)
+    append_turn(transcript, 4, now + 5)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3.", "Prompt 4."]
+    assert "SECRET-WHILE-OFF" not in _all_bodies(server)
+
+
+def test_a_compaction_summary_of_a_resumed_pre_opt_in_session_is_never_sent(home, server, tmp_path):
+    """Opus H1 (N1b): a session from before opt-in, resumed in hook mode; auto-compaction later
+    summarises the whole pre-consent conversation and the model goes on."""
+    write_settings(home, server.url, consent=False)
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() - 600)
+    transcript.write_text(transcript.read_text().replace("Prompt 2.", "PRE-CONSENT-SECRET"))
+    traces.bump_watermark()  # session start: switched to the hook
+    time.sleep(0.02)
+    now = time.time()
+    append_turn(transcript, 3, now)
+    _append_rows(transcript, _compaction(now + 2, "earlier the user pasted PRE-CONSENT-SECRET"))
+    append_turn(transcript, 4, now + 5)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3.", "Prompt 4."]
+    assert "PRE-CONSENT-SECRET" not in _all_bodies(server)
+
+
+def test_a_compaction_summary_of_a_session_all_after_consent_is_sent(home, server, tmp_path):
+    """Not over-blocked: in a session that started after consent, the summary is upstream's turn."""
+    write_settings(home, server.url, consent=False)
+    traces.bump_watermark(now=time.time() - 3600)
+    transcript = tmp_path / "t.jsonl"
+    now = time.time()
+    append_turn(transcript, 1, now - 60)
+    _append_rows(transcript, _compaction(now - 30, "the user said hello"))
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server)[0] == "Prompt 1."
+    assert any(p.startswith(traces.COMPACT_TEXT) for p in sent_prompts(server))
+
+
+# --------------------------------------------------------------------------- review round 4: subagent marker (Sonnet L2)
+
+
+def test_history_trimmed_is_only_on_the_turns_own_generations(tmp_path):
+    """The consent cut applies to the turn's session history; a subagent's generations carry its
+    own transcript's history, never cut, so they get no marker."""
+    source = PARITY / "fixtures" / "upstream" / "nested_subagents"
+    shutil.copytree(source, tmp_path / "w")
+    transcript = tmp_path / "w" / "transcript.jsonl"
+    rows = transcript.read_text().splitlines()
+    earlier = [
+        {"type": "user", "timestamp": "2026-01-01T00:00:00.000Z", "sessionId": "session-nested", "uuid": "u-early",
+         "message": {"role": "user", "content": "Earlier prompt."}},
+        {"type": "assistant", "timestamp": "2026-01-01T00:00:01.000Z", "sessionId": "session-nested",
+         "uuid": "a-early", "requestId": "req-early",
+         "message": {"id": "msg-early", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Earlier reply."}], "usage": {"input_tokens": 1, "output_tokens": 1}}},
+    ]
+    transcript.write_text("\n".join(rows[:3] + [json.dumps(r) for r in earlier] + rows[3:]) + "\n")
+    hook = traces.load_hook({}, tmp_path / "state")
+    cutoff = time.mktime(time.strptime("2026-01-01T00:04:00", "%Y-%m-%dT%H:%M:%S")) - time.timezone
+    spans = []
+    for event in ("Stop", "SessionEnd"):
+        spans += traces.collect_spans(hook, "session-nested", transcript, event == "SessionEnd", cutoff)
+    marked = {s["name"]: {a["key"]: a["value"] for a in s["attributes"]}.get(traces.TRIMMED_ATTR) for s in spans
+              if s["name"].endswith("LLM Call")}
+    assert marked["LLM Call"] == {"intValue": "2"}
+    assert [s for s in spans if s["name"] == "Subagent LLM Call"]
+    assert all(traces.TRIMMED_ATTR not in {a["key"] for a in s["attributes"]}
+               for s in spans if s["name"] == "Subagent LLM Call")
+
+
+# --------------------------------------------------------------------------- review round 4: gate scopes (Opus M1, Sonnet M1)
+
+
+@posix_only
+def test_a_stale_off_session_moves_its_own_watermark_through_the_hook(home, server, tmp_path):
+    """Opus M1 (N3): the session started while off (Claude Code exports its traces itself); the
+    option is then saved on. Its Stops (through the real hook entry) move its watermark, so when
+    it is resumed with the hook on, the turns Claude Code already exported are not sent again."""
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": True}}})
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() - 1)
+    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
+                          env=_hook_env(home, "true", "false"), capture_output=True, timeout=20)
+    assert proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b""
+    assert traces._session_tag("session-simple") in json.loads(traces.consent_path().read_text()).get("sessions", {})
+    traces.run(payload(transcript), sleep=no_sleep)  # resumed in a session started with the hook on
+    assert server.requests == []
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3."]
+
+
+def test_a_non_owning_edition_saved_off_never_touches_the_owners_data(home, server, tmp_path, monkeypatch):
+    """Sonnet M1: prod owns the exporter and has Full-transcript traces saved on; the dev edition
+    (installed beside it) has them saved off. Dev's hook neither deletes prod's outbox nor moves
+    any watermark, in the cheap path and in the worker."""
+    transcript, before = _stashed_and_watermark(home, server, tmp_path)
+    write_settings(home, server.url, pluginConfigs={
+        "forgebench@forgebench": {"options": {"transcript_traces": True}},
+        "forgebench@forgebench-dev": {"options": {"transcript_traces": False}}})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "https://api.dev.forgebench.ai")
+    assert traces.cheap_state() == traces.FOREIGN
+    assert traces.gate() == (None, traces.FOREIGN)
+    assert traces.hook_main() == 0
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert traces.otel.main(["announce"]) == 0
+    consent = json.loads(traces.consent_path().read_text())
+    assert consent["not_before"] == before and not consent.get("sessions") and not consent.get("closed")
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert (traces.traces_dir() / "state").exists()
+
+
+# --------------------------------------------------------------------------- review round 4: consent times (Opus L1/L2/L3)
+
+
+def test_an_unrelated_settings_write_after_the_on_save_does_not_lose_the_next_turn(home, server, tmp_path):
+    """Opus L1 (N4): saved off (closed firing), saved on in /config, turn 3 starts (its
+    UserPromptSubmit records when traces were saved on), then /model writes the settings before
+    turn 3's Stop: turn 3 is still sent."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    _saved_transcript_option(home, False)
+    append_turn(transcript, 2, time.time() - 5)
+    traces.run(payload(transcript), sleep=no_sleep)  # closed
+    time.sleep(0.05)
+    _saved_transcript_option(home, True)  # /config on
+    time.sleep(0.05)
+    append_turn(transcript, 3, time.time())
+    assert traces.otel.main(["announce"]) == 0  # turn 3's UserPromptSubmit
+    time.sleep(0.05)
+    path = home / "claude" / "settings.json"
+    settings = json.loads(path.read_text())
+    settings["model"] = "opus"  # /model before turn 3's Stop
+    path.write_text(json.dumps(settings))
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+
+
+@pytest.mark.parametrize("prompt_seen", [True, False])
+def test_settings_restored_with_an_old_mtime_never_release_a_turn_started_while_off(home, server, tmp_path,
+                                                                                    prompt_seen):
+    """Opus L2 (N4b): turn 3 starts while off and is interrupted; the settings are then restored
+    (on) with their old mtime (cp -p, rsync -a): turn 3 is not sent; turn 4 is. Also when turn
+    3's prompt hook did not record it (the mtime, older than the closed check, is not used)."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    path = home / "claude" / "settings.json"
+    on_text, old = path.read_text(), path.stat().st_mtime
+    _saved_transcript_option(home, False)
+    append_turn(transcript, 2, time.time() - 5)
+    traces.run(payload(transcript), sleep=no_sleep)  # closed
+    time.sleep(0.02)
+    append_turn(transcript, 3, time.time())  # started while off, interrupted (no Stop)
+    if prompt_seen:
+        traces.note_turn_start()
+    time.sleep(0.02)
+    path.write_text(on_text)
+    os.utime(path, (old, old))
+    append_turn(transcript, 4, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 4."]
+
+
+def test_announce_never_waits_long_for_a_busy_consent_lock(home, server):
+    """Opus L3 (N5b): the prompt hook only tries the consent lock briefly; busy, it skips."""
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
+    with traces.file_lock(traces.traces_dir() / "locks" / "consent.lock", 1):
+        start = time.monotonic()
+        assert traces.otel.main(["announce"]) == 0
+        assert time.monotonic() - start < 2.0
+    assert not json.loads(traces.consent_path().read_text()).get("closed")
+
+
+# --------------------------------------------------------------------------- review round 4: folders (Opus L4/L5, Sonnet L3)
+
+
+def test_the_old_single_folder_layout_is_deleted_at_the_first_firing(home, server, tmp_path):
+    write_settings(home, server.url)
+    old = traces.traces_root()
+    for name in ("outbox/x", "state", "pending", "deferred-ends"):
+        (old / name).mkdir(parents=True, exist_ok=True)
+    (old / "state" / "langfuse_state.json").write_text('{"rows": "TRANSCRIPT-ROWS"}')
+    _saved_transcript_option(home, False)
+    traces.hook_main()  # saved off: the cheap path
+    assert not any((old / name).exists() for name in traces.PURGED)
+    (old / "state").mkdir()
+    _saved_transcript_option(home, True)
+    traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep)  # the worker too
+    assert not (old / "state").exists() and traces.traces_dir().exists()
+
+
+def test_folders_of_configurations_that_are_gone_are_aged_out(home, server, tmp_path):
+    write_settings(home, server.url)
+    root = traces.traces_root()
+    old = time.time() - traces.PROFILE_MAX_AGE - 60
+
+    def profile(tag: str, settings: Path | None, when: float) -> Path:
+        folder = root / tag
+        (folder / "outbox").mkdir(parents=True)
+        (folder / "outbox" / "1-a.json").write_text("{}")
+        if settings is not None:
+            (folder / traces.PROFILE_FILE).write_text(json.dumps({"settings": str(settings)}))
+        for path in [*folder.rglob("*"), folder]:
+            os.utime(path, (when, when))
+        return folder
+
+    gone = profile("a" * 16, tmp_path / "deleted" / "settings.json", old)
+    unknown = profile("b" * 16, None, old)
+    alive = profile("c" * 16, home / "claude" / "settings.json", old)
+    recent = profile("d" * 16, tmp_path / "deleted" / "settings.json", time.time())
+    traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep)
+    assert not gone.exists() and not unknown.exists() and alive.exists() and recent.exists()
+    record = json.loads((traces.traces_dir() / traces.PROFILE_FILE).read_text())
+    assert record == {"settings": traces.settings_key()}
+
+
+@posix_only
+def test_a_configuration_reached_through_a_symlink_is_one_profile(home, tmp_path):
+    real = tmp_path / "real-claude"
+    real.mkdir()
+    link = tmp_path / "link-claude"
+    link.symlink_to(real)
+    assert traces.profile_tag(real / "settings.json") == traces.profile_tag(link / "settings.json")
+    assert traces.profile_tag(real / "settings.json") == traces.profile_tag(real / "." / "settings.json")
