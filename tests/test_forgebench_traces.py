@@ -1261,3 +1261,122 @@ def test_without_a_watermark_the_history_is_upstreams(tmp_path):
     """Parity: no watermark, no cut and no marker."""
     spans = [s for f in run_scenario("tool_turn", tmp_path) for s in f]
     assert not [a for s in spans for a in s["attributes"] if a["key"] == traces.TRIMMED_ATTR]
+
+
+# --------------------------------------------------------------------------- re-review round 3: watermark
+
+
+def test_a_turn_interrupted_while_off_is_not_sent_after_config_on(home, server, tmp_path):
+    """Opus E2: saved off, turn 2 (its Stop finds the gate closed), turn 3 starts while off and is
+    interrupted (no Stop), saved on in /config, turn 4: turn 3 is never sent."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    _saved_transcript_option(home, False)
+    append_turn(transcript, 2, time.time() - 5)
+    traces.run(payload(transcript), sleep=no_sleep)
+    time.sleep(0.02)
+    append_turn(transcript, 3, time.time())  # interrupted with Esc: no Stop
+    time.sleep(0.02)
+    _saved_transcript_option(home, True)  # /config on: no command runs
+    append_turn(transcript, 4, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 4."]
+
+
+def test_a_turn_started_while_off_is_not_sent_when_config_on_comes_before_its_stop(home, server, tmp_path):
+    """Sonnet L2: saved off, turn 2 starts (UserPromptSubmit sees off), saved on before its Stop:
+    turn 2 is not sent; the next turn is."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    _saved_transcript_option(home, False)
+    append_turn(transcript, 2, time.time() - 1)
+    assert traces.otel.main(["announce"]) == 0  # UserPromptSubmit of turn 2
+    time.sleep(0.02)
+    _saved_transcript_option(home, True)
+    traces.run(payload(transcript), sleep=no_sleep)  # turn 2's Stop, gate open again
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+
+
+def test_announce_records_nothing_on_a_machine_that_never_ran_the_hook(home, server):
+    write_settings(home, server.url, consent=False,
+                   pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
+    assert traces.otel.main(["announce"]) == 0
+    assert not traces.traces_dir().exists()
+
+
+@pytest.mark.parametrize("record", ['{"not_before": "nan"}', '{"not_before": NaN}', '{"not_before": Infinity}',
+                                    '{"not_before": "garbage"}', '{"not_before": true}', "[1, 2]", "{broken"])
+def test_a_watermark_that_is_not_a_number_fails_closed_and_heals(home, server, tmp_path, record):
+    """Opus E7/E8: never "send everything"; the record is repaired to now, so later turns go."""
+    write_settings(home, server.url, consent=False)
+    traces.private_dir(traces.traces_dir())
+    traces.consent_path().write_text(record)
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() - 30)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == []
+    assert traces._finite(json.loads(traces.consent_path().read_text())["not_before"]) is not None
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3."]
+
+
+def test_a_watermark_far_in_the_future_is_reset(home, server, tmp_path):
+    """Opus E11: a closed firing while the clock was 5 h ahead must not hold every turn back."""
+    write_settings(home, server.url)
+    traces.bump_watermark(None, now=time.time() + 5 * 3600)
+    traces.bump_watermark("session-simple", now=time.time() + 5 * 3600)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)  # the fixture's old turn: still before now
+    append_turn(transcript, 2, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 2."]
+
+
+def test_first_firing_without_a_record_sends_a_turn_that_started_after_the_settings_were_saved(home, server, tmp_path):
+    """Sonnet L4: no consent.json (consent given in a way this machine did not see): the turn in
+    progress, which started after the settings were saved on, is sent; earlier ones are not."""
+    write_settings(home, server.url, consent=False)
+    saved = (home / "claude" / "settings.json").stat().st_mtime
+    os.utime(home / "claude" / "settings.json", (saved - 60, saved - 60))
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, saved - 120)  # before the settings were saved
+    append_turn(transcript, 3, saved - 30)  # after: the turn whose Stop this is
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3."]
+
+
+def test_a_skipped_turn_without_a_timestamp_is_never_sent(home, server, tmp_path):
+    """Nit: a turn whose prompt row has no timestamp cannot be shown to be after consent."""
+    write_settings(home, server.url, consent=False)
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() + 1)
+    rows = [json.loads(line) for line in transcript.read_text().splitlines()]
+    rows[-2]["timestamp"] = ""
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == []
+
+
+def test_a_key_change_while_on_sends_nothing_of_the_old_account_under_the_new_key(home, server, tmp_path):
+    """Opus L3: enable again as another account while hook mode stays on: a turn that finished
+    under account A is not sent with B's key; B's own later turns are."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    append_turn(transcript, 2, time.time() - 1)  # account A's turn; its Stop comes after the switch
+    path = home / "claude" / "settings.json"
+    path.write_text(path.read_text().replace("sk_good", "sk_other"))
+    marker = traces.traces_dir() / "state" / "account-a-rows.json"  # stands for A's held rows
+    marker.write_text("{}")
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert not marker.exists()  # the parser state of account A is gone
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+    assert server.requests[-1]["headers"]["authorization"] == "Bearer sk_other"
+    assert "Prompt 2." not in _all_bodies(server)

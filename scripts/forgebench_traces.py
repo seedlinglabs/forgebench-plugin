@@ -92,6 +92,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import shutil
 import ssl
@@ -145,6 +146,7 @@ RETRY_STATUSES = frozenset({301, 302, 303, 307, 308, 404, 405, 408, 425, 429})  
 THROTTLED = frozenset({429, 503})  # the server is busy: stop this drain, later batches would wait too
 MAX_ATTEMPTS = 8  # firings that got a retryable answer for one batch, then it is dropped
 ATTEMPT_BACKOFF = 60.0  # seconds, doubled per attempt, at most MAX_RETRY_AFTER
+CLOCK_SKEW = 300.0  # seconds a stored watermark may lie ahead of this clock before it is reset
 SESSION_LOCK_TIMEOUT = 60.0
 SESSION_END_LOCK_TIMEOUT = 300.0
 DEFERRED_LOCK_TIMEOUT = 2.0
@@ -360,50 +362,159 @@ def _session_tag(session_id: str) -> str:
 
 
 def _read_consent() -> dict:
+    """``consent.json``; ``{}`` when there is none. A record that cannot be read as an object
+    counts as a watermark that is not a number (now: fail closed)."""
     try:
         value = json.loads(consent_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {"not_before": "unreadable"}
+    return value if isinstance(value, dict) else {"not_before": "unreadable"}
+
+
+def _finite(value: Any) -> float | None:
+    """A finite number, else None (NaN, infinity, Booleans, text that is not a number)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _number(value: Any) -> float:
+    number = _finite(value)
+    return 0.0 if number is None else number
+
+
+def _mark(value: Any, now: float, missing: float) -> tuple[float, bool]:
+    """A stored watermark made safe: ``missing`` when absent, "now" when it is not a finite
+    number (fail closed: never "send everything"), and "now" when it lies more than CLOCK_SKEW
+    in the future (a clock that was ahead must not hold every turn back). Second value: whether
+    it had to be repaired."""
+    if value is None:
+        return missing, True
+    number = _finite(value)
+    if number is None or number > now + CLOCK_SKEW:
+        return now, True
+    return number, False
+
+
+def settings_saved_at(now: float) -> float:
+    """When the user settings were last written (where /config saves the options and enable the
+    exporter), at most ``now``; ``now`` when unknown. Consent recorded there is no older."""
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+        return min(otel.settings_path().stat().st_mtime, now)
+    except (OSError, ValueError, OverflowError):
+        return now
 
 
-def bump_watermark(session_id: str | None = None, now: float | None = None) -> float:
-    """Record that consent was missing at ``now`` (machine-wide, or for one session). Turns
-    that started earlier are never sent. Returns the new value."""
-    now = time.time() if now is None else now
+def _sessions(data: dict) -> dict:
+    return data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
+
+
+@contextlib.contextmanager
+def consent_record() -> Iterator[dict]:
+    """``consent.json`` under its lock; written back if the caller changed it."""
     private_dir(traces_dir())
     with file_lock(traces_dir() / "locks" / "consent.lock", 10.0):
         data = _read_consent()
+        before = json.dumps(data, sort_keys=True)
+        yield data
+        if json.dumps(data, sort_keys=True) != before:
+            otel.write_json(consent_path(), data)
+
+
+def bump_watermark(session_id: str | None = None, now: float | None = None, closed: bool = False) -> float:
+    """Record that consent was missing at ``now`` (machine-wide, or for one session). Turns
+    that started earlier are never sent. ``closed``: the gate was found closed for the machine;
+    the first open firing after it also moves the watermark to when the settings were saved on
+    (``watermark``). Returns the new value."""
+    now = time.time() if now is None else now
+    with consent_record() as data:
         if session_id is None:
-            data["not_before"] = value = max(_number(data.get("not_before")), now)
+            current, _ = _mark(data.get("not_before"), now, 0.0)
+            data["not_before"] = value = max(current, now)
+            if closed:
+                data["closed"] = True
         else:
-            sessions = data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
+            sessions = _sessions(data)
             tag = _session_tag(session_id)
-            sessions[tag] = value = max(_number(sessions.get(tag)), now)
+            current, _ = _mark(sessions.get(tag), now, 0.0)
+            sessions[tag] = value = max(current, now)
             data["sessions"] = {k: v for k, v in sessions.items() if _number(v) > now - LOCK_MAX_AGE}
-        otel.write_json(consent_path(), data)
     return value
 
 
+def mark_closed() -> None:
+    """A turn started while the saved settings say off (UserPromptSubmit): recorded, so it is not
+    sent if traces are saved on before its Stop, or if it never gets one (interrupted). Nothing
+    happens on a Claude configuration that never ran the trace hook."""
+    if not traces_dir().exists():
+        return
+    with consent_record() as data:
+        data["closed"] = True
+
+
+def note_turn_start() -> None:
+    """The UserPromptSubmit check: ``mark_closed`` when an option is saved off now."""
+    if not traces_dir().exists():
+        return
+    settings = read_settings()
+    if settings is None:
+        return
+    if SAVED_OFF in (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings)):
+        mark_closed()
+
+
 def watermark(session_id: str, now: float | None = None) -> float:
-    """Turns of ``session_id`` that started before this time are never sent. No record yet
-    (consent given in a way this machine did not see): from now on."""
-    data = _read_consent()
-    if "not_before" not in data:
-        return max(bump_watermark(None, now), watermark_of_session(data, session_id))
-    return max(_number(data.get("not_before")), watermark_of_session(data, session_id))
+    """Turns of ``session_id`` that started before this time are never sent (an open firing).
+
+    No record yet (consent given in a way this machine did not see): from when the settings were
+    last saved (consent is no older than that). After a firing or a prompt that found the gate
+    closed (``closed``): from when the settings were saved on again, so a turn that started while
+    off is not sent, even one interrupted without a Stop. A stored value that is not a number
+    counts as now; one far in the future is reset to now."""
+    now = time.time() if now is None else now
+    with consent_record() as data:
+        machine, repaired = _mark(data.get("not_before"), now, settings_saved_at(now))
+        if data.pop("closed", None):
+            machine, repaired = max(machine, settings_saved_at(now)), True
+        if repaired:
+            data["not_before"] = machine
+        sessions = _sessions(data)
+        tag = _session_tag(session_id)
+        session, repaired = _mark(sessions.get(tag), now, 0.0) if tag in sessions else (0.0, False)
+        if repaired:
+            sessions[tag] = session
+            data["sessions"] = sessions
+    return max(machine, session)
 
 
-def watermark_of_session(data: dict, session_id: str) -> float:
-    sessions = data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
-    return _number(sessions.get(_session_tag(session_id)))
+def switch_account(endpoint: str, key: str, now: float | None = None) -> bool:
+    """The reporting key (or endpoint) changed since the last open firing, e.g. ``enable`` again
+    as another account while hook mode stayed on: from now on only, and the parser state (it
+    holds the other account's transcript rows and held turns) is deleted, so nothing of one
+    account is sent under another's key. Stores only a non-reversible fingerprint. True if
+    switched."""
+    now = time.time() if now is None else now
+    fingerprint = key_fingerprint(endpoint, key)
+    with consent_record() as data:
+        previous = data.get("account")
+        if previous == fingerprint:
+            return False
+        data["account"] = fingerprint
+        if previous is None:
+            return False
+        current, _ = _mark(data.get("not_before"), now, 0.0)
+        data["not_before"] = max(current, now)
+        data.pop("sessions", None)
+    for name in ("state", "deferred-ends"):
+        shutil.rmtree(traces_dir() / name, ignore_errors=True)
+    log("reporting key changed: earlier turns are not sent, transcript state deleted")
+    return True
 
 
 def purge() -> bool:
@@ -423,7 +534,7 @@ def close_machine(now: float | None = None) -> None:
     is created) on a machine that never ran the trace hook."""
     if not traces_dir().exists():
         return
-    bump_watermark(None, now)
+    bump_watermark(None, now, closed=True)
     if purge():
         log("trace capture is off: stored batches and transcript state deleted")
 
@@ -1196,6 +1307,7 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
                     bump_watermark(session_id)
             return 0
     private_dir(traces_dir())
+    switch_account(target[0], target[1])
     hook = load_hook()
     context = hook.get_session_id_and_transcript_path(payload)
     if context is not None:

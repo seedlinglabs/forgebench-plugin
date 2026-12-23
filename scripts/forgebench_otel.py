@@ -1496,7 +1496,14 @@ def cmd_wait_sign_in(args) -> int:
 
 def cmd_announce(args) -> int:
     """UserPromptSubmit hook: a sign-in outcome nobody has been told yet (one started by
-    `/forgebench:telemetry on`, or a session that ended first), shown once. No network."""
+    `/forgebench:telemetry on`, or a session that ended first), shown once. No network. Also
+    records a turn that starts while Full-transcript traces are saved off (the trace hook then
+    never sends it, even if they are saved on before its Stop)."""
+    try:
+        import forgebench_traces  # same directory; imported late (it imports this module)
+        forgebench_traces.note_turn_start()  # a turn starting while traces are saved off
+    except Exception:  # noqa: BLE001 - a hook must never break the session
+        pass
     try:
         message = take_result()
     except Exception:  # noqa: BLE001 - a hook must never break the session
