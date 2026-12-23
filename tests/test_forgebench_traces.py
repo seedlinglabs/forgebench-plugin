@@ -1663,7 +1663,8 @@ def test_announce_never_waits_long_for_a_busy_consent_lock(home, server):
         start = time.monotonic()
         assert traces.otel.main(["announce"]) == 0
         assert time.monotonic() - start < 2.0
-    assert not json.loads(traces.consent_path().read_text()).get("closed")
+    assert not json.loads(traces.consent_path().read_text()).get("closed")  # not under the lock...
+    assert list(traces.marks_dir().glob("*.json"))  # ...but beside it, merged by the next holder
 
 
 # --------------------------------------------------------------------------- review round 4: folders (Opus L4/L5, Sonnet L3)
@@ -1751,3 +1752,103 @@ def test_the_owning_edition_reads_only_its_own_saved_options(home, server, tmp_p
         f"forgebench@{owner}": {"options": {"transcript_traces": False}},
         f"forgebench@{other}": {"options": {"transcript_traces": True}}})
     assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
+
+
+# --------------------------------------------------------------------------- review round 5: locks and clock (Opus L1/L2/L3)
+
+
+def _consent_lock():
+    return traces.file_lock(traces.traces_dir() / "locks" / "consent.lock", 1)
+
+
+def test_a_prompt_typed_while_off_is_recorded_even_when_the_consent_lock_is_busy(home, server, tmp_path):
+    """Opus L1 (R5): saved off, a prompt typed while the consent lock is held: the closed moment
+    is written beside the lock and merged later, so the turn is not sent when traces are saved
+    on again before its Stop."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)  # open firing: nothing closed
+    _saved_transcript_option(home, False)  # /config off (no hook ran)
+    start = time.time()
+    with _consent_lock():
+        traces.note_turn_start()  # the prompt typed while off: lock busy
+    append_turn(transcript, 2, start)
+    transcript.write_text(transcript.read_text().replace("Prompt 2.", "SECRET-WHILE-OFF"))
+    time.sleep(0.02)
+    _saved_transcript_option(home, True)  # /config on before the Stop
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello."]
+    assert "SECRET-WHILE-OFF" not in _all_bodies(server)
+    assert not list(traces.marks_dir().glob("*.json"))  # merged and removed
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+
+
+@posix_only
+@pytest.mark.parametrize("which", ["saved-off", "stale-off"])
+def test_the_stop_hook_never_waits_long_for_a_busy_consent_lock(home, server, tmp_path, which):
+    """Opus L2 (R13): with the consent lock held, the Stop hook's cheap path (saved off: close
+    and delete; stale off: this session's watermark) returns well within its 10 s timeout, and
+    the moment it recorded is merged by the next holder of the lock."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    if which == "saved-off":
+        _saved_transcript_option(home, False)
+    env = _hook_env(home, "true", "false" if which == "stale-off" else "true")
+    with _consent_lock():
+        start = time.monotonic()
+        proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
+                              env=env, capture_output=True, timeout=20)
+        took = time.monotonic() - start
+    assert proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b""
+    assert took < 3.0, took
+    with traces.consent_record() as data:  # the next holder merges the side record
+        pass
+    if which == "saved-off":
+        assert data.get("closed") is True and not (traces.traces_dir() / "state").exists()
+    else:
+        assert traces._session_tag("session-simple") in data.get("sessions", {})
+
+
+def test_a_closed_moment_ahead_of_the_clock_counts_as_now(home, server, tmp_path):
+    """Opus L3 (R6): a prompt typed while off with the clock 3 h ahead; the clock is corrected
+    and traces saved on: consent dates from now (not now + 5 minutes), so the next turn is sent."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    _saved_transcript_option(home, False)
+    traces.note_turn_start(now=time.time() + 3 * 3600)  # clock 3 h ahead
+    _saved_transcript_option(home, True)
+    traces.note_turn_start()  # the first open prompt
+    assert json.loads(traces.consent_path().read_text())["not_before"] <= time.time()
+    append_turn(transcript, 2, time.time() + 0.01)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 2."]
+
+
+def test_a_watermark_slightly_ahead_of_the_clock_counts_as_now(home, server, tmp_path):
+    """A watermark 2 minutes ahead (written while the clock ran ahead) counts as now: it holds
+    back no turn that starts after it is first read."""
+    write_settings(home, server.url)
+    traces.bump_watermark(None, now=time.time() + 120)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)  # read: now
+    assert json.loads(traces.consent_path().read_text())["not_before"] <= time.time()
+    append_turn(transcript, 2, time.time() + 0.01)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 2."]
+
+
+def test_a_side_record_never_lowers_a_later_closed_moment(home):
+    """A busy moment merged after a later closed check keeps the later ``closed_at``: an
+    earlier one would let an unrelated settings write between the two release turns."""
+    traces.private_dir(traces.traces_dir())
+    now = time.time()
+    traces.otel.write_json(traces.consent_path(), {"not_before": now - 100, "closed": True, "closed_at": now - 10})
+    traces.write_mark(now - 50, None, closed=True)
+    with traces.consent_record() as data:
+        pass
+    assert data["closed_at"] == now - 10 and data["closed"] is True and data["not_before"] == now - 50
+    assert not list(traces.marks_dir().glob("*.json"))

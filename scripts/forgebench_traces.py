@@ -29,14 +29,15 @@ to this hook (enable, ``traces on``, session start), at every firing that finds 
 (machine-wide, or for one session when only that session's environment says no, also on the hook's cheap path),
 and when the reporting key changes (the parser state is then deleted too). A firing that finds the
 gate closed for the machine, and a prompt typed while it is (UserPromptSubmit, through
-``forgebench_otel.py announce``, a lock tried for PROMPT_LOCK_TIMEOUT only), set ``closed`` and
-``closed_at``; the first open check after that (the next prompt or firing) moves the watermark to
+``forgebench_otel.py announce``), set ``closed`` and ``closed_at``. Every synchronous hook path
+tries the consent lock for PROMPT_LOCK_TIMEOUT only; when it is busy, the moment is written
+beside it (``consent-marks/``) and merged by the next holder, so it is never lost or waited for; the first open check after that (the next prompt or firing) moves the watermark to
 the later of ``closed_at`` and the /config save that turned it on (the settings file's mtime when
 later than ``closed_at``, else that moment), once, so a turn that started while off is never sent,
 even one interrupted without a Stop, and a later unrelated settings write moves nothing. No record yet
 (consent given in a way this machine did not see): from when the settings file was last saved.
-A stored value that is not a finite number counts as now (fail closed); one more than CLOCK_SKEW
-ahead of the clock is reset to now. Turns that started earlier (the backlog of a running or
+A stored value that is not a finite number counts as now (fail closed); a watermark or
+``closed_at`` ahead of the clock counts as now. Turns that started earlier (the backlog of a running or
 resumed session, turns from while it was off, turns Claude Code already exported) are skipped
 while the transcript position still advances, so they are never sent later either; a turn whose
 prompt has no timestamp is skipped too. A compaction summary counts as starting when the
@@ -182,7 +183,6 @@ THROTTLED = frozenset({429, 503})  # the server is busy: stop this drain, later 
 MAX_ATTEMPTS = 8  # retryable answers for one batch while others were sent, then it is dropped
 ATTEMPT_BACKOFF = 60.0  # seconds, doubled per failure, at most MAX_RETRY_AFTER
 PROBE_FAILURES = 2  # retryable answers in a row with nothing sent: the server is down, stop
-CLOCK_SKEW = 300.0  # seconds a stored watermark may lie ahead of this clock before it is reset
 SESSION_LOCK_TIMEOUT = 60.0
 SESSION_END_LOCK_TIMEOUT = 300.0
 DEFERRED_LOCK_TIMEOUT = 2.0
@@ -199,8 +199,12 @@ OPEN, SESSION, MACHINE, FOREIGN, UNKNOWN = "open", "session", "machine", "foreig
 PURGED = ("outbox", "state", "pending", "deferred-ends")  # what opt-out deletes
 PROFILE_FILE = "profile.json"
 PROFILE_MAX_AGE = 30 * 24 * 3600  # a configuration whose settings file is gone: its folder goes
-CONSENT_LOCK_TIMEOUT = 10.0
-PROMPT_LOCK_TIMEOUT = 0.5  # UserPromptSubmit: skip rather than hold the prompt
+CONSENT_LOCK_TIMEOUT = 10.0  # the detached worker only
+# Every synchronous hook path (UserPromptSubmit, the Stop/SessionEnd cheap path, the settings
+# hook): the consent lock is tried this long only. Busy, a closed moment or a watermark move is
+# written beside it (``consent-marks/``) and merged by the next holder: never lost, never waited for.
+PROMPT_LOCK_TIMEOUT = 0.5
+MARKS = "consent-marks"
 
 _log: logging.Logger | None = None
 
@@ -522,13 +526,12 @@ def _number(value: Any) -> float:
 
 def _mark(value: Any, now: float, missing: float) -> tuple[float, bool]:
     """A stored watermark made safe: ``missing`` when absent, "now" when it is not a finite
-    number (fail closed: never "send everything"), and "now" when it lies more than CLOCK_SKEW
-    in the future (a clock that was ahead must not hold every turn back). Second value: whether
-    it had to be repaired."""
+    number (fail closed: never "send everything"), and "now" when it lies in the future (a clock
+    that was ahead must not hold turns back). Second value: whether it had to be repaired."""
     if value is None:
         return missing, True
     number = _finite(value)
-    if number is None or number > now + CLOCK_SKEW:
+    if number is None or number > now:
         return now, True
     return number, False
 
@@ -546,24 +549,79 @@ def _sessions(data: dict) -> dict:
     return data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
 
 
+def marks_dir() -> Path:
+    return traces_dir() / MARKS
+
+
+def write_mark(at: float, session_tag: str | None = None, closed: bool = False) -> None:
+    """The consent lock was busy on a synchronous hook path: the moment (a watermark move, and
+    whether the gate was found closed) is written as its own file, atomically and without the
+    lock, and merged into ``consent.json`` by the next holder of the lock (``consent_record``)."""
+    directory = private_dir(marks_dir())
+    fd, tmp = tempfile.mkstemp(prefix=".mark-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"at": at, "session": session_tag, "closed": bool(closed)}, stream)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, directory / f"{time.time_ns():020d}-{uuid.uuid4().hex[:8]}.json")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    log("consent lock busy: the moment was recorded beside it, merged later")
+
+
+def _merge_marks(data: dict, now: float) -> list[Path]:
+    """Apply the side records (``write_mark``) to ``data``; returns their files (removed once
+    ``data`` is saved). A time in the future counts as now; one that cannot be read, or a file
+    that cannot be parsed, counts as a closed check now (fail closed)."""
+    try:
+        paths = sorted(marks_dir().glob("*.json"))
+    except OSError:
+        return []
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        if not isinstance(record, dict):
+            record = {"closed": True}
+        at = _finite(record.get("at"))
+        at = now if at is None or at > now else at
+        session = record.get("session")
+        _apply_bump(data, at, session if isinstance(session, str) and session else None,
+                    bool(record.get("closed")), merge=True)
+    return paths
+
+
 @contextlib.contextmanager
 def consent_record(timeout: float = CONSENT_LOCK_TIMEOUT) -> Iterator[dict]:
-    """``consent.json`` under its lock; written back if the caller changed it. TimeoutError when
-    the lock is not acquired within ``timeout`` seconds."""
+    """``consent.json`` under its lock, with the side records of busy moments merged in
+    (``write_mark``); written back if anything changed. TimeoutError when the lock is not
+    acquired within ``timeout`` seconds."""
     private_dir(traces_dir())
     with file_lock(traces_dir() / "locks" / "consent.lock", timeout):
         data = _read_consent()
         before = json.dumps(data, sort_keys=True)
+        merged = _merge_marks(data, time.time())
         yield data
         if json.dumps(data, sort_keys=True) != before:
             otel.write_json(consent_path(), data)
+        for path in merged:
+            with contextlib.suppress(OSError):
+                path.unlink()
 
 
-def _set_closed(data: dict, now: float) -> None:
-    """The gate was found closed for the machine at ``now`` (kept: the latest such moment)."""
+def _set_closed(data: dict, now: float, merge: bool = False) -> None:
+    """The gate was found closed for the machine at ``now`` (kept: the latest such moment; a
+    stored one later than ``now``, from a clock that was ahead, gives way to ``now``). ``merge``:
+    a side record from earlier (``write_mark``), which never lowers a later stored moment."""
     data["closed"] = True
     previous = _finite(data.get("closed_at"))
-    data["closed_at"] = now if previous is None or previous > now else max(previous, now)
+    if merge:
+        data["closed_at"] = now if previous is None else max(previous, now)
+    else:
+        data["closed_at"] = now if previous is None or previous > now else max(previous, now)
 
 
 def _reopen(data: dict, now: float) -> float:
@@ -575,31 +633,41 @@ def _reopen(data: dict, now: float) -> float:
     settings (``/model``, a permission rule) never move it. Clears the flag."""
     data.pop("closed", None)
     closed_at = _finite(data.pop("closed_at", None))
-    closed_at = 0.0 if closed_at is None else min(closed_at, now + CLOCK_SKEW)
+    closed_at = 0.0 if closed_at is None else min(closed_at, now)  # a clock that was ahead: now
     saved = settings_saved_at(now)
     on_at = saved if saved > closed_at else now
     return max(closed_at, on_at)
 
 
-def bump_watermark(session_id: str | None = None, now: float | None = None, closed: bool = False) -> float:
+def _apply_bump(data: dict, now: float, session_tag: str | None, closed: bool, merge: bool = False) -> float:
+    if session_tag is None:
+        current, _ = _mark(data.get("not_before"), now, 0.0)
+        data["not_before"] = value = max(current, now)
+        if closed:
+            _set_closed(data, now, merge)
+    else:
+        sessions = _sessions(data)
+        current, _ = _mark(sessions.get(session_tag), now, 0.0)
+        sessions[session_tag] = value = max(current, now)
+        data["sessions"] = {k: v for k, v in sessions.items() if _number(v) > time.time() - LOCK_MAX_AGE}
+    return value
+
+
+def bump_watermark(session_id: str | None = None, now: float | None = None, closed: bool = False,
+                   timeout: float = PROMPT_LOCK_TIMEOUT) -> float:
     """Record that consent was missing at ``now`` (machine-wide, or for one session). Turns
     that started earlier are never sent. ``closed``: the gate was found closed for the machine;
     the first open check after it moves the watermark to when the settings were saved on
-    (``_reopen``). Returns the new value."""
+    (``_reopen``). Returns the new value. Runs on synchronous hook paths: the lock is tried for
+    ``timeout`` only; busy, the moment is written beside it (``write_mark``), never dropped."""
     now = time.time() if now is None else now
-    with consent_record() as data:
-        if session_id is None:
-            current, _ = _mark(data.get("not_before"), now, 0.0)
-            data["not_before"] = value = max(current, now)
-            if closed:
-                _set_closed(data, now)
-        else:
-            sessions = _sessions(data)
-            tag = _session_tag(session_id)
-            current, _ = _mark(sessions.get(tag), now, 0.0)
-            sessions[tag] = value = max(current, now)
-            data["sessions"] = {k: v for k, v in sessions.items() if _number(v) > now - LOCK_MAX_AGE}
-    return value
+    tag = None if session_id is None else _session_tag(session_id)
+    try:
+        with consent_record(timeout) as data:
+            return _apply_bump(data, now, tag, closed)
+    except TimeoutError:
+        write_mark(now, tag, closed)
+        return now
 
 
 def note_turn_start(now: float | None = None) -> None:
@@ -609,7 +677,8 @@ def note_turn_start(now: float | None = None) -> None:
     if traces are saved on before its Stop, or if it never gets one (interrupted). Gate open
     again after a closed check: consent is dated now, from the settings' save (``_reopen``),
     before a later unrelated settings write can move the file's mtime. The consent lock is only
-    tried briefly: a busy lock skips the check rather than hold the prompt."""
+    tried briefly (PROMPT_LOCK_TIMEOUT): busy, a closed check is written beside it (``write_mark``,
+    merged by the next holder: never lost), and the reopen is left to the next check."""
     if not traces_dir().exists():
         return
     settings = read_settings()
@@ -627,7 +696,8 @@ def note_turn_start(now: float | None = None) -> None:
                 machine, _ = _mark(data.get("not_before"), now, 0.0)
                 data["not_before"] = max(machine, _reopen(data, now))
     except TimeoutError:
-        return
+        if scope == MACHINE:
+            write_mark(now, None, closed=True)
 
 
 def watermark(session_id: str, now: float | None = None) -> float:
