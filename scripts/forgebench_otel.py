@@ -52,7 +52,7 @@ import urllib.request
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
+from pathlib import Path, PurePath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forgebench_otel_headers as rules  # noqa: E402  (which address gets what)
@@ -376,14 +376,20 @@ def plugin_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def install_marketplace(root: Path | None = None) -> str | None:
+def install_marketplace(root: PurePath | None = None) -> str | None:
     """The marketplace this copy was installed from: Claude Code installs a plugin in
     ``<config>/plugins/cache/<marketplace>/<plugin>/<version>/`` and keys its ``pluginConfigs``
-    entry by that marketplace. None when this copy is not in such a folder (``--plugin-dir``, a
-    checkout)."""
-    parts = (plugin_root() if root is None else root).parts
-    if len(parts) >= 6 and parts[-5] == "plugins" and parts[-4] == "cache" and parts[-2] == "forgebench" and parts[-3]:
-        return parts[-3]
+    entry by that marketplace. Without ``root``: this file's path as it was run first (symlinks
+    kept, so a version folder that is a symlink still names its marketplace), then
+    ``plugin_root()`` (symlinks resolved). None when neither is such a folder: ``--plugin-dir``,
+    a checkout, a version folder symlinked from elsewhere and run through its target, or an
+    organisation-synced copy (``plugins/synced/<bucket>/...``); the caller then uses
+    ``defaults.json``."""
+    roots = (root,) if root is not None else (Path(os.path.abspath(__file__)).parent.parent, plugin_root())
+    for candidate in roots:
+        parts = candidate.parts
+        if len(parts) >= 6 and parts[-5] == "plugins" and parts[-4] == "cache" and parts[-2] == "forgebench" and parts[-3]:
+            return parts[-3]
     return None
 
 

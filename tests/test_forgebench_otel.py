@@ -1722,3 +1722,42 @@ def test_session_start_never_rewrites_trace_mode_under_managed_settings(home, da
 def test_a_trace_exporter_list_with_otlp_is_native(value):
     env = {"OTEL_TRACES_EXPORTER": value, otel.TRACE_BETA_KEY: "1"}
     assert otel.has_native_traces(env) and otel.traces_on(env) and not otel.hook_traces(env)
+
+
+# --------------------------------------------------------------------------- install folder (review 6, Sonnet L2)
+
+
+@pytest.mark.parametrize("path, expected", [
+    ("/Users/dev/.claude/plugins/cache/acme-tools/forgebench/1.4.0", "acme-tools"),
+    ("/home/dev/.config/claude/plugins/cache/forgebench/forgebench/0.9.1", "forgebench"),
+    ("/Users/dev/src/forgebench-plugin", None),
+    ("/Users/dev/.claude/plugins/synced/bucket/forgebench/1.4.0", None),
+])
+def test_install_marketplace_on_posix_paths(path, expected):
+    from pathlib import PurePosixPath
+    assert otel.install_marketplace(PurePosixPath(path)) == expected
+
+
+@pytest.mark.parametrize("path, expected", [
+    (r"C:\Users\dev\.claude\plugins\cache\acme-tools\forgebench\1.4.0", "acme-tools"),
+    (r"C:\Users\dev\.claude\plugins\cache\forgebench-dev\forgebench\0.9.1", "forgebench-dev"),
+    (r"C:\Users\dev\src\forgebench-plugin", None),
+])
+def test_install_marketplace_on_windows_paths(path, expected):
+    from pathlib import PureWindowsPath
+    assert otel.install_marketplace(PureWindowsPath(path)) == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks")
+def test_a_symlinked_version_folder_still_names_its_marketplace(tmp_path, monkeypatch):
+    """Sonnet L2: the version folder is a symlink to a checkout: the path the script was run
+    from (symlinks kept) names the marketplace; the resolved path would not."""
+    checkout = tmp_path / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    (checkout / "scripts" / "forgebench_otel.py").write_text("")
+    version = tmp_path / ".claude" / "plugins" / "cache" / "acme-tools" / "forgebench" / "1.4.0"
+    version.parent.mkdir(parents=True)
+    version.symlink_to(checkout, target_is_directory=True)
+    monkeypatch.setattr(otel, "__file__", str(version / "scripts" / "forgebench_otel.py"))
+    assert otel.plugin_root() == checkout.resolve()
+    assert otel.install_marketplace() == "acme-tools"
