@@ -2110,3 +2110,16 @@ def test_lock_files_are_private_whoever_creates_them(tmp_path):
     finally:
         os.umask(old)
     assert (tmp_path / "locks" / "consent.lock").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_firing_that_starts_no_worker_starts_nothing_at_all(home, server, monkeypatch):
+    """Opus N2: the clean-up of a layout that never shipped is gone: an off firing (Windows)
+    starts no process, whatever folders are left under ``claude-traces/``."""
+    write_settings(home, server.url)
+    (traces.traces_root() / "state").mkdir(parents=True)
+    _saved_transcript_option(home, False)
+    started = []
+    monkeypatch.setattr(traces, "is_windows", lambda: True)
+    monkeypatch.setattr(traces.subprocess, "Popen", lambda *a, **kw: started.append(a))
+    assert traces.hook_main() == 0 and traces.main(["cleanup"]) == 0
+    assert started == [] and (traces.traces_root() / "state").exists()
