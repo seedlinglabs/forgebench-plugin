@@ -316,15 +316,20 @@ def apply_env(env: dict, url: str, key: str, email: str | None, device: str, tra
     return out
 
 
+def trace_exporters(env: dict) -> set[str]:
+    """``OTEL_TRACES_EXPORTER`` is a comma-separated list (e.g. ``console,otlp``)."""
+    return {p.strip().lower() for p in str(env.get("OTEL_TRACES_EXPORTER") or "").split(",") if p.strip()}
+
+
 def has_native_traces(env: dict) -> bool:
     """Claude Code's own trace export is (partly) on in ``env``."""
-    return any(k in env for k in NATIVE_TRACE_KEYS) or env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    return any(k in env for k in NATIVE_TRACE_KEYS) or "otlp" in trace_exporters(env)
 
 
 def traces_on(env: dict) -> bool:
     """Trace capture is on, either way: Claude Code's own trace export, or the plugin's hook
     (prompt content on with Claude Code's trace export off; the plugin writes both together)."""
-    native = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    native = env.get(TRACE_BETA_KEY) == "1" and "otlp" in trace_exporters(env)
     return native or env.get("OTEL_LOG_USER_PROMPTS") == "1"
 
 
@@ -371,6 +376,21 @@ def transcript_traces(settings: dict) -> bool:
     if not launcher.is_unset(value):
         return launcher.unquote(value).lower() in launcher.SYNC_ON
     return saved is True
+
+
+def trace_hook_switched(before: dict, after: dict) -> None:
+    """Traces go through the plugin's hook from now on (``after``) and did not before: only
+    turns that start from now on may be sent. When the hook stops (``after`` not hook mode,
+    ``before`` was), its stored batches and transcript state are deleted. Best effort: the hook
+    itself also falls back to "from now on" and deletes on its next firing."""
+    try:
+        import forgebench_traces as hook  # same directory; imported late (it imports this module)
+        if hook_traces(after) and not hook_traces(before):
+            hook.bump_watermark()
+        elif hook_traces(before) and not hook_traces(after):
+            hook.close_machine()
+    except Exception:  # noqa: BLE001 - never fails the command that changed the settings
+        pass
 
 
 def remove_env(env: dict) -> dict:
@@ -1126,6 +1146,7 @@ def cmd_enable(args) -> int:
                                              transcript)
             write_json(path, with_saved_url(new_settings, args.url and url))
             record(new_settings["env"])
+            trace_hook_switched(env_of(settings), new_settings["env"])
     except StayedOff:
         ack(url, key, revision, mode, device, "error")
         if revision and previous != mode:  # the off landed after the capture-policy change: undo it
@@ -1174,6 +1195,7 @@ def cmd_traces(args) -> int:
                                      our_helper(settings), transcript)
     write_json(path, new_settings)
     record(new_settings["env"])
+    trace_hook_switched(env, new_settings["env"])
     print("Traces " + ("on" if on else "off: usage reporting continues") + ". Restart Claude Code to apply.")
     return 0
 
@@ -1204,6 +1226,7 @@ def cmd_disable(args) -> int:
     if not lost:  # the default directory's record may be another setup's
         record(None)
         status_file().unlink(missing_ok=True)
+    trace_hook_switched(env, new_settings.get("env") or {})  # opt-out: the hook's stored data goes
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
             current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
@@ -1603,9 +1626,12 @@ def reconcile_trace_mode(path: Path, transcript: bool) -> bool:
             return False
         if has_native_traces(env) != transcript:
             return False  # already in the mode asked for
+        if managed_telemetry():
+            return False  # the organisation's managed settings own telemetry: never rewritten
         new_env = with_trace_mode(env, transcript)
         write_json(path, {**settings, "env": new_env})
         record(new_env)
+        trace_hook_switched(env, new_env)
     return True
 
 

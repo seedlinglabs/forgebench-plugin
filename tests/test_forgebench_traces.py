@@ -9,6 +9,7 @@ hook returning at once and detaching (POSIX, as a subprocess) and the Windows br
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -90,15 +91,26 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "true")
     for name in traces.NATIVE_PROCESS_KEYS:  # this test process is not a Claude Code session
         monkeypatch.delenv(name, raising=False)
+    # A session started with the hook's settings: prompt logging on, the settings' endpoint
+    # (write_settings sets the endpoint; monkeypatch restores both afterwards).
+    monkeypatch.setenv("OTEL_LOG_USER_PROMPTS", "1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "unset")
     traces._log = None
     return tmp_path
 
 
-def write_settings(home: Path, url: str, traces_on: bool = True, transcript: bool = True, **extra) -> dict:
+def write_settings(home: Path, url: str, traces_on: bool = True, transcript: bool = True, consent: bool = True,
+                   **extra) -> dict:
+    """Claude Code settings with the plugin's exporter; this session's env to match, and (with
+    ``consent``) a consent watermark at the epoch, so the fixtures' turns count as after consent."""
     env = traces.otel.apply_env({}, url, "sk_good", "dev@example.com", "dev-1", traces_on, transcript)
     value = {"env": env, **extra}
     (home / "claude").mkdir(parents=True, exist_ok=True)
     (home / "claude" / "settings.json").write_text(json.dumps(value))
+    os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = env["OTEL_EXPORTER_OTLP_ENDPOINT"]
+    if consent and not traces.consent_path().exists():
+        traces.private_dir(traces.traces_dir())
+        traces.otel.write_json(traces.consent_path(), {"not_before": 0})
     return value
 
 
@@ -212,38 +224,41 @@ def test_batches_split_by_span_count_and_size(monkeypatch, tmp_path):
 
 def test_post_200_and_headers(server):
     outcome = traces.post(server.endpoint, "sk_good", "dev-1", b'{"resourceSpans":[]}')
-    assert outcome == ("sent", "")
+    assert outcome[:2] == ("sent", "")
     req = server.requests[0]
     assert req["path"] == OTLP + "/v1/traces"
     assert req["headers"]["authorization"] == "Bearer sk_good"
     assert req["headers"]["x-forgebench-device-id"] == "dev-1"
     assert req["headers"]["content-type"] == "application/json"
+    assert req["headers"]["x-forgebench-source"] == "claude-code-hook"  # the receiver's hook cap while reading
 
 
 def test_post_200_with_rejected_spans_is_reported_not_retried(server):
     server.script = [(200, {"partialSuccess": {"rejectedSpans": "3", "errorMessage": "span id conflict"}})]
-    assert traces.post(server.endpoint, "k", "d", b"{}") == ("sent", "3 span(s) rejected: span id conflict")
+    assert traces.post(server.endpoint, "k", "d", b"{}")[:2] == ("sent", "3 span(s) rejected")
 
 
 @pytest.mark.parametrize("status, outcome", [(401, "hold"), (400, "drop"), (422, "drop"), (403, "drop"), (409, "drop"), (413, "drop"),
-                                             (429, "retry"), (500, "retry"), (503, "retry")])
+                                             (429, "retry"), (500, "retry"), (503, "retry"),
+                                             (404, "retry"), (405, "retry"), (408, "retry"), (425, "retry")])
 def test_post_errors(server, status, outcome):
+    """404/405/408/425 are retried (bounded): the plugin may ship before the server has the route."""
     server.script = [(status, {"detail": "nope"})]
-    got, detail = traces.post(server.endpoint, "k", "d", b"{}")
-    assert got == outcome and detail.startswith(f"HTTP {status}")
+    got, detail = traces.post(server.endpoint, "k", "d", b"{}")[:2]
+    assert got == outcome and detail == f"HTTP {status}"  # status only: no server text in the log
 
 
-def test_post_timeout_and_unreachable_are_retried(server, monkeypatch):
+def test_post_timeout_and_unreachable_are_offline(server, monkeypatch):
     server.script = [(200, "sleep:1.5")]
     monkeypatch.setattr(traces, "POST_TIMEOUT", 0.3)
-    assert traces.post(server.endpoint, "k", "d", b"{}")[0] == "retry"
-    assert traces.post("http://127.0.0.1:9/v1/telemetry/otlp/v1/traces", "k", "d", b"{}")[0] == "retry"
+    assert traces.post(server.endpoint, "k", "d", b"{}").outcome == "offline"
+    assert traces.post("http://127.0.0.1:9/v1/telemetry/otlp/v1/traces", "k", "d", b"{}").outcome == "offline"
 
 
 def test_retry_backs_off_then_succeeds(server):
     server.script = [(503, {}), (429, {}), (200, {})]
     waits = []
-    assert traces.send_with_retry(server.endpoint, "k", "d", b"{}", sleep=waits.append) == ("sent", "")
+    assert traces.send_with_retry(server.endpoint, "k", "d", b"{}", sleep=waits.append)[:2] == ("sent", "")
     assert waits == list(traces.BACKOFF) and len(server.requests) == 3
 
 
@@ -251,67 +266,67 @@ def test_stash_then_resend_byte_identical(home, server):
     endpoint = server.endpoint
     bodies = [b'{"a":1}', b'{"b":"\xc3\xa9"}']
     for body in bodies:
-        traces.stash(traces.outbox_dir(endpoint), body)
-    server.script = [(503, {})] * 3  # first batch fails all attempts: both stay
+        traces.stash(traces.outbox_dir(endpoint, "k"), body)
+    server.script = [(503, {})] * 3  # first batch fails all tries; 503 = busy: the rest wait too
     assert traces.drain(endpoint, "k", "d", sleep=no_sleep) == 0
-    assert len(list(traces.outbox_dir(endpoint).glob("*.json"))) == 2
+    assert len(traces._batch_files(traces.outbox_dir(endpoint, "k"))) == 2
     assert [r["body"] for r in server.requests] == [bodies[0]] * 3
     server.requests.clear()
-    assert traces.drain(endpoint, "k", "d", sleep=no_sleep) == 2  # next run: resent as stashed
+    later = time.time() + 3600  # after its back-off: resent as stashed
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=later) == 2
     assert [r["body"] for r in server.requests] == bodies
-    assert not list(traces.outbox_dir(endpoint).glob("*.json"))
+    assert not traces._batch_files(traces.outbox_dir(endpoint, "k"))
 
 
 @pytest.mark.parametrize("status", [400, 413, 422])
 def test_refused_batches_are_dropped_and_logged_once(home, server, status):
     endpoint = server.endpoint
-    traces.stash(traces.outbox_dir(endpoint), b"{}")
+    traces.stash(traces.outbox_dir(endpoint, "k"), b"{}")
     server.script = [(status, {"detail": "bad"})]
     assert traces.drain(endpoint, "k", "d", sleep=no_sleep) == 1
-    assert len(server.requests) == 1 and not list(traces.outbox_dir(endpoint).glob("*.json"))
+    assert len(server.requests) == 1 and not traces._batch_files(traces.outbox_dir(endpoint, "k"))
     log = (traces.traces_dir() / "forgebench_traces.log").read_text()
     assert log.count(f"refused, not resent: HTTP {status}") == 1 and "Bearer" not in log
 
 
-def test_a_refused_key_keeps_the_batches_for_a_new_key(home, server):
-    """401: the key may be issued again (Telemetry off and on). The batches wait, untried after
-    the first, and go out byte for byte once a key is accepted; still bounded by the outbox age."""
+def test_a_refused_key_keeps_the_batches(home, server):
+    """401: the key may be valid again. The batches wait, untried after the first, and go out
+    byte for byte once the same key is accepted; still bounded by the outbox age."""
     endpoint = server.endpoint
     bodies = [b'{"a":1}', b'{"b":2}']
     for body in bodies:
-        traces.stash(traces.outbox_dir(endpoint), body)
+        traces.stash(traces.outbox_dir(endpoint, "k"), body)
     server.script = [(401, {"detail": "bad key"})]
     waits = []
-    assert traces.drain(endpoint, "old", "d", sleep=waits.append) == 0
+    assert traces.drain(endpoint, "k", "d", sleep=waits.append) == 0
     assert len(server.requests) == 1 and waits == []  # no retry loop on 401, the rest not tried
-    assert len(list(traces.outbox_dir(endpoint).glob("*.json"))) == 2
+    assert len(traces._batch_files(traces.outbox_dir(endpoint, "k"))) == 2
     log = (traces.traces_dir() / "forgebench_traces.log").read_text()
     assert "reporting key was refused (HTTP 401" in log and "Bearer" not in log
     server.requests.clear()
-    assert traces.drain(endpoint, "new", "d", sleep=no_sleep) == 2
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep) == 2
     assert [r["body"] for r in server.requests] == bodies
-    assert server.requests[0]["headers"]["authorization"] == "Bearer new"
-    held = traces.stash(traces.outbox_dir(endpoint), b"{}")
+    held = traces.stash(traces.outbox_dir(endpoint, "k"), b"{}")
     os.utime(held, (0, 0))  # older than OUTBOX_MAX_AGE: dropped, never sent
     server.requests.clear()
-    assert traces.drain(endpoint, "new", "d", sleep=no_sleep) == 0 and server.requests == []
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep) == 0 and server.requests == []
 
 
-def test_outbox_is_per_endpoint_and_pruned(home):
-    a, b = traces.outbox_dir("https://a.example/x"), traces.outbox_dir("https://b.example/x")
-    assert a != b
+def test_outbox_is_per_endpoint_and_key_and_pruned(home):
+    a, b = traces.outbox_dir("https://a.example/x", "k"), traces.outbox_dir("https://b.example/x", "k")
+    assert a != b and traces.outbox_dir("https://a.example/x", "k2") != a
+    assert "k" not in a.name and len(a.name) == 24  # a fingerprint, never the key
     old = traces.stash(a, b"{}")
     os.utime(old, (0, 0))
     for _ in range(3):
         traces.stash(a, b"{}")
-        time.sleep(0.001)
     original = traces.OUTBOX_MAX_FILES
     traces.OUTBOX_MAX_FILES = 2
     try:
         traces.prune(a)
     finally:
         traces.OUTBOX_MAX_FILES = original
-    assert len(list(a.glob("*.json"))) == 2 and not old.exists()
+    assert len(traces._batch_files(a)) == 2 and not old.exists()
 
 
 # --------------------------------------------------------------------------- gate and worker
@@ -378,7 +393,8 @@ def test_worker_sends_a_turn_then_nothing_new(home, server, tmp_path):
     assert len(server.requests) == 1
 
 
-def test_worker_stashes_when_the_server_is_down_and_resends_next_firing(home, server, tmp_path):
+def test_worker_stashes_when_the_server_is_down_and_resends_next_firing(home, server, tmp_path, monkeypatch):
+    monkeypatch.setattr(traces, "ATTEMPT_BACKOFF", 0)  # the next firing may try it again at once
     write_settings(home, server.url)
     transcript = simple_transcript(tmp_path)
     server.script = [(502, {})] * 3
@@ -392,8 +408,7 @@ def test_session_lock_timeout_skips_without_failing(home, server, tmp_path, monk
     write_settings(home, server.url)
     transcript = simple_transcript(tmp_path)
     monkeypatch.setattr(traces, "SESSION_LOCK_TIMEOUT", 0.2)
-    import hashlib
-    lock = traces.traces_dir() / "locks" / f"session-{hashlib.sha256(b'session-simple').hexdigest()[:16]}.lock"
+    lock = traces.traces_dir() / "locks" / f"session-{traces._session_tag('session-simple')}.lock"
     with traces.file_lock(lock, 1):
         traces.safe_run(payload(transcript))  # held elsewhere: skipped, logged, no exception
     assert "skipped this firing" in (traces.traces_dir() / "forgebench_traces.log").read_text()
@@ -413,7 +428,7 @@ def test_bad_payloads_never_fail(home, server):
 
 def _hook_env(home: Path, telemetry: str = "true", transcript: str = "true") -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_PLUGIN_OPTION_", "FORGEBENCH_"))
-           and k not in traces.NATIVE_PROCESS_KEYS}
+           and k not in traces.NATIVE_PROCESS_KEYS}  # keeps the session's OTEL_* from write_settings
     env.update({"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "claude"),
                 "FORGEBENCH_STATE_DIR": str(home / "state"), "CLAUDE_PLUGIN_OPTION_TELEMETRY": telemetry,
                 "CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES": transcript,
@@ -441,7 +456,7 @@ def test_hook_returns_at_once_and_the_detached_worker_sends(home, server, tmp_pa
 @posix_only
 @pytest.mark.parametrize("telemetry, transcript", [("false", "true"), ("true", "false")])
 def test_hook_with_telemetry_or_transcript_off_starts_nothing(home, server, tmp_path, telemetry, transcript):
-    write_settings(home, server.url)
+    write_settings(home, server.url, consent=False)
     transcript_path = simple_transcript(tmp_path)
     proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript_path)).encode(),
                           env=_hook_env(home, telemetry, transcript), capture_output=True, timeout=20)
@@ -547,12 +562,8 @@ def test_trim_history_drops_the_oldest_messages_and_keeps_valid_json():
 def test_trim_history_leaves_what_it_cannot_or_need_not_trim():
     small = json.dumps(_history(3, 10))
     assert traces.trim_history(small) == (small, 0)
-    for text in ("x" * 70_000, json.dumps({"role": "user", "content": "x" * 70_000}),
-                 json.dumps([{"role": "user", "content": "x" * 70_000}])):
-        assert traces.trim_history(text) == (text, 0)
-    last_too_big = json.dumps(_history(3, 10) + [{"role": "user", "content": "x" * 70_000}])
-    trimmed, dropped = traces.trim_history(last_too_big)
-    assert dropped == 3 and json.loads(trimmed) == [{"role": "user", "content": "x" * 70_000}]  # newest kept
+    for text in ("x" * 70_000, json.dumps({"role": "user", "content": "x" * 70_000})):
+        assert traces.trim_history(text) == (text, 0)  # not a history: the receiver's rule applies
 
 
 def _span(kind: str, value: str, extra: list | None = None) -> dict:
@@ -604,3 +615,502 @@ def test_batches_never_exceed_the_request_caps(home, monkeypatch):
     assert [s["attributes"][1]["value"]["stringValue"] for s in sent] == ["a", "b"]
     assert all(len(b) <= 5000 for b in bodies)
     assert "left out" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+
+
+# --------------------------------------------------------------------------- FB-2166 review round: consent (B1)
+
+
+def iso(when: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(when)) + f".{int(when * 1000) % 1000:03d}Z"
+
+
+def append_turn(transcript: Path, n: int, when: float, session: str = "session-simple") -> None:
+    """One complete turn (prompt + reply) that started at ``when``."""
+    rows = [
+        {"type": "user", "timestamp": iso(when), "sessionId": session, "uuid": f"user-new-{n}",
+         "message": {"role": "user", "content": f"Prompt {n}."}},
+        {"type": "assistant", "timestamp": iso(when + 1), "sessionId": session, "uuid": f"assistant-new-{n}",
+         "requestId": f"req-new-{n}", "message": {"id": f"msg-new-{n}", "role": "assistant", "model": "claude-test",
+                                                   "content": [{"type": "text", "text": f"Reply {n}."}],
+                                                   "usage": {"input_tokens": 1, "output_tokens": 1}}},
+    ]
+    with transcript.open("a", encoding="utf-8") as stream:
+        stream.write("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def sent_prompts(server) -> list[str]:
+    """The root input of every turn the server received, in order."""
+    out = []
+    for request in server.requests:
+        for span in json.loads(request["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"]:
+            if span["name"] == "Conversational Turn":
+                attrs = {a["key"]: a["value"] for a in span["attributes"]}
+                out.append(json.loads(attrs["langfuse.observation.input"]["stringValue"])["content"])
+    return out
+
+
+def test_backlog_from_before_consent_is_never_sent(home, server, tmp_path):
+    """No consent record (consent given in a way this machine did not see): only turns from now
+    on. The backlog is consumed (state advances), so it is not sent later either."""
+    write_settings(home, server.url, consent=False)
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() - 600)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0
+    assert server.requests == []
+    assert "not_before" in json.loads(traces.consent_path().read_text())
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3."]
+
+
+def test_traces_on_mid_session_sends_only_later_turns(home, server, tmp_path):
+    """Scenario 1: usage only, 2 turns, then Full-transcript traces switched on (the settings
+    write moves the watermark): the next Stop sends only turns that started afterwards."""
+    url = server.url
+    write_settings(home, url, consent=False, transcript=False)
+    settings_path = home / "claude" / "settings.json"
+    before = traces.otel.env_of(json.loads(settings_path.read_text()))
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() - 60)
+    after = traces.otel.with_trace_mode(before, True)
+    settings_path.write_text(json.dumps({"env": after}))
+    traces.otel.trace_hook_switched(before, after)  # what enable / traces on / session start do
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3."]
+
+
+def test_turns_from_while_it_was_off_are_never_sent(home, server, tmp_path, monkeypatch):
+    """Scenario 3: on (turn 1 sent), switched off in /config (saved), turn 2 at whose Stop the
+    gate is closed, switched on again, turn 3: only turns 1 and 3 ever leave."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello."]
+    settings = json.loads((home / "claude" / "settings.json").read_text())
+    settings["pluginConfigs"] = {"forgebench@forgebench": {"options": {"transcript_traces": False}}}
+    (home / "claude" / "settings.json").write_text(json.dumps(settings))
+    append_turn(transcript, 2, time.time() - 1)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0  # closed: nothing read
+    settings["pluginConfigs"] = {"forgebench@forgebench": {"options": {"transcript_traces": True}}}
+    (home / "claude" / "settings.json").write_text(json.dumps(settings))
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+
+
+def test_a_session_that_exported_natively_never_resends_its_history(home, server, tmp_path, monkeypatch):
+    """Scenario 2: the session ran with Claude Code's own trace export (hook silent for it);
+    resumed later with the hook on, its earlier turns are not sent. Other sessions are not held
+    back by that session's watermark."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    other = tmp_path / "other.jsonl"
+    append_turn(other, 1, time.time() - 30, session="session-other")
+    append_turn(transcript, 2, time.time() - 30)
+    monkeypatch.setenv("OTEL_TRACES_EXPORTER", "otlp")
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0 and server.requests == []
+    monkeypatch.setenv("OTEL_TRACES_EXPORTER", "none")  # resumed in a session with the hook on
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert server.requests == []
+    traces.run(payload(other, session="session-other"), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 1."]
+
+
+def test_resends_after_consent_stay_byte_identical(home, server, tmp_path, monkeypatch):
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    shutil.rmtree(traces.traces_dir() / "state", ignore_errors=True)
+    traces.run(payload(transcript), sleep=no_sleep)
+    shutil.rmtree(traces.traces_dir() / "state")  # state lost: the same turn again
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert len(server.requests) == 2 and server.requests[0]["body"] == server.requests[1]["body"]
+
+
+# --------------------------------------------------------------------------- managed settings and session env (H1)
+
+
+def test_managed_telemetry_or_session_env_closes_the_gate(home, server, monkeypatch):
+    write_settings(home, server.url)
+    assert traces.gate()[1] == traces.OPEN
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir(parents=True)
+    managed.write_text(json.dumps({"env": {"OTEL_LOG_USER_PROMPTS": "false"}}))
+    assert traces.gate() == (None, traces.MACHINE)
+    managed.write_text(json.dumps({"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://org.example/otlp"}}))
+    assert traces.gate() == (None, traces.MACHINE)
+    managed.unlink()
+    monkeypatch.setenv("OTEL_LOG_USER_PROMPTS", "false")  # this session does not log prompts
+    assert traces.gate() == (None, traces.SESSION)
+    monkeypatch.setenv("OTEL_LOG_USER_PROMPTS", "1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://elsewhere.example/v1/telemetry/otlp")
+    assert traces.gate() == (None, traces.SESSION)
+
+
+@pytest.mark.parametrize("value", ["console,otlp", "otlp, console", " OTLP "])
+def test_exporter_lists_count_as_native(value):
+    assert traces.native_traces_in_session({"OTEL_TRACES_EXPORTER": value})
+    assert traces.otel.has_native_traces({"OTEL_TRACES_EXPORTER": value})
+    assert not traces.native_traces_in_session({"OTEL_TRACES_EXPORTER": "none,console"})
+
+
+# --------------------------------------------------------------------------- outbox per key (H2), opt-out (M1)
+
+
+def test_batches_of_another_key_are_deleted_never_sent(home, server):
+    endpoint = server.endpoint
+    traces.stash(traces.outbox_dir(endpoint, "key-of-a"), b'{"a":1}')
+    traces.stash(traces.outbox_dir(endpoint, "key-of-b"), b'{"b":1}')
+    assert traces.drain(endpoint, "key-of-b", "d", sleep=no_sleep) == 1
+    assert [r["body"] for r in server.requests] == [b'{"b":1}']
+    assert all(r["headers"]["authorization"] == "Bearer key-of-b" for r in server.requests)
+    assert not traces.outbox_dir(endpoint, "key-of-a").exists()
+    assert "of another endpoint or key, not sent" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+
+
+def _fill_private_data() -> None:
+    for name in traces.PURGED:
+        (traces.traces_dir() / name).mkdir(parents=True, exist_ok=True)
+        (traces.traces_dir() / name / "x.json").write_text("transcript content")
+
+
+def test_opt_out_deletes_stored_batches_and_transcript_state(home, server, tmp_path, monkeypatch):
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    server.script = [(503, {})] * 3
+    traces.run(payload(transcript), sleep=no_sleep)  # a batch stays stashed, the state has rows
+    assert (traces.traces_dir() / "outbox").exists() and (traces.traces_dir() / "state").exists()
+    _fill_private_data()
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
+    assert traces.hook_main() == 0  # the next firing, cheap path: deleted right there
+    assert not any((traces.traces_dir() / name).exists() for name in traces.PURGED)
+    assert traces.consent_path().exists()
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "true")
+    _fill_private_data()
+    write_settings(home, server.url, traces_on=False)  # `traces off`: the worker's gate
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert not any((traces.traces_dir() / name).exists() for name in traces.PURGED)
+
+
+def test_traces_off_command_deletes_at_once(home, server):
+    value = write_settings(home, server.url)
+    _fill_private_data()
+    traces.otel.trace_hook_switched(value["env"], traces.otel.with_trace_mode(value["env"], False))
+    assert not any((traces.traces_dir() / name).exists() for name in traces.PURGED)
+
+
+def test_closed_gate_creates_nothing_on_a_machine_that_never_sent(home):
+    traces.close_machine()
+    traces.run({"session_id": "s"}, sleep=no_sleep)
+    assert not traces.traces_dir().exists()
+
+
+# --------------------------------------------------------------------------- crash safety (M2)
+
+
+def test_state_is_saved_only_after_the_batch_is_stashed(home, server, tmp_path, monkeypatch):
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    real_stash = traces.stash
+
+    def disk_full(directory, body):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(traces, "stash", disk_full)
+    traces.safe_run(payload(transcript))
+    assert server.requests == []
+    monkeypatch.setattr(traces, "stash", real_stash)
+    traces.run(payload(transcript), sleep=no_sleep)  # the turn was not lost
+    assert sent_prompts(server) == ["Say hello."]
+
+
+# --------------------------------------------------------------------------- sender: redirects, answers, Retry-After
+
+
+def _answer(server, status, body=b"{}", headers=None):
+    """Make the fake server answer the next POST with exactly this."""
+    server.raw = (status, body, headers or {})
+
+
+@pytest.fixture
+def raw_server():
+    """Answers every POST with ``fake.raw`` (status, body bytes, headers); records requests,
+    including any GET a client would make after following a redirect."""
+    fake = type("Raw", (), {})()
+    fake.requests, fake.raw = [], (200, b"{}", {})
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            fake.requests.append({"method": self.command, "path": self.path, "body": body,
+                                  "headers": {k.lower(): v for k, v in self.headers.items()}})
+            status, data, headers = fake.raw if self.path.endswith("/v1/traces") else (200, b"<html>ok</html>", {})
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_POST = do_GET = _reply  # noqa: N815
+
+        def log_message(self, *_):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    fake.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    fake.endpoint = fake.url + OTLP + "/v1/traces"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield fake
+    httpd.shutdown()
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirects_are_never_followed(raw_server, status):
+    _answer(raw_server, status, b"", {"Location": raw_server.url + "/elsewhere"})
+    result = traces.post(raw_server.endpoint, "sk_secret", "d", b"{}")
+    assert result.outcome == "retry" and result.detail == f"HTTP {status}"
+    assert len(raw_server.requests) == 1  # the key never went to the Location
+
+
+@pytest.mark.parametrize("body", [b"<html>login</html>", b"", b"[]"])
+def test_a_2xx_without_an_otlp_answer_is_not_sent(raw_server, body):
+    _answer(raw_server, 200, body)
+    assert traces.post(raw_server.endpoint, "k", "d", b"{}").outcome == "retry"
+
+
+def test_retry_after_is_honoured(home, raw_server):
+    _answer(raw_server, 503, b"{}", {"Retry-After": "1"})
+    waits = []
+    traces.send_with_retry(raw_server.endpoint, "k", "d", b"{}", sleep=waits.append)
+    assert waits == [1.0, 2.0]  # max(back-off, Retry-After)
+    endpoint = raw_server.endpoint
+    first = traces.stash(traces.outbox_dir(endpoint, "k"), b'{"a":1}')
+    traces.stash(traces.outbox_dir(endpoint, "k"), b'{"b":1}')
+    _answer(raw_server, 429, b"{}", {"Retry-After": "900"})
+    raw_server.requests.clear()
+    now = time.time()
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now) == 0
+    assert len(raw_server.requests) == 1  # too busy: the rest wait; a long Retry-After is not slept
+    meta = traces.load_meta(traces.outbox_dir(endpoint, "k"))
+    assert meta[first.name]["attempts"] == 1 and meta[first.name]["next"] == pytest.approx(now + 900)
+    raw_server.requests.clear()
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now + 60) == 0 and raw_server.requests == []
+    _answer(raw_server, 200, b"{}")
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now + 901) == 2
+
+
+def test_a_poison_batch_does_not_block_later_ones_and_is_dropped_after_max_attempts(home, raw_server, monkeypatch):
+    endpoint = raw_server.endpoint
+    poison = traces.stash(traces.outbox_dir(endpoint, "k"), b'{"poison":1}')
+    good = traces.stash(traces.outbox_dir(endpoint, "k"), b'{"good":1}')
+    calls = []
+
+    def post(_endpoint, _key, _device, body, timeout=None):
+        calls.append(body)
+        return traces.Result("retry", "HTTP 500", 500) if body == b'{"poison":1}' else traces.Result("sent", "", 200)
+
+    monkeypatch.setattr(traces, "post", post)
+    now = time.time()
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now) == 1
+    assert not good.exists() and poison.exists()
+    for attempt in range(2, traces.MAX_ATTEMPTS + 1):
+        now += traces.MAX_RETRY_AFTER + 1
+        traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now)
+    assert not poison.exists()
+    assert f"dropped after {traces.MAX_ATTEMPTS} attempts" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+
+
+def test_offline_keeps_everything_and_counts_no_attempt(home, monkeypatch):
+    endpoint = "http://127.0.0.1:9" + OTLP + "/v1/traces"
+    path = traces.stash(traces.outbox_dir(endpoint, "k"), b"{}")
+    for _ in range(traces.MAX_ATTEMPTS + 1):
+        traces.drain(endpoint, "k", "d", sleep=no_sleep)
+    assert path.exists() and traces.load_meta(traces.outbox_dir(endpoint, "k")) == {}
+
+
+def test_outbox_is_bounded_in_bytes(home, monkeypatch):
+    directory = traces.outbox_dir("https://a.example/x", "k")
+    paths = [traces.stash(directory, b"x" * 1000) for _ in range(5)]
+    monkeypatch.setattr(traces, "OUTBOX_MAX_BYTES", 2500)
+    traces.prune(directory)
+    assert [p.exists() for p in paths] == [False, False, False, True, True]  # oldest go first
+
+
+def test_send_timeout_grows_with_the_body():
+    assert traces.post_timeout(b"") == traces.POST_TIMEOUT
+    assert traces.post_timeout(b"x" * 4 * 1024 * 1024) == traces.POST_TIMEOUT + 32
+
+
+def test_outbox_order_survives_a_clock_step_back(home, monkeypatch):
+    directory = traces.outbox_dir("https://a.example/x", "k")
+    first = traces.stash(directory, b'{"1":1}')
+    monkeypatch.setattr(traces.time, "time_ns", lambda: 1)
+    second = traces.stash(directory, b'{"2":1}')
+    assert traces._batch_files(directory) == [first, second]
+
+
+# --------------------------------------------------------------------------- lows
+
+
+def test_a_busy_session_end_is_replayed_later(home, server, tmp_path, monkeypatch):
+    """The SessionEnd firing could not get the lock: the held async turn still ships later."""
+    from test_langfuse_parity import MANIFEST
+    write_settings(home, server.url)
+    spec = MANIFEST["async_agent_deferred"]
+    shutil.copytree((PARITY / spec["transcript"]).parent, tmp_path / "agent")
+    transcript = tmp_path / "agent" / Path(spec["transcript"]).name
+    session = spec["session_id"]
+    traces.run(payload(transcript, "Stop", session), sleep=no_sleep)
+    assert server.requests == []  # held until the session ends
+    monkeypatch.setattr(traces, "SESSION_END_LOCK_TIMEOUT", 0.2)
+    lock = traces.traces_dir() / "locks" / f"session-{traces._session_tag(session)}.lock"
+    with traces.file_lock(lock, 1):
+        traces.safe_run(payload(transcript, "SessionEnd", session))
+    assert server.requests == [] and list(traces.deferred_dir().glob("*.json"))
+    other = tmp_path / "other.jsonl"
+    other.touch()
+    traces.run(payload(other, "Stop", "another-session"), sleep=no_sleep)  # any later firing
+    names = {s["name"] for r in server.requests for s in json.loads(r["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"]}
+    assert "Subagent: Long research" in names and not list(traces.deferred_dir().glob("*.json"))
+
+
+def test_span_ids_do_not_depend_on_the_transcript_path(tmp_path):
+    a = run_scenario("tool_turn", tmp_path / "a")
+    from test_langfuse_parity import MANIFEST
+    spec = MANIFEST["tool_turn"]
+    shutil.copytree((PARITY / spec["transcript"]).parent, tmp_path / "b")
+    moved = tmp_path / "b" / "renamed-elsewhere.jsonl"
+    (tmp_path / "b" / Path(spec["transcript"]).name).rename(moved)
+    hook = traces.load_hook({}, tmp_path / "b-state")
+    b = traces.collect_spans(hook, spec["session_id"], moved, True)
+    assert sorted(s["spanId"] for f in a for s in f) == sorted(s["spanId"] for s in b)
+
+
+def test_span_ids_include_the_emission_key_across_firings():
+    """Two observations that look alike, emitted by different firings, get different ids; the
+    same observation gets the same id in any firing."""
+    def span_id(key):
+        tracer = traces.otlp._Tracer()
+        span = traces.otlp.RecordedSpan(tracer, "Tool: X", 5, trace_id=1, span_id=0, parent=None)
+        traces.otlp.set_emission_key(key)
+        tracer.assign_id(span, "tool", {"tool_id": None})
+        return span.span_id
+
+    assert span_id("tool:a") != span_id("tool:b")
+    assert span_id("tool:a") == span_id("tool:a")
+    assert traces.otlp.take_emission_key() is None  # consumed by the span that took it
+
+
+@posix_only
+def test_private_permissions(home, server, tmp_path):
+    write_settings(home, server.url)
+    server.script = [(503, {})] * 3
+    traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep)
+    base = traces.traces_dir()
+    for path in (base, base / "state", base / "outbox", base / "locks"):
+        assert path.stat().st_mode & 0o777 == 0o700, path
+    files = [base / "forgebench_traces.log", base / "state" / "langfuse_state.json", base / "consent.json",
+             *traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))]
+    for path in files:
+        assert path.stat().st_mode & 0o777 == 0o600, path
+    assert os.umask(0o022) == 0o022 and os.umask(0o022) == 0o022  # restored after the run
+
+
+def test_old_lock_files_are_swept(home):
+    locks = traces.traces_dir() / "locks"
+    old, fresh = locks / "session-aaaa.lock", locks / "session-bbbb.lock"
+    with traces.file_lock(old, 1), traces.file_lock(fresh, 1):
+        pass
+    os.utime(old, (0, 0))
+    traces.sweep_locks()
+    assert not old.exists() and fresh.exists()
+
+
+def test_logs_hold_counts_and_status_only(home, server, tmp_path):
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    hook = traces.load_hook()
+    hook.info(f"emit_turn failed: KeyError: '{transcript}' in session-simple")
+    log = (traces.traces_dir() / "forgebench_traces.log").read_text()
+    assert "parser: emit_turn failed" in log
+    for secret in ("session-simple", str(tmp_path), "LLM Call", "Conversational Turn", "Say hello", "sk_good"):
+        assert secret not in log
+    assert not list(traces.traces_dir().rglob("langfuse_hook.log"))  # the vendored log is never written
+
+
+def test_left_out_span_is_logged_by_type_not_name(home, monkeypatch):
+    monkeypatch.setattr(traces, "MAX_BATCH_BYTES", 5000)
+    span = _span("tool", "x" * 6000)
+    span["name"] = "Subagent: secret task description"
+    traces.batches([span], traces.resource_attributes("d", "s"))
+    log = (traces.traces_dir() / "forgebench_traces.log").read_text()
+    assert "a tool span left out" in log and "secret task" not in log
+
+
+def test_windows_serialises_the_shared_parser_state(home, monkeypatch):
+    calls = []
+
+    class FakeMsvcrt:
+        LK_NBLCK, LK_UNLCK = 2, 0
+
+        @staticmethod
+        def locking(fd, mode, n):
+            calls.append(mode)
+
+    monkeypatch.setattr(traces, "is_windows", lambda: True)
+    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt)
+    with traces.state_lock():
+        assert (traces.traces_dir() / "locks" / "state.lock").exists()
+    assert calls == [2, 0]
+    monkeypatch.setattr(traces, "is_windows", lambda: False)
+    assert isinstance(traces.state_lock(), contextlib.nullcontext)
+
+
+def test_windows_pending_payloads_are_bounded_and_cleaned(home, monkeypatch):
+    pending = traces.private_dir(traces.traces_dir() / "pending")
+    stale = pending / "payload-old.json"
+    stale.write_text("{}")
+    os.utime(stale, (0, 0))
+
+    def no_python(*_, **__):
+        raise OSError("cannot start")
+
+    monkeypatch.setattr(traces.subprocess, "Popen", no_python)
+    with pytest.raises(OSError):
+        traces.spawn_windows(b'{"session_id": "s"}')
+    assert list(pending.iterdir()) == []  # the stale one pruned, the new one removed again
+
+
+def test_trim_history_truncates_a_single_message_over_the_cap():
+    big = "é" * 20_000 + "😀" * 5_000 + "end"  # \u00e9 and surrogate pairs: escapes as sent
+    for messages in ([{"role": "user", "content": big}],
+                     _history(3, 10) + [{"role": "user", "content": [{"type": "text", "text": big}]}]):
+        text = json.dumps(messages)
+        trimmed, dropped = traces.trim_history(text)
+        assert len(trimmed) <= traces.MAX_FIELD_CHARS
+        kept = json.loads(trimmed)  # valid JSON
+        assert dropped == len(messages) - 1
+        content = kept[-1]["content"]
+        value = content if isinstance(content, str) else content[0]["text"]
+        cut = int(value.rsplit("truncated ", 1)[1].split(" ")[0])
+        assert value.endswith(f" [... truncated {cut} characters]")
+        assert big.startswith(value[: -len(f" [... truncated {cut} characters]")])  # a prefix, whole characters
+        assert len(big) - cut == len(value) - len(f" [... truncated {cut} characters]")
+        assert traces.trim_history(text) == (trimmed, dropped)  # deterministic
+
+
+# --------------------------------------------------------------------------- settings re-read every firing (open question, N2)
+
+
+def test_options_are_re_read_from_the_saved_settings_every_firing(home, server, monkeypatch):
+    write_settings(home, server.url)
+    assert traces.telemetry_on()
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
+    assert not traces.telemetry_on()  # saved off in /config mid-session: off at the next firing
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY")
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES")
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {
+        "telemetry": True, "transcript_traces": True}}})  # Booleans, as /config saves them
+    assert traces.telemetry_on()

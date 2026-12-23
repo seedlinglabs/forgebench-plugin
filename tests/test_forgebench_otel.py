@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import time
 import os
 import socket
 import sys
@@ -1678,3 +1679,45 @@ def test_traces_on_follows_the_transcript_setting(home, data, server, capsys, mo
     assert otel.main(["traces", "off"]) == 0
     env = settings(home)["env"]
     assert not otel.traces_on(env) and not otel.has_native_traces(env)
+
+
+# --------------------------------------------------------------------------- FB-2166 review round
+
+
+def _consent(home) -> dict:
+    path = home / "state" / "claude-traces" / "consent.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def test_switching_to_the_hook_starts_consent_now(home, data, server, capsys, monkeypatch):
+    """Enable with Full-transcript traces, and the session-start switch from native traces, mark
+    'from now on': turns that started earlier are never sent by the hook."""
+    _transcript(monkeypatch, "true")
+    before = time.time()
+    assert enable(server, capsys) == 0
+    capsys.readouterr()
+    assert _consent(home)["not_before"] >= before
+    _transcript(monkeypatch, "false")
+    _setting(monkeypatch, capsys, "true")  # back to native traces
+    (home / "state" / "claude-traces" / "consent.json").unlink()
+    _transcript(monkeypatch, "true")
+    before = time.time()
+    _setting(monkeypatch, capsys, "true")  # and to the hook again at session start
+    assert _consent(home)["not_before"] >= before
+
+
+def test_session_start_never_rewrites_trace_mode_under_managed_settings(home, data, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    native = settings(home)["env"]
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir(parents=True)
+    managed.write_text(json.dumps({"env": {"OTEL_LOG_USER_PROMPTS": "false"}}))
+    _transcript(monkeypatch, "true")
+    assert otel.reconcile_trace_mode(otel.settings_path(), True) is False
+    assert settings(home)["env"] == native and not _consent(home)
+
+
+@pytest.mark.parametrize("value", ["console,otlp", "otlp,console"])
+def test_a_trace_exporter_list_with_otlp_is_native(value):
+    env = {"OTEL_TRACES_EXPORTER": value, otel.TRACE_BETA_KEY: "1"}
+    assert otel.has_native_traces(env) and otel.traces_on(env) and not otel.hook_traces(env)
