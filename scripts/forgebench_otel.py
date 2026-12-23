@@ -78,10 +78,16 @@ OTEL_ENV_KEYS = (
     "OTEL_METRICS_INCLUDE_VERSION",
     "OTEL_LOGS_EXPORT_INTERVAL",
 )
-CONTENT_ON = {"OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1", TOOL_CONTENT_KEY: "1"}
+# Trace capture on: Claude Code's logs carry the prompt and tool details, and the plugin's
+# Stop/SessionEnd hook (forgebench_traces.py) sends each turn as Langfuse-shaped spans. Claude
+# Code's own trace export stays off (OTEL_TRACES_EXPORTER=none, no TRACE_BETA_KEY, no
+# TOOL_CONTENT_KEY: those only fed native spans), so a turn is never sent twice (FB-2166).
+CONTENT_ON = {"OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1"}
 CONTENT_OFF = {"OTEL_LOG_USER_PROMPTS": "false", "OTEL_LOG_TOOL_DETAILS": "false"}
+# What earlier plugin versions (and `forgebench setup --traces on`) wrote for native traces.
+NATIVE_TRACE_KEYS = (TRACE_BETA_KEY, TOOL_CONTENT_KEY)
 # Keys whose presence in managed settings means the organisation controls telemetry.
-MANAGED_TELEMETRY_KEYS = (*OTEL_ENV_KEYS, TRACE_BETA_KEY, *CONTENT_ON, RESOURCE_KEY)
+MANAGED_TELEMETRY_KEYS = (*OTEL_ENV_KEYS, TRACE_BETA_KEY, TOOL_CONTENT_KEY, *CONTENT_ON, RESOURCE_KEY)
 OWNED_KEY = "capture_owned_otel_signatures"  # the CLI's ownership record
 # The headers helper: with it the reporting key is not in settings.json, and export stops by
 # itself once the plugin is uninstalled, disabled or switched off (see forgebench_otel_headers.py).
@@ -105,9 +111,11 @@ CLI_KEY_NOTE = "Key: reusing the forgebench CLI's sign-in for this host; no brow
 FIELDS_SENT = (
     "Usage (always): model requests, token counts, cost estimate, durations, session id,"
     " your email, this device's id.",
-    "Traces (--traces on): one trace per turn with your prompt, each model request (model,"
-    " tokens, timing) and each tool call's command, file path or arguments and its"
-    " output. Secrets are removed before storage; the workspace's PII policy applies.",
+    "Traces (--traces on): one trace per turn, as the Langfuse Claude Code plugin shows it:"
+    " your prompt, each model request (model, its input history, reply, thinking, tokens,"
+    " timing), each tool call's command, file path or arguments and its output, subagents"
+    " and skills. Sent by the plugin's Stop and SessionEnd hook from the session transcript."
+    " Secrets are removed before storage; the workspace's PII policy applies.",
     "Model requests still go straight to Anthropic under your own subscription;"
     " Forgebench only receives this telemetry.",
 )
@@ -277,17 +285,30 @@ def otel_env(url: str, key: str) -> dict:
 
 def apply_env(env: dict, url: str, key: str, email: str | None, device: str, traces: bool) -> dict:
     out = dict(env)
-    out.update(otel_env(url, key))
-    if traces:
-        out.update({TRACE_BETA_KEY: "1", "OTEL_TRACES_EXPORTER": "otlp", **CONTENT_ON})
-    else:
-        out.pop(TRACE_BETA_KEY, None)
-        out.pop(TOOL_CONTENT_KEY, None)
-        out.update(CONTENT_OFF)
+    out.update(otel_env(url, key))  # OTEL_TRACES_EXPORTER=none: traces come from the hook
+    for name in NATIVE_TRACE_KEYS:
+        out.pop(name, None)
+    out.update(CONTENT_ON if traces else CONTENT_OFF)
     attrs = with_attr(out.get(RESOURCE_KEY), IDENTITY_ATTR, email)
     attrs = with_attr(attrs, DEVICE_ATTR, device)
     if attrs:
         out[RESOURCE_KEY] = attrs
+    return out
+
+
+def traces_on(env: dict) -> bool:
+    """Trace capture is on: prompt content is on (the plugin writes both together). Also true
+    for a native-trace setup an older plugin or the CLI wrote."""
+    native = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    return native or env.get("OTEL_LOG_USER_PROMPTS") == "1"
+
+
+def without_native_traces(env: dict) -> dict:
+    """``env`` with Claude Code's own trace export off and its trace-only keys removed (upgrade
+    from a plugin that exported native traces). Everything else is kept."""
+    out = {k: v for k, v in env.items() if k not in NATIVE_TRACE_KEYS}
+    if "OTEL_TRACES_EXPORTER" in out:
+        out["OTEL_TRACES_EXPORTER"] = "none"
     return out
 
 
@@ -904,7 +925,7 @@ def cmd_status(args) -> int:
     elif status == "other":
         print(f"Configured: another exporter ({rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}), not Forgebench")
     else:
-        traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+        traces = traces_on(env)
         print(f"Configured: yes, to {rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; usage on, traces "
               + ("on" if traces else "off") + ". Applies to Claude Code sessions started after the change.")
     if status == "ours" and (moved := exporter_moved(settings)):
@@ -1434,7 +1455,7 @@ def status_line(settings: dict, on: bool) -> str | None:
     except Refused:
         workspace = None
     suffix = f" · {workspace}" if isinstance(workspace, str) and workspace else ""
-    traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    traces = traces_on(env)
     if not on:  # the forgebench CLI's own setup (the hook leaves it alone): report it, no advice
         return (f"forgebench · telemetry on → {host} · traces {'on' if traces else 'off'}{suffix}"
                 " (set up by the forgebench CLI)")
@@ -1494,6 +1515,25 @@ def warnings(hook: bool = False) -> list[str | None]:
     return [held, *(f"forgebench · warning: {note}" for note in notes if note)]
 
 
+def has_native_traces(env: dict) -> bool:
+    return any(k in env for k in NATIVE_TRACE_KEYS) or env.get("OTEL_TRACES_EXPORTER") == "otlp"
+
+
+def upgrade_native_traces(path: Path) -> bool:
+    """Upgrade from a plugin version that turned on Claude Code's own trace export: switch it off
+    and drop its trace-only keys, keeping trace capture on (the hook sends traces now), so a turn
+    is not sent twice. Only the plugin's own recorded exporter is changed. True if it wrote."""
+    with settings_lock():
+        settings = read_json(path)
+        env = env_of(settings)
+        if exporter_status(env) != "ours" or not has_native_traces(env) or not owned(env):
+            return False
+        new_env = without_native_traces(env)
+        write_json(path, {**settings, "env": new_env})
+        record(new_env)
+    return True
+
+
 def cmd_setting(args) -> int:
     """SessionStart hook: apply the plugin's Telemetry setting (the on/off row in /config).
 
@@ -1523,6 +1563,9 @@ def cmd_setting(args) -> int:
         legacy = static and not lost and not cli_key(key)
         if mine and not lost:
             refresh_helper()  # this plugin version's helper
+        if on and (mine or legacy) and upgrade_native_traces(settings_path()):
+            settings = read_json(settings_path())  # traces now come from the Stop/SessionEnd hook
+            env = env_of(settings)
         if not on and saved_telemetry(settings) is not True:
             cancel_sign_in()
         if not on and legacy and not owned(env):
