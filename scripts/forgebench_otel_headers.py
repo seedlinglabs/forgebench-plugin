@@ -204,10 +204,16 @@ def drop_project_env() -> None:
         theirs = replace.get(_named(name))
         if isinstance(theirs, str) and theirs:
             os.environ[name] = theirs
+        elif name == "FORGEBENCH_MCP_URL" and _is_production(value):
+            pass  # what it said is where the default goes anyway
         elif name == STATE_ENV or name in ADDRESS_ENV:
             LOST.add(name)
         elif name in NAMED_WHEN_DROPPED:
             UNUSED.add(name)
+
+
+def _is_production(mcp_url: str) -> bool:
+    return same(mcp_url.strip().rstrip("/").removesuffix("/mcp"), PRODUCTION_URL)
 
 
 def _lost(name: str) -> str:
@@ -229,19 +235,23 @@ def unused_note() -> str | None:
 
 
 def address_lost(url: str) -> str | None:
-    """Why ``url`` must not be used: it is production only because an address was dropped, and
-    neither a saved ``forgebench_url`` option nor the administrator's pin says where to go."""
+    """Why ``url`` must not be used: it is production only because an address was dropped. The
+    administrator's pin of the control plane settles that. A saved ``forgebench_url`` option stands
+    in only for a dropped ``forgebench_url`` variable: ``FORGEBENCH_MCP_URL`` overrides a saved
+    production URL, so a self-hosted one that was dropped is not replaced by it."""
     taken = [name for name in ADDRESS_ENV if name in LOST]
     if not (taken and same(url, PRODUCTION_URL)):
         return None
     paths = managed_paths()
+    if pin(paths)[0]:
+        return None
     try:
         user = read_object(user_settings_path())
     except (OSError, ValueError):
         user = {}
-    if pin(paths)[0] or plugin_option(user, paths, "forgebench_url"):
-        return None
-    return _lost(taken[0])
+    if plugin_option(user, paths, "forgebench_url"):
+        taken = [name for name in taken if name != "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"]
+    return _lost(taken[0]) if taken else None
 
 
 def shown(url: object) -> str:

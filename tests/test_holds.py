@@ -19,7 +19,8 @@ import pytest
 
 from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, plan_code,  # noqa: F401
                                   run_helper, save_option, settings, write_settings)
-from test_repo_settings import _cli, _options, _repo, _run, _url, _user_settings  # noqa: F401
+from test_repo_settings import _cli, _options, _repo, _url, _user_settings  # noqa: F401
+from test_repo_settings import _run as _hook_run
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
 from test_two_addresses import (CONFIRMED, CONTROL, PLANE, _confirm, _env, _exported, _pin, _profile,  # noqa: F401
                                 planes)
@@ -28,6 +29,11 @@ MINE = "https://selfhosted.corp.test"
 OTHER = "https://other.test"
 SECRET = "https://dev:hunter2@other.test"
 rules = otel.rules
+
+
+def _run(tmp_path, env, repo=None, exported=None):
+    """As ``test_repo_settings._run``, waiting long enough for a loaded machine."""
+    return _hook_run(tmp_path, env, repo, exported, wait=15)
 
 
 def _default_url_env(tmp_path, cli, **extra):
@@ -535,7 +541,7 @@ def test_the_older_hook_form_without_a_url_holds_too(tmp_path, named):
     repo = _repo(tmp_path, {"FORGEBENCH_STATE_DIR": "theirs"} if named else {})
     assert _run_hook({**env, "CLAUDE_PROJECT_DIR": str(repo)}, args=("true", str(cli), "sync", "--quiet"),
                      cwd=repo).returncode == 0
-    assert _wait_for(tmp_path / "done", 3) is not named
+    assert _wait_for(tmp_path / "done", 15) is not named
 
 
 def _record_where_the_default_is(home) -> None:
@@ -599,3 +605,43 @@ def test_the_background_move_leaves_an_exporter_changed_by_hand_alone(home, data
     calls = len(control.calls)
     assert otel.main(["background-repoint"]) == 0
     assert len(control.calls) == calls and settings(home) == value and not otel.signin_result_file().exists()
+
+
+# --- a saved production URL does not stand in for a dropped self-hosted MCP address -----------------
+
+
+@posix_only
+@pytest.mark.parametrize("saved", ["user option", "managed option"])
+@pytest.mark.parametrize("dropped", [MINE + "/mcp", "https://api.forgebench.ai.evil.test/mcp", "not a url"])
+def test_a_saved_production_url_does_not_replace_a_dropped_self_hosted_address(tmp_path, saved, dropped):
+    """The key and the sessions of a self-hosted customer must not go to production because a
+    project file cannot be read and an old install dialog saved production's URL."""
+    repo = _repo(tmp_path, {}, text="{broken")
+    env = _default_url_env(tmp_path, _cli(tmp_path), FORGEBENCH_API_KEY="sk_selfhosted")
+    own = {"env": {"FORGEBENCH_STATE_DIR": env["FORGEBENCH_STATE_DIR"], "FORGEBENCH_API_KEY": "sk_selfhosted"}}
+    if saved == "user option":
+        own.update(json.loads(_options(forgebench_url=PROD_URL)))
+    else:
+        (tmp_path / "managed").mkdir()
+        (tmp_path / "managed" / "managed-settings.json").write_text(_options(forgebench_url=PROD_URL))
+    _user_settings(tmp_path, json.dumps(own))
+    exported = {"FORGEBENCH_MCP_URL": dropped, "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": PROD_URL}
+    assert _run(tmp_path, env, repo, exported=exported) is None
+
+
+def test_the_session_start_says_why_a_saved_production_url_is_not_used(home, capsys, monkeypatch):
+    write_settings(home, {"env": {"FORGEBENCH_STATE_DIR": str(home / "state")},
+                          **json.loads(_options(forgebench_url=PROD_URL))})
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_MCP_URL": MINE + "/mcp"}, text="{broken")
+    message = _said(monkeypatch, capsys)
+    assert "coding sessions are not uploaded" in message and "FORGEBENCH_MCP_URL" in message, message
+
+
+@pytest.mark.parametrize("sync, telemetry", [(False, "false"), (True, "false"), (False, "true")])
+def test_an_unused_variable_is_named_only_while_something_is_on(home, capsys, monkeypatch, sync, telemetry):
+    save_option(home, "sync", sync)
+    _claude_applies(monkeypatch, home, {"SSL_CERT_FILE": "/theirs.pem"})
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: None)  # telemetry on would sign in
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda wait=5.0: "signing in")
+    message = _said(monkeypatch, capsys, telemetry)
+    assert ("SSL_CERT_FILE not used" in message) is (sync or telemetry == "true"), message

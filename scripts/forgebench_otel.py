@@ -1457,7 +1457,9 @@ def uploads_refusal(url: str) -> str | None:
 
 def warnings() -> list[str | None]:
     """What the session start and ``status`` add: held uploads, variables not used, the CA bundle."""
-    notes = (rules.unused_note(), forgebench_tls.bundle_problem())
+    on = (launcher.sync_enabled(launcher.option("sync") or "false")
+          or (launcher.option("telemetry") or "false").strip().lower() in launcher.SYNC_ON)
+    notes = (rules.unused_note() if on else None, forgebench_tls.bundle_problem())
     return [sync_held(), *(f"forgebench · warning: {note}" for note in notes if note)]
 
 

@@ -133,9 +133,12 @@ all. One your user or managed settings set to the same value still counts, and s
 from your shell or CI that no project file names. A dropped variable takes your user or managed
 settings' value when they set one. Without one, nothing is sent if it was `FORGEBENCH_STATE_DIR`,
 or if it was `FORGEBENCH_MCP_URL` or `CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL` and only the production
-default is left, with no saved `forgebench_url` option and no pinned control plane: the plugin never
-falls back to production for that reason. A dropped `FORGEBENCH_API_KEY`, `FORGEBENCH_CA_BUNDLE`,
-`SSL_CERT_FILE` or `SSL_CERT_DIR` is named in a session start line, without its value. `FORGEBENCH_DATA_PLANE_URL` counts only when the
+default is left and no pinned control plane says otherwise: the plugin never falls back to production
+for that reason. A saved `forgebench_url` option stands in for a dropped
+`CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL`, not for a dropped `FORGEBENCH_MCP_URL`; a dropped
+`FORGEBENCH_MCP_URL` that named production itself holds nothing. While sync or telemetry is on, a
+dropped `FORGEBENCH_API_KEY`, `FORGEBENCH_CA_BUNDLE`, `SSL_CERT_FILE` or `SSL_CERT_DIR` is named in a
+session start line, without its value. `FORGEBENCH_DATA_PLANE_URL` counts only when the
 administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
 confirmed names the same one; otherwise nothing is sent and the session start says why.
 

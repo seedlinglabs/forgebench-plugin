@@ -52,12 +52,12 @@ def _cli(tmp_path, *, planes: bool = True):
     return script
 
 
-def _run(tmp_path, env, repo=None, exported=None):
+def _run(tmp_path, env, repo=None, exported=None, wait=3):
     """``(argv words, environment)`` of the CLI the hook started, or None when it started none."""
     extra = {"CLAUDE_PROJECT_DIR": str(repo)} if repo else {}
     (tmp_path / "done").unlink(missing_ok=True)
     assert _run_hook({**env, **extra}, cwd=repo, exported=exported).returncode == 0
-    if not _wait_for(tmp_path / "done", 3):
+    if not _wait_for(tmp_path / "done", wait):
         return None
     time.sleep(0.05)
     seen = dict(line.split("=", 1) for line in (tmp_path / "env").read_text().splitlines() if "=" in line)
