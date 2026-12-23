@@ -2078,3 +2078,23 @@ def test_an_entry_that_only_looks_like_a_mark_never_closes_every_firing(home, se
     assert sent_prompts(server) == ["Say hello.", "Prompt 2.", "Prompt 3."]
     assert not forged.exists() and not stuck.exists()
     assert not [p for p in traces.marks_dir().iterdir() if traces.MARK_NAME.match(p.name)]
+
+
+# --------------------------------------------------------------------------- review round 6: compaction, locks, layout (Sonnet M1, Opus N1/N2)
+
+
+def test_a_summary_whose_boundary_has_no_logical_parent_is_sent_after_consent(home, server, tmp_path):
+    """Sonnet M1: a boundary without ``logicalParentUuid`` (older Claude Code builds) in a
+    session all after consent: the summary is upstream's turn, not the placeholder."""
+    write_settings(home, server.url, consent=False)
+    traces.bump_watermark(now=time.time() - 3600)
+    transcript = tmp_path / "t.jsonl"
+    now = time.time()
+    append_turn(transcript, 1, now - 60)
+    rows = _compaction(now - 30, "the user said hello")
+    del rows[0]["logicalParentUuid"]
+    _append_rows(transcript, rows)
+    traces.run(payload(transcript), sleep=no_sleep)
+    prompts = sent_prompts(server)
+    assert prompts[0] == "Prompt 1." and traces.COMPACT_PLACEHOLDER not in prompts
+    assert any(p.startswith(traces.COMPACT_TEXT) for p in prompts)

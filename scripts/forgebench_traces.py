@@ -888,8 +888,9 @@ def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
     boundary (a boundary followed by anything else marks nothing: that row is an ordinary
     prompt). None ("unknown", never assumed after consent) when the summary or a row before it
     has no timestamp, when no message row comes before it in this file (a file that starts at
-    the compaction: what it summarises is not here), or when its boundary's
-    ``logicalParentUuid`` (the last row it summarises) is not in this file."""
+    the compaction: what it summarises is not here), or when its boundary names a
+    ``logicalParentUuid`` (the last row it summarises) that is not in this file. A boundary
+    without one (older Claude Code builds) is not checked for it."""
     rows = hook.read_subagent_jsonl(transcript) or []
     out: dict[str, float | None] = {}
     earliest: float | None = math.inf
@@ -917,7 +918,8 @@ def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
                   and row.get("parentUuid") == boundary.get("uuid"))
         if prompt and (is_compaction_summary(row) or linked):
             unknown = (earliest is None or earliest == math.inf or own is None
-                       or (boundary is not None and boundary.get("logicalParentUuid") not in seen))
+                       or (boundary is not None and boundary.get("logicalParentUuid") is not None
+                           and boundary.get("logicalParentUuid") not in seen))
             if uuid_:
                 out[uuid_] = None if unknown else min(earliest, own)
         boundary = None
