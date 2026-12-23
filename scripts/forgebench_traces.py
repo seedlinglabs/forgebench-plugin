@@ -37,7 +37,9 @@ later than ``closed_at``, else that moment), once, so a turn that started while 
 even one interrupted without a Stop, and a later unrelated settings write moves nothing. No record yet
 (consent given in a way this machine did not see): from when the settings file was last saved.
 A stored value that is not a finite number counts as now (fail closed); a watermark or
-``closed_at`` ahead of the clock (read under the consent lock) counts as now; a watermark is never lowered. Turns that started earlier (the backlog of a running or
+``closed_at`` ahead of the clock (read under the consent lock) counts as now, so a clock that
+stepped back lowers a stored watermark that was set while it ran ahead (turns stamped between the
+corrected clock and that value can then be sent); nothing else ever lowers it. Turns that started earlier (the backlog of a running or
 resumed session, turns from while it was off, turns Claude Code already exported) are skipped
 while the transcript position still advances, so they are never sent later either; a turn whose
 prompt has no timestamp is skipped too. A compaction summary counts as starting when the
@@ -535,8 +537,9 @@ def _mark(value: Any, clock: float, missing: float) -> tuple[float, bool]:
     number (fail closed: never "send everything"), and ``clock`` when it lies ahead of it (a
     clock that was ahead must not hold turns back). ``clock`` is the real time read under the
     consent lock, never a caller's earlier ``now``: a value another holder stored while this
-    caller waited is not "in the future" and is never lowered. Second value: whether it had to
-    be repaired."""
+    caller waited is not "in the future" and is kept. Only a clock that stepped back lowers a
+    watermark here (ahead of the clock counts as now). Second value: whether it had to be
+    repaired."""
     if value is None:
         return missing, True
     number = _finite(value)
@@ -696,7 +699,8 @@ def _reopen(data: dict, clock: float) -> float:
 
 def _apply_bump(data: dict, at: float, session_tag: str | None, closed: bool, clock: float) -> float:
     """Consent was missing at ``at``: the watermark (machine-wide, or the session's) becomes the
-    later of its stored value and ``at``; never lower. Both are clamped to ``clock`` only."""
+    later of its stored value and ``at``; never lower. Both are clamped to ``clock`` only (a
+    value ahead of the clock counts as now)."""
     at = min(at, clock)
     if session_tag is None:
         if closed:
