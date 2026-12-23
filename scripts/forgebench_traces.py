@@ -1715,6 +1715,8 @@ def process_session(hook: Any, target: tuple[str, str, str], session_id: str, tr
     endpoint, key, device = target
     lock = traces_dir() / "locks" / f"session-{_session_tag(session_id)}.lock"
     with file_lock(lock, timeout), state_lock():
+        if not still_on():
+            return 0
         spans, commit = collect(hook, session_id, transcript, session_end, watermark(session_id))
         resource = resource_attributes(device, session_id)
         for body in batches(spans, resource):
@@ -1819,7 +1821,19 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
     sweep_locks()
     endpoint, key, device = target
     with file_lock(traces_dir() / "locks" / "outbox.lock", OUTBOX_LOCK_TIMEOUT):
+        if not still_on():
+            return 0
         return drain(endpoint, key, device, sleep=sleep)
+
+
+def still_on() -> bool:
+    """The saved settings re-read right before a transcript is read and before the outbox is
+    sent: switched off while this worker ran (/config, another session), it reads and sends
+    nothing; saved off, stored batches and parser state are deleted now (``close_machine``)."""
+    state = cheap_state()
+    if state == SAVED_OFF:
+        close_machine()
+    return state == ON
 
 
 def safe_run(payload: dict) -> None:

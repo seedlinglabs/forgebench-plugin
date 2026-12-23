@@ -2177,3 +2177,47 @@ def test_without_its_own_entry_a_saved_off_elsewhere_closes_unless_another_editi
     _install(monkeypatch, None, edition="forgebench-dev")  # the dev edition: prod's off is another edition's
     write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
     assert traces.otel.own_option_flag(traces.read_settings(), "transcript_traces") is None
+
+
+# --------------------------------------------------------------------------- final round (review 6 lows)
+
+
+def test_off_saved_while_a_worker_runs_sends_nothing(home, server, tmp_path, monkeypatch):
+    """Opus L3: /config saves off after the worker found the gate open, and a prompt is typed
+    while off: the settings are read again before the outbox is sent, so nothing goes."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    real = traces.collect
+
+    def collect(hook, session_id, path, end, mark):
+        _saved_transcript_option(home, False)
+        append_turn(transcript, 2, time.time())
+        transcript.write_text(transcript.read_text().replace("Prompt 2.", "SECRET-WHILE-OFF"))
+        return real(hook, session_id, path, end, mark)
+
+    monkeypatch.setattr(traces, "collect", collect)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert server.requests == []
+    assert not traces.outbox_dir(server.url, "sk_good").exists() or not traces._batch_files(
+        traces.outbox_dir(server.url, "sk_good"))
+
+
+def test_off_saved_before_the_session_lock_reads_no_transcript(home, server, tmp_path, monkeypatch):
+    """Opus L3: switched off between the worker's first check and the session lock: the
+    transcript is not read at all."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    real_lock = traces.file_lock
+    read = []
+
+    @contextlib.contextmanager
+    def file_lock(path, timeout):
+        if path.name.startswith("session-"):
+            _saved_transcript_option(home, False)
+        with real_lock(path, timeout):
+            yield
+
+    monkeypatch.setattr(traces, "file_lock", file_lock)
+    monkeypatch.setattr(traces, "collect", lambda *a, **kw: read.append(a) or ([], lambda: None))
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert read == [] and server.requests == []
