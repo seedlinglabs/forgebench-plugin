@@ -1677,34 +1677,6 @@ def test_announce_never_waits_long_for_a_busy_consent_lock(home, server):
 # --------------------------------------------------------------------------- review round 4: folders (Opus L4/L5, Sonnet L3)
 
 
-@posix_only
-def test_the_old_single_folder_layout_is_deleted_at_the_first_firing(home, server, tmp_path, monkeypatch):
-    """Deleted by a detached process (the worker, or a detached clean-up when no worker runs),
-    never in the synchronous hook (Opus nit, R13: a large folder took 1.1 s)."""
-    write_settings(home, server.url)
-    old = traces.traces_root()
-    for name in ("outbox/x", "state", "pending", "deferred-ends"):
-        (old / name).mkdir(parents=True, exist_ok=True)
-    (old / "state" / "langfuse_state.json").write_text('{"rows": "TRANSCRIPT-ROWS"}')
-    _saved_transcript_option(home, False)
-    transcript = simple_transcript(tmp_path)
-    calls = []
-    monkeypatch.setattr(traces, "detached_cleanup", lambda: calls.append("detached"))
-    traces.hook_main()  # saved off: the cheap path hands the deletion to a detached process
-    assert calls == ["detached"] and (old / "state").exists()
-    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
-                          env=_hook_env(home), capture_output=True, timeout=20)
-    assert proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b""
-    deadline = time.monotonic() + 10
-    while any((old / name).exists() for name in traces.PURGED) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not any((old / name).exists() for name in traces.PURGED)
-    (old / "state").mkdir()
-    _saved_transcript_option(home, True)
-    traces.run(payload(transcript), sleep=no_sleep)  # the worker too
-    assert not (old / "state").exists() and traces.traces_dir().exists()
-
-
 def test_folders_of_configurations_that_are_gone_are_aged_out(home, server, tmp_path):
     write_settings(home, server.url)
     root = traces.traces_root()
@@ -1986,15 +1958,3 @@ def test_a_subagent_transcript_never_sends_its_rows_from_before_consent(tmp_path
     assert text == json.dumps(clean)  # nothing else changed: the same spans as without the copied rows
     assert any(s["name"] == "Subagent LLM Call" for s in clean)
     assert json.dumps(clean) == json.dumps(_nested_spans(tmp_path / "c", _nested_with(tmp_path / "c", []), None))
-
-
-def test_windows_runs_the_old_layout_clean_up_as_a_detached_process(home, monkeypatch):
-    started = []
-    monkeypatch.setattr(traces, "is_windows", lambda: True)
-    monkeypatch.setattr(traces.subprocess, "Popen", lambda argv, **kw: started.append((argv, kw)))
-    traces.detached_cleanup()
-    (argv, kw), = started
-    assert argv[-1] == "cleanup" and kw["stdin"] == traces.subprocess.DEVNULL and kw["creationflags"]
-    old = traces.traces_root() / "state"
-    old.mkdir(parents=True)
-    assert traces.main(["cleanup"]) == 0 and not old.exists()

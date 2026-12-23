@@ -69,8 +69,7 @@ Claude configuration (user settings path, symlinks resolved; on macOS's case-ins
 two spellings of one folder are two profiles) has its own ``claude-traces/<profile>/`` folder, so
 an opt-out in one never touches another's. A folder whose ``profile.json`` names a settings file
 that is gone loses everything but its consent record after PROFILE_MAX_AGE unused
-(``sweep_profiles``); a folder without one is kept. The single-folder layout of earlier builds is
-deleted by a detached process, never in the synchronous hook.
+(``sweep_profiles``); a folder without one is kept.
 
 Never sent: a user id (the server takes it from the key), images, Langfuse keys, and the
 metadata in ``DROPPED_METADATA`` (working directory, project, git branch, transcript paths,
@@ -242,25 +241,6 @@ def traces_dir() -> Path:
     """This Claude Code configuration's own folder: an opt-out in one configuration never touches
     another's consent, parser state or outbox."""
     return traces_root() / profile_tag()
-
-
-def legacy_layout() -> list[Path]:
-    """The single folder of earlier builds (``claude-traces/outbox``, ``state``…), if any is
-    left; symlinks are never followed or deleted."""
-    return [path for path in (traces_root() / name for name in PURGED) if path.is_dir() and not path.is_symlink()]
-
-
-def remove_legacy_layout() -> bool:
-    """Earlier builds kept one folder for every configuration (``claude-traces/outbox``,
-    ``state``…); its parser state holds transcript rows. Deleted by the first detached worker
-    (never in the synchronous hook: a large folder takes a while). True if anything was there."""
-    found = False
-    for path in legacy_layout():
-        found = True
-        shutil.rmtree(path, ignore_errors=True)
-    if found:
-        log("the folder layout of an earlier build was deleted")
-    return found
 
 
 def note_profile() -> None:
@@ -1750,7 +1730,6 @@ def run(payload: dict, target: tuple[str, str, str] | None = None, sleep=time.sl
 
 
 def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
-    remove_legacy_layout()
     if target is None:
         target, scope = gate()
         if target is None:
@@ -1877,31 +1856,6 @@ def worker_from_file(path: str) -> int:
     return 0
 
 
-def detached_cleanup() -> None:
-    """The single-folder layout of earlier builds is deleted in a detached process, never in
-    the synchronous hook (POSIX: a double fork; Windows: ``cleanup`` as a detached process)."""
-    if is_windows():
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        subprocess.Popen(  # noqa: S603 - our own script, fixed arguments
-            [sys.executable, str(Path(__file__).resolve()), "cleanup"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=flags, close_fds=True,
-        )
-        return
-    if not launcher.can_detach():
-        return
-    try:
-        launcher.detach()  # returns only in the grandchild
-    except OSError:
-        return
-    try:
-        with contextlib.suppress(Exception), private_umask():
-            remove_legacy_layout()
-    finally:
-        os._exit(0)
-
-
 def hook_main() -> int:
     state = cheap_state()
     if state == SAVED_OFF:
@@ -1914,12 +1868,7 @@ def hook_main() -> int:
         with contextlib.suppress(Exception), private_umask():
             close_session(parse_payload(read_payload_windows() if is_windows() else launcher.read_payload()))
     if state != ON:
-        # off, another edition's exporter, or the settings unreadable: no worker; only the
-        # layout of an earlier build, if any is left, is deleted (detached)
-        with contextlib.suppress(Exception):
-            if legacy_layout():
-                detached_cleanup()
-        return 0
+        return 0  # off, another edition's exporter, or the settings unreadable: no worker
     if is_windows():
         try:
             with private_umask():
@@ -1947,10 +1896,6 @@ def main(argv: list[str] | None = None) -> int:
         command = argv[0] if argv else "hook"
         if command == "worker" and len(argv) == 2:
             return worker_from_file(argv[1])
-        if command == "cleanup":  # Windows: detached_cleanup
-            with private_umask():
-                remove_legacy_layout()
-            return 0
         if command == "hook":
             return hook_main()
     except Exception:  # noqa: BLE001 - a hook must never fail the session
