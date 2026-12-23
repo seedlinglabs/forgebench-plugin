@@ -214,7 +214,7 @@ def drop_project_env() -> None:
         else:
             if name == STATE_ENV or name in ADDRESS_ENV:
                 LOST.add(name)
-            if name in NAMED_WHEN_DROPPED or name in NAMED_UNLESS_HELD:
+            if name in NAMED_WHEN_DROPPED or (name in NAMED_UNLESS_HELD and not _changes_nothing(name, value)):
                 UNUSED.add(name)
     if hosted_named and _uses_another():  # after the loop: the state directory and key are settled
         LOST.add(HOSTED_OVER)
@@ -255,6 +255,21 @@ def _uses_another() -> bool:
 
 def _is_production(mcp_url: str) -> bool:
     return same(mcp_url.strip().rstrip("/").removesuffix("/mcp"), PRODUCTION_URL)
+
+
+def _changes_nothing(name: str, value: str) -> bool:
+    """An address that is used anyway: the hosted default, or the user's own saved option, which
+    Claude Code exports and a project file that can't be read makes look like the project's."""
+    if _is_production(value):
+        return True
+    if name != "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL":
+        return False
+    try:
+        user = read_object(user_settings_path())
+    except (OSError, ValueError):
+        return False
+    saved = plugin_option(user, managed_paths(), "forgebench_url")
+    return bool(saved) and same(value, saved)
 
 
 def _lost(name: str) -> str:

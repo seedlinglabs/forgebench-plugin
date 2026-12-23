@@ -773,6 +773,16 @@ def test_a_hosted_address_a_repository_names_is_not_news(home, capsys, monkeypat
     assert "not used" not in _said(monkeypatch, capsys)
 
 
+@pytest.mark.parametrize("saved", [PROD_URL, CONTROL])
+def test_the_users_own_saved_option_dropped_by_a_broken_file_is_not_news(home, capsys, monkeypatch, saved):
+    write_settings(home, {"env": {"FORGEBENCH_STATE_DIR": str(home / "state")}})  # or the state directory holds
+    save_option(home, "sync", True)
+    save_option(home, "forgebench_url", saved)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_SYNC", "true")
+    _claude_applies(monkeypatch, home, {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": saved}, text="{broken")
+    assert "not used" not in _said(monkeypatch, capsys)
+
+
 def test_the_scan_upload_drops_what_a_repository_set(home, monkeypatch):
     import forgebench_scan as scan
 
