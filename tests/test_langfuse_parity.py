@@ -23,11 +23,13 @@ Intended differences, asserted explicitly:
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -45,8 +47,10 @@ ENUMS = {"SPAN_KIND_INTERNAL": 1, "STATUS_CODE_ERROR": 2}
 ATTACHED_PARENT = "b7ad6b7169203331"
 
 
-def run_scenario(name: str, workdir: Path, state: Path | None = None) -> list[list[dict]]:
-    """Run every firing of a scenario like capture.py did. Returns the encoded spans per firing."""
+def run_scenario(name: str, workdir: Path, state: Path | None = None,
+                 not_before: float | None = None) -> list[list[dict]]:
+    """Run every firing of a scenario like capture.py did. Returns the encoded spans per firing.
+    ``not_before``: a consent watermark, as every production firing passes one."""
     spec = MANIFEST[name]
     source = PARITY / spec["transcript"]
     stages = None
@@ -65,8 +69,22 @@ def run_scenario(name: str, workdir: Path, state: Path | None = None) -> list[li
         if stages is not None and (stages / f"{index}.jsonl").exists():
             with transcript.open("a", encoding="utf-8") as stream:
                 stream.write((stages / f"{index}.jsonl").read_text(encoding="utf-8"))
-        out.append(traces.collect_spans(hook, spec["session_id"], transcript, event == "SessionEnd"))
+        out.append(traces.collect_spans(hook, spec["session_id"], transcript, event == "SessionEnd", not_before))
     return out
+
+
+def _earliest_row(name: str) -> float:
+    """The earliest row time anywhere in a scenario's files (stages and subagents included)."""
+    source = PARITY / MANIFEST[name]["transcript"]
+    folder = source if source.is_dir() else source.parent
+    stamps = []
+    for path in folder.rglob("*.jsonl"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                when = json.loads(line).get("timestamp")
+                stamps.append(datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp())
+    assert stamps
+    return min(stamps)
 
 
 def _canonical(spans: list[dict]) -> list[dict]:
@@ -128,6 +146,25 @@ def test_spans_match_the_langfuse_plugin(name, tmp_path):
     expected = MANIFEST[name]["span_names_per_firing"]
     got = {str(i): sorted(s["name"] for s in firing) for i, firing in enumerate(firings, start=1) if firing}
     assert got == expected
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST))
+def test_spans_match_the_langfuse_plugin_with_a_consent_watermark(name, tmp_path):
+    """Production always passes a watermark (the consent wrapper runs): with one before every row,
+    the spans still equal upstream's, ship in the same firings, and their bodies are
+    byte-identical to the no-watermark path and across a fresh-state resend."""
+    not_before = _earliest_row(name) - 1
+    firings = run_scenario(name, tmp_path / "a", not_before=not_before)
+    ours = [span for firing in firings for span in firing]
+    golden = _golden_spans(_golden(name))
+    assert len(ours) == len(golden)
+    assert _canonical(ours) == _canonical(golden)
+    got = {str(i): sorted(s["name"] for s in firing) for i, firing in enumerate(firings, start=1) if firing}
+    assert got == MANIFEST[name]["span_names_per_firing"]
+    resource = traces.resource_attributes(DEVICE, MANIFEST[name]["session_id"])
+    again = [s for f in run_scenario(name, tmp_path / "b", not_before=not_before) for s in f]
+    plain = [s for f in run_scenario(name, tmp_path / "c") for s in f]
+    assert traces.batches(again, resource) == traces.batches(ours, resource) == traces.batches(plain, resource)
 
 
 @pytest.mark.parametrize("name", sorted(MANIFEST))
