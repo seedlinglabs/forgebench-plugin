@@ -63,11 +63,14 @@ does nothing (decided before any option is looked at), and the owning edition re
 
 Opt-out removes the data. A firing that finds the gate closed for the machine deletes the outbox,
 the transcript parser's state (it holds transcript rows), queued Windows payloads and deferred
-session ends; only ``consent.json``, lock files and the log (counts and status only) stay. Each
-Claude configuration (user settings path, symlinks resolved) has its own
-``claude-traces/<profile>/`` folder, so an opt-out in one never touches another's; a folder whose
-settings file is gone is deleted after PROFILE_MAX_AGE unused, and the single-folder layout of
-earlier builds at the first firing.
+session ends; only ``consent.json`` (with ``consent-marks/``), ``profile.json``, lock files and the
+log (counts and status only) stay. Each
+Claude configuration (user settings path, symlinks resolved; on macOS's case-insensitive disks
+two spellings of one folder are two profiles) has its own ``claude-traces/<profile>/`` folder, so
+an opt-out in one never touches another's. A folder whose ``profile.json`` names a settings file
+that is gone loses everything but its consent record after PROFILE_MAX_AGE unused
+(``sweep_profiles``); a folder without one is kept. The single-folder layout of earlier builds is
+deleted by a detached process, never in the synchronous hook.
 
 Never sent: a user id (the server takes it from the key), images, Langfuse keys, and the
 metadata in ``DROPPED_METADATA`` (working directory, project, git branch, transcript paths,
@@ -101,8 +104,8 @@ replayed by a later firing, so held async turns are still flushed. Nothing is pr
 exit status is always 0.
 
 Files (under ``~/.forgebench-session-reviewer/claude-traces/<profile>/``, directories 0700,
-files 0600): ``outbox/<endpoint>/<endpoint and key>/``, ``state/`` (the parser's state and nothing else), ``consent.json``, ``profile.json``,
-``locks/`` (swept after 30 days unused), ``pending/`` (Windows), ``deferred-ends/`` and
+files 0600): ``outbox/<endpoint>/<endpoint and key>/``, ``state/`` (the parser's state and nothing else), ``consent.json``, ``consent-marks/`` (moments
+recorded while the consent lock was busy, merged into ``consent.json``), ``profile.json``, ``locks/`` (swept after 30 days unused), ``pending/`` (Windows), ``deferred-ends/`` and
 ``forgebench_traces.log`` (counts, outcomes and HTTP status only: no span names, paths, session
 ids, keys or content).
 
@@ -220,7 +223,9 @@ _log: logging.Logger | None = None
 
 def settings_key(settings: Path | None = None) -> str:
     """The user settings file of one Claude Code configuration, spelled one way: symlinks
-    resolved and, on Windows, case folded (``CLAUDE_CONFIG_DIR`` reached two ways is one profile)."""
+    resolved and, on Windows, case folded (``CLAUDE_CONFIG_DIR`` reached two ways is one profile).
+    Not case folded on macOS: on a case-insensitive disk, two spellings of one folder are two
+    profiles (each purges its own folder when it fires and finds the option saved off)."""
     return os.path.normcase(os.path.realpath(os.path.expanduser(str(settings or otel.settings_path()))))
 
 
@@ -239,16 +244,20 @@ def traces_dir() -> Path:
     return traces_root() / profile_tag()
 
 
+def legacy_layout() -> list[Path]:
+    """The single folder of earlier builds (``claude-traces/outbox``, ``state``…), if any is
+    left; symlinks are never followed or deleted."""
+    return [path for path in (traces_root() / name for name in PURGED) if path.is_dir() and not path.is_symlink()]
+
+
 def remove_legacy_layout() -> bool:
     """Earlier builds kept one folder for every configuration (``claude-traces/outbox``,
-    ``state``…); its parser state holds transcript rows. Deleted at the first firing. True if
-    anything was there."""
+    ``state``…); its parser state holds transcript rows. Deleted by the first detached worker
+    (never in the synchronous hook: a large folder takes a while). True if anything was there."""
     found = False
-    for name in PURGED:
-        path = traces_root() / name
-        if path.is_dir() and not path.is_symlink():
-            found = True
-            shutil.rmtree(path, ignore_errors=True)
+    for path in legacy_layout():
+        found = True
+        shutil.rmtree(path, ignore_errors=True)
     if found:
         log("the folder layout of an earlier build was deleted")
     return found
@@ -269,19 +278,16 @@ def note_profile() -> None:
         otel.write_json(path, record)
 
 
-def _last_use(directory: Path) -> float:
-    newest = 0.0
-    for root, _dirs, files in os.walk(directory):
-        for name in (*files, "."):
-            with contextlib.suppress(OSError):
-                newest = max(newest, os.stat(os.path.join(root, name)).st_mtime)
-    return newest
+PROFILE_KEPT = frozenset({"consent.json", PROFILE_FILE, MARKS})  # what the sweep never deletes
 
 
 def sweep_profiles(now: float | None = None) -> None:
-    """Folders of other configurations whose settings file no longer exists (a deleted
-    ``CLAUDE_CONFIG_DIR``) or is unknown, unused for PROFILE_MAX_AGE, are deleted: nothing would
-    ever fire there again to send or purge them."""
+    """Folders of other configurations whose settings file is known to be gone (``profile.json``
+    names it and it does not exist: a deleted ``CLAUDE_CONFIG_DIR``, or a volume not mounted
+    right now), unused for PROFILE_MAX_AGE, lose their batches, parser state and locks: nothing
+    may fire there again to send or purge them. Their consent record stays (``PROFILE_KEPT``), so
+    a configuration that comes back keeps its watermark and closed flag. A folder without a
+    readable ``profile.json`` (its settings path unknown) is kept as it is."""
     now = time.time() if now is None else now
     mine = traces_dir().name
     try:
@@ -296,12 +302,24 @@ def sweep_profiles(now: float | None = None) -> None:
             settings = json.loads(marker.read_text(encoding="utf-8")).get("settings")
             used = marker.stat().st_mtime
         except (OSError, ValueError, AttributeError):
-            settings, used = None, _last_use(folder)
-        if isinstance(settings, str) and settings and os.path.exists(settings):
+            continue  # its settings path is unknown: kept
+        if not isinstance(settings, str) or not settings or os.path.exists(settings):
             continue
-        if now - used > PROFILE_MAX_AGE:
-            shutil.rmtree(folder, ignore_errors=True)
-            log("the folder of a configuration that no longer exists was deleted")
+        if now - used <= PROFILE_MAX_AGE:
+            continue
+        removed = False
+        with contextlib.suppress(OSError):
+            for child in folder.iterdir():
+                if child.name in PROFILE_KEPT:
+                    continue
+                removed = True
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        child.unlink()
+        if removed:
+            log("the data of a configuration whose settings file is gone was deleted (its consent record kept)")
 
 
 def endpoint_fingerprint(endpoint: str) -> str:
@@ -769,7 +787,6 @@ def close_machine(now: float | None = None) -> None:
     """The gate is closed for the whole machine (opt-out, traces off, managed settings…): move
     the watermark and delete stored batches and parser state. Nothing at all happens (no file
     is created) on a machine that never ran the trace hook."""
-    remove_legacy_layout()
     if not traces_dir().exists():
         return
     bump_watermark(None, now, closed=True)
@@ -1733,6 +1750,7 @@ def run(payload: dict, target: tuple[str, str, str] | None = None, sleep=time.sl
 
 
 def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
+    remove_legacy_layout()
     if target is None:
         target, scope = gate()
         if target is None:
@@ -1742,7 +1760,6 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
                 close_session(payload)
             return 0
     private_dir(traces_dir())
-    remove_legacy_layout()
     note_profile()
     sweep_profiles()
     switch_account(target[0], target[1])
@@ -1860,9 +1877,32 @@ def worker_from_file(path: str) -> int:
     return 0
 
 
+def detached_cleanup() -> None:
+    """The single-folder layout of earlier builds is deleted in a detached process, never in
+    the synchronous hook (POSIX: a double fork; Windows: ``cleanup`` as a detached process)."""
+    if is_windows():
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        subprocess.Popen(  # noqa: S603 - our own script, fixed arguments
+            [sys.executable, str(Path(__file__).resolve()), "cleanup"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags, close_fds=True,
+        )
+        return
+    if not launcher.can_detach():
+        return
+    try:
+        launcher.detach()  # returns only in the grandchild
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(Exception), private_umask():
+            remove_legacy_layout()
+    finally:
+        os._exit(0)
+
+
 def hook_main() -> int:
-    with contextlib.suppress(Exception):
-        remove_legacy_layout()
     state = cheap_state()
     if state == SAVED_OFF:
         with contextlib.suppress(Exception), private_umask():
@@ -1874,7 +1914,12 @@ def hook_main() -> int:
         with contextlib.suppress(Exception), private_umask():
             close_session(parse_payload(read_payload_windows() if is_windows() else launcher.read_payload()))
     if state != ON:
-        return 0  # off, another edition's exporter, or the settings unreadable: nothing started
+        # off, another edition's exporter, or the settings unreadable: no worker; only the
+        # layout of an earlier build, if any is left, is deleted (detached)
+        with contextlib.suppress(Exception):
+            if legacy_layout():
+                detached_cleanup()
+        return 0
     if is_windows():
         try:
             with private_umask():
@@ -1902,6 +1947,10 @@ def main(argv: list[str] | None = None) -> int:
         command = argv[0] if argv else "hook"
         if command == "worker" and len(argv) == 2:
             return worker_from_file(argv[1])
+        if command == "cleanup":  # Windows: detached_cleanup
+            with private_umask():
+                remove_legacy_layout()
+            return 0
         if command == "hook":
             return hook_main()
     except Exception:  # noqa: BLE001 - a hook must never fail the session
