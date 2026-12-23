@@ -362,10 +362,11 @@ ON, SAVED_OFF, STALE_OFF = "on", "saved-off", "stale-off"  # option states
 
 
 def option_state(name: str, settings: dict) -> str:
-    """A Boolean plugin option of this edition as of now, read from its own entry only
-    (``pluginConfigs["forgebench@<its marketplace>"]``, ``otel.own_option_flag``): another
-    edition's saved values never close, purge or move anything here. SAVED_OFF: saved off in
-    that entry (that wins: the user's choice as of now). Else this process's
+    """A Boolean plugin option of this edition as of now, read from its own entry
+    (``pluginConfigs["forgebench@<the marketplace it was installed from>"]``,
+    ``otel.own_option_flag``; with no value there, a saved off in any entry that is not a known
+    other edition's): another edition's saved values never close, purge or move anything here.
+    SAVED_OFF: saved off (that wins: the user's choice as of now). Else this process's
     ``CLAUDE_PLUGIN_OPTION_<NAME>`` (its value when the session started), else a saved on, else
     the edition default: ON, or STALE_OFF (no saved "off" says so; only this process's
     environment or the default)."""

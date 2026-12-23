@@ -353,7 +353,10 @@ def test_gate(home, server, monkeypatch):
     write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
     assert traces.traces_target() is None  # Full-transcript traces saved off
     write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}}})
-    assert traces.traces_target() is not None  # another marketplace's entry: not this edition's
+    assert traces.traces_target() is None  # no own entry: an unknown marketplace's off counts (fail closed)
+    write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}},
+                                                    "forgebench@forgebench": {"options": {"transcript_traces": True}}})
+    assert traces.traces_target() is not None  # this copy's own entry says on: another entry says nothing
     write_settings(home, server.url)
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
     assert traces.traces_target() is None  # Full-transcript traces off: FB-911 native traces only
@@ -2123,3 +2126,54 @@ def test_a_firing_that_starts_no_worker_starts_nothing_at_all(home, server, monk
     monkeypatch.setattr(traces.subprocess, "Popen", lambda *a, **kw: started.append(a))
     assert traces.hook_main() == 0 and traces.main(["cleanup"]) == 0
     assert started == [] and (traces.traces_root() / "state").exists()
+
+
+# --------------------------------------------------------------------------- review round 6: own entry (Opus M1/L3)
+
+
+def _install(monkeypatch, marketplace: str | None, edition: str = "forgebench"):
+    root = Path("/x/.claude/plugins/cache") / marketplace / "forgebench" / "1.0.0" if marketplace else Path("/src/plugin")
+    monkeypatch.setattr(traces.otel, "plugin_root", lambda: root)
+    monkeypatch.setattr(traces.launcher, "manifest_default",
+                        lambda key, real=traces.launcher.manifest_default: edition if key == "marketplace" else real(key))
+
+
+def test_a_copy_installed_from_a_renamed_marketplace_reads_its_own_entry(home, server, monkeypatch):
+    """Opus M1: prod installed from ``acme-tools``: its /config off is saved under
+    ``forgebench@acme-tools``, and closes the gate at once."""
+    _install(monkeypatch, "acme-tools")
+    assert traces.otel.own_plugin_entry() == "forgebench@acme-tools"
+    write_settings(home, server.url, pluginConfigs={"forgebench@acme-tools": {"options": {"transcript_traces": False}}})
+    assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
+    write_settings(home, server.url, pluginConfigs={"forgebench@acme-tools": {"options": {"transcript_traces": True}},
+                                                    "forgebench@forgebench-dev": {"options": {"transcript_traces": False}}})
+    assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
+
+
+def test_two_prod_installs_each_read_their_own_entry(home, server, monkeypatch):
+    """Opus M1 (A2): ``forgebench@forgebench`` on and ``forgebench@forgebench-cli`` off: the copy
+    installed from ``forgebench-cli`` is off; the one from ``forgebench`` reads its own on."""
+    configs = {"forgebench@forgebench": {"options": {"transcript_traces": True}},
+               "forgebench@forgebench-cli": {"options": {"transcript_traces": False}}}
+    write_settings(home, server.url, pluginConfigs=configs)
+    _install(monkeypatch, "forgebench-cli")
+    assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
+    _install(monkeypatch, "forgebench")
+    assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
+
+
+def test_without_its_own_entry_a_saved_off_elsewhere_closes_unless_another_edition_saved_it(home, server, monkeypatch):
+    """Opus M1: outside an install folder (``--plugin-dir``) and no ``forgebench@forgebench``
+    entry: an off saved under an unknown marketplace closes (fail closed); one saved by the
+    dev or staging edition does not."""
+    _install(monkeypatch, None)
+    assert traces.otel.own_plugin_entry() == "forgebench@forgebench"
+    write_settings(home, server.url, pluginConfigs={"forgebench@acme-tools": {"options": {"transcript_traces": False}}})
+    assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
+    write_settings(home, server.url, pluginConfigs={
+        "forgebench@forgebench-dev": {"options": {"transcript_traces": False}},
+        "forgebench@forgebench-staging": {"options": {"transcript_traces": False}}})
+    assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
+    _install(monkeypatch, None, edition="forgebench-dev")  # the dev edition: prod's off is another edition's
+    write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
+    assert traces.otel.own_option_flag(traces.read_settings(), "transcript_traces") is None

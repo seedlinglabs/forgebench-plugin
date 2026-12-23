@@ -365,22 +365,52 @@ def saved_option_flag(settings: dict, name: str) -> bool | None:
     return found
 
 
+# Every edition's marketplace name (``stage_release.marketplace_name``): prod, dev, staging.
+EDITION_MARKETPLACES = ("forgebench", "forgebench-dev", "forgebench-staging")
+
+
+def plugin_root() -> Path:
+    """This copy's plugin folder (what ``CLAUDE_PLUGIN_ROOT`` names for its hooks: they run
+    ``${CLAUDE_PLUGIN_ROOT}/scripts/...``). Read from this file's own location, so an inherited
+    or foreign ``CLAUDE_PLUGIN_ROOT`` can never point it at another copy."""
+    return Path(__file__).resolve().parent.parent
+
+
+def install_marketplace(root: Path | None = None) -> str | None:
+    """The marketplace this copy was installed from: Claude Code installs a plugin in
+    ``<config>/plugins/cache/<marketplace>/<plugin>/<version>/`` and keys its ``pluginConfigs``
+    entry by that marketplace. None when this copy is not in such a folder (``--plugin-dir``, a
+    checkout)."""
+    parts = (plugin_root() if root is None else root).parts
+    if len(parts) >= 6 and parts[-5] == "plugins" and parts[-4] == "cache" and parts[-2] == "forgebench" and parts[-3]:
+        return parts[-3]
+    return None
+
+
 def own_plugin_entry() -> str:
-    """This edition's ``pluginConfigs`` key, ``forgebench@<its marketplace>``: release staging
-    writes the marketplace name into ``defaults.json`` (prod ``forgebench``, dev
-    ``forgebench-dev``, staging ``forgebench-staging``)."""
-    return "forgebench@" + (launcher.manifest_default("marketplace") or "forgebench")
+    """This copy's ``pluginConfigs`` key, ``forgebench@<its marketplace>``: the marketplace it
+    was installed from (``install_marketplace``), else the one release staging writes into
+    ``defaults.json`` (prod ``forgebench``, dev ``forgebench-dev``, staging ``forgebench-staging``)."""
+    return "forgebench@" + (install_marketplace() or launcher.manifest_default("marketplace") or "forgebench")
 
 
 def own_option_flag(settings: dict, name: str) -> bool | None:
-    """Like ``saved_option_flag``, but read from this edition's own entry only
-    (``own_plugin_entry``): another edition's saved value says nothing about this one."""
+    """Like ``saved_option_flag``, but read from this copy's own entry (``own_plugin_entry``):
+    another edition's saved value says nothing about this one. When the own entry does not save
+    the option, fail closed: False if any other ``forgebench@*`` entry that is not a known other
+    edition's (``EDITION_MARKETPLACES`` but this edition's) saves it off, else None."""
     configs = settings.get("pluginConfigs")
-    entry = configs.get(own_plugin_entry()) if isinstance(configs, dict) else None
-    options = entry.get("options") if isinstance(entry, dict) else None
-    if not isinstance(options, dict) or name not in options:
+    if not isinstance(configs, dict):
         return None
-    return str(options[name]).strip().strip("'\"").lower() in launcher.SYNC_ON
+    own = own_plugin_entry()
+    entry = configs.get(own)
+    options = entry.get("options") if isinstance(entry, dict) else None
+    if isinstance(options, dict) and name in options:
+        return str(options[name]).strip().strip("'\"").lower() in launcher.SYNC_ON
+    edition = launcher.manifest_default("marketplace") or "forgebench"
+    others = {f"forgebench@{m}" for m in EDITION_MARKETPLACES if m != edition}
+    rest = {k: v for k, v in configs.items() if k != own and k not in others}
+    return False if saved_option_flag({"pluginConfigs": rest}, name) is False else None
 
 
 def transcript_traces(settings: dict) -> bool:
