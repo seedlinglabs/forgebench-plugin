@@ -1540,7 +1540,8 @@ def test_a_compaction_summary_of_a_session_all_after_consent_is_sent(home, serve
 
 def test_history_trimmed_is_only_on_the_turns_own_generations(tmp_path):
     """The consent cut applies to the turn's session history; a subagent's generations carry its
-    own transcript's history, never cut, so they get no marker."""
+    own transcript's history (its turns from before consent are left out whole, not counted), so
+    they get no marker."""
     source = PARITY / "fixtures" / "upstream" / "nested_subagents"
     shutil.copytree(source, tmp_path / "w")
     transcript = tmp_path / "w" / "transcript.jsonl"
@@ -1926,3 +1927,42 @@ def test_a_lone_compact_boundary_does_not_swallow_the_next_prompt(home, server, 
     traces.run(payload(transcript), sleep=no_sleep)
     assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
     assert "SECRET-WHILE-OFF" not in _all_bodies(server)
+
+
+# --------------------------------------------------------------------------- review round 5: subagent transcripts (Opus M2)
+
+
+def _nested_with(tmp_path: Path, prepend: list[dict]) -> Path:
+    shutil.copytree(PARITY / "fixtures" / "upstream" / "nested_subagents", tmp_path / "n")
+    agent = tmp_path / "n" / "transcript" / "subagents" / "agent-outer-agent.jsonl"
+    agent.write_text("".join(json.dumps(r) + "\n" for r in prepend) + agent.read_text())
+    return tmp_path / "n" / "transcript.jsonl"
+
+
+def _nested_spans(tmp_path: Path, transcript: Path, not_before: float | None) -> list[dict]:
+    hook = traces.load_hook({}, tmp_path / f"state-{not_before}")
+    spans = []
+    for event in ("Stop", "SessionEnd"):
+        spans += traces.collect_spans(hook, "session-nested", transcript, event == "SessionEnd", not_before)
+    return spans
+
+
+def test_a_subagent_transcript_never_sends_its_rows_from_before_consent(tmp_path):
+    """Opus M2 (R11): a subagent launched after consent whose transcript starts with rows copied
+    from an earlier conversation (their original, pre-consent times): those turns are left out
+    of its spans and of its later turns' history; the rest of the subagent is sent as before."""
+    copied = [
+        {"type": "user", "timestamp": "2025-12-01T00:00:00.000Z", "sessionId": "session-nested", "agentId": "outer-agent",
+         "uuid": "copied-u", "message": {"role": "user", "content": "PRE-CONSENT-SECRET copied from the parent"}},
+        {"type": "assistant", "timestamp": "2025-12-01T00:00:01.000Z", "sessionId": "session-nested",
+         "agentId": "outer-agent", "uuid": "copied-a", "requestId": "req-copied",
+         "message": {"id": "msg-copied", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "PRE-CONSENT-REPLY"}], "usage": {"input_tokens": 1, "output_tokens": 1}}},
+    ]
+    cutoff = time.mktime(time.strptime("2026-01-01T00:00:00", "%Y-%m-%dT%H:%M:%S")) - time.timezone
+    text = json.dumps(_nested_spans(tmp_path / "a", _nested_with(tmp_path / "a", copied), cutoff))
+    assert "PRE-CONSENT" not in text
+    clean = _nested_spans(tmp_path / "b", _nested_with(tmp_path / "b", []), cutoff)
+    assert text == json.dumps(clean)  # nothing else changed: the same spans as without the copied rows
+    assert any(s["name"] == "Subagent LLM Call" for s in clean)
+    assert json.dumps(clean) == json.dumps(_nested_spans(tmp_path / "c", _nested_with(tmp_path / "c", []), None))

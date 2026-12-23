@@ -46,7 +46,9 @@ known (``compaction_starts``). A summary of earlier content written after the wa
 auto-compaction, ``/compact`` and its reply) is replaced by COMPACT_PLACEHOLDER and the rest of
 its turn is sent; one written before it is skipped with its turn. Their messages are also left out of later
 turns' generation input history (``ConsentHistory``); ``history_trimmed`` (on the turn's own
-generations only) counts them together with the messages dropped for size. This covers what the
+generations only) counts them together with the messages dropped for size. A subagent's (or
+workflow agent's) own transcript follows the same rule: its turns that started before the
+watermark are left out of its spans and its history (``emit_subagent_observations``). This covers what the
 hook builds from the transcript: a reply the model wrote after consent may still quote earlier
 content.
 
@@ -882,7 +884,8 @@ def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
 def _wrap(hook: Any) -> None:
     """Module attributes the vendored code looks up at call time; the vendored file is unchanged."""
     context: dict[str, Any] = {"watermark": None, "pending": None, "skipped": 0, "history_cut": {},
-                               "summaries": {}, "cut": 0, "depth": 0, "summaries_cut": 0}
+                               "summaries": {}, "cut": 0, "depth": 0, "summaries_cut": 0,
+                               "subagent_filter": None}
     hook._forgebench = context
     real_emit_turn = hook.emit_turn
     real_save = hook.save_session_state
@@ -890,6 +893,8 @@ def _wrap(hook: Any) -> None:
     real_turn_messages = hook.build_turn_history_messages
     real_turn_observations = hook.emit_turn_observations
     real_generation = hook.emit_generation_observation
+    real_subagent = hook.emit_subagent_observations
+    real_build_turns = hook.build_turns
 
     SEND, CUT, SKIP = "send", "cut", "skip"
 
@@ -897,16 +902,17 @@ def _wrap(hook: Any) -> None:
         started = hook.parse_timestamp(row)
         return started is not None and started.timestamp() >= context["watermark"]
 
-    def consent_of(turn: Any) -> str:
+    def consent_of(turn: Any, summaries: dict | None = None) -> str:
         """SEND: the turn started after the watermark. SKIP: it started before (or has no start
         time: never assumed after). CUT: it opens with a compaction summary of earlier content
         (``compaction_starts``: from before the watermark, or unknown) but the summary itself was
         written after the watermark (auto-compaction in the middle of a turn, ``/compact`` and
         the reply): the summary is left out, the rest of the turn is sent."""
+        summaries = context["summaries"] if summaries is None else summaries
         row = turn.user_msg
         uuid_ = row.get("uuid")
-        if uuid_ in context["summaries"] or is_compaction_summary(row):
-            started = context["summaries"].get(uuid_)
+        if uuid_ in summaries or is_compaction_summary(row):
+            started = summaries.get(uuid_)
             if started is not None and started >= context["watermark"]:
                 return SEND
             return CUT if started_after(row) and turn.assistant_msgs else SKIP
@@ -938,6 +944,36 @@ def _wrap(hook: Any) -> None:
             return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
         finally:
             context["cut"] = 0
+
+    def emit_subagent_observations(langfuse, parent_otel_span, subagent, *args, **kwargs):
+        """A subagent's (or workflow agent's) own transcript, by the same rule as the main one:
+        its turns that started before the watermark (rows copied from an earlier conversation
+        keep their times) are left out, of its spans and of its later turns' history; a
+        compaction summary of earlier content is cut (``consent_of``)."""
+        if context["watermark"] is None:
+            return real_subagent(langfuse, parent_otel_span, subagent, *args, **kwargs)
+        path = subagent.get("path") if isinstance(subagent, dict) else None
+        summaries = compaction_starts(hook, path) if isinstance(path, Path) else {}
+        previous = context["subagent_filter"]
+        context["subagent_filter"] = summaries  # used by this agent's own build_turns call
+        try:
+            return real_subagent(langfuse, parent_otel_span, subagent, *args, **kwargs)
+        finally:
+            context["subagent_filter"] = previous
+
+    def build_turns(rows, *args, **kwargs):
+        turns = real_build_turns(rows, *args, **kwargs)
+        summaries, context["subagent_filter"] = context["subagent_filter"], None
+        if summaries is None:
+            return turns  # the main transcript: emit_turn and ConsentHistory decide
+        kept = []
+        for turn in turns:
+            verdict = consent_of(turn, summaries)
+            if verdict == SKIP:
+                context["skipped"] += 1
+            else:
+                kept.append(without_summary(turn) if verdict == CUT else turn)
+        return kept
 
     def emit_turn_observations(*args, **kwargs):
         context["depth"] += 1  # 1: the turn's own steps; deeper: a subagent's or workflow agent's
@@ -1020,6 +1056,8 @@ def _wrap(hook: Any) -> None:
     hook.emit_turn = emit_turn
     hook.emit_turn_observations = emit_turn_observations
     hook.emit_generation_observation = emit_generation_observation
+    hook.emit_subagent_observations = emit_subagent_observations
+    hook.build_turns = build_turns
     hook.build_session_history = build_session_history
     hook.EmissionCursor = EmissionCursor
     hook.save_session_state = save_session_state
