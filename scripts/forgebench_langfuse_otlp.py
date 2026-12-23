@@ -9,8 +9,11 @@ names, parent links, times, status, flags and ``langfuse.*`` attributes, in the 
 encoding (see the FB-2166 wire contract; tests/langfuse_parity/ holds the captured goldens).
 
 Differences from the SDK, on purpose:
-- span ids are deterministic (sha256 of the trace id, the parent's id and the observation's
-  identity), so running the hook twice on the same transcript gives byte-identical spans;
+- span ids are deterministic (sha256 of the trace id, the parent's id, the observation's
+  identity and its emission key, e.g. ``gen:<message id>`` or ``tool:<tool_use id>``), so running
+  the hook twice on the same transcript gives byte-identical spans, and two observations that
+  look alike still get different ids when different hook firings emit them. Local file paths
+  never go into an id;
 - no user id, no images (no ``LangfuseMedia``), no Langfuse keys, no network.
 
 Python 3.10+, stdlib only.
@@ -42,9 +45,22 @@ FLAG_HAS_IS_REMOTE = 0x100
 FLAG_IS_REMOTE = 0x200
 
 # Metadata keys that identify an observation within its parent (tool_use id, message index,
-# subagent transcript, workflow agent, turn number). Content never goes into an id.
-IDENTITY_METADATA = ("tool_id", "assistant_index", "transcript_path", "workflow_agent_id",
-                     "workflow_run_id", "turn_number")
+# workflow agent, turn number). Content and local paths never go into an id.
+IDENTITY_METADATA = ("tool_id", "assistant_index", "workflow_agent_id", "workflow_run_id", "turn_number")
+
+# The emission key (the vendored hook's EmissionCursor key) of the observation about to be
+# created: set by the cursor when it allows an emission, taken by the next span that gets an id.
+_emission_key: contextvars.ContextVar = contextvars.ContextVar("forgebench_emission_key", default=None)
+
+
+def set_emission_key(key: Optional[str]) -> None:
+    _emission_key.set(key)
+
+
+def take_emission_key() -> Optional[str]:
+    key = _emission_key.get()
+    _emission_key.set(None)
+    return key
 
 
 def _hex_id(*parts: Any, bits: int) -> int:
@@ -279,7 +295,7 @@ class _Tracer:
         parent_id = span.parent.span_id if span.parent is not None else None
         base = ["forgebench-span", format(span.trace_id, "032x"),
                 format(parent_id, "016x") if parent_id is not None else None,
-                span.name, as_type, span.start_time, identity]
+                span.name, as_type, span.start_time, identity, take_emission_key()]
         span_id = _hex_id(*base, bits=64)
         n = 1
         while span_id in self.issued:  # same identity twice in one run: keep them apart, stably
