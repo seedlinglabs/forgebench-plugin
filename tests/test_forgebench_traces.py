@@ -1715,3 +1715,37 @@ def test_a_configuration_reached_through_a_symlink_is_one_profile(home, tmp_path
     link.symlink_to(real)
     assert traces.profile_tag(real / "settings.json") == traces.profile_tag(link / "settings.json")
     assert traces.profile_tag(real / "settings.json") == traces.profile_tag(real / "." / "settings.json")
+
+
+# --------------------------------------------------------------------------- review round 5: editions (Sonnet M1)
+
+
+@pytest.mark.parametrize("owner", ["forgebench", "forgebench-dev"])
+def test_the_owning_edition_reads_only_its_own_saved_options(home, server, tmp_path, monkeypatch, owner):
+    """Sonnet M1 (round 4): the owning edition has Full-transcript traces saved on; the other
+    edition, installed beside it with its defaults, has them saved off. The owner's hook neither
+    deletes its outbox nor moves its watermark, and still sends; its own saved off still closes."""
+    other = "forgebench-dev" if owner == "forgebench" else "forgebench"
+    monkeypatch.setattr(traces.launcher, "manifest_default",
+                        lambda key, real=traces.launcher.manifest_default: owner if key == "marketplace" else real(key))
+    assert traces.otel.own_plugin_entry() == f"forgebench@{owner}"
+    transcript, before = _stashed_and_watermark(home, server, tmp_path)
+    server.requests.clear()
+    write_settings(home, server.url, pluginConfigs={
+        f"forgebench@{owner}": {"options": {"transcript_traces": True, "telemetry": True}},
+        f"forgebench@{other}": {"options": {"transcript_traces": False, "telemetry": False}}})
+    monkeypatch.setattr(traces.launcher, "can_detach", lambda: False)  # hook_main: the cheap path only
+    assert traces.cheap_state() == traces.ON
+    assert traces.hook_main() == 0
+    assert traces.otel.main(["announce"]) == 0
+    consent = json.loads(traces.consent_path().read_text())
+    assert consent["not_before"] == before and not consent.get("closed")
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert traces.gate()[1] == traces.OPEN
+    traces.run(payload(transcript), sleep=no_sleep)  # the worker: nothing deleted either
+    assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
+    assert (traces.traces_dir() / "state").exists()
+    write_settings(home, server.url, pluginConfigs={
+        f"forgebench@{owner}": {"options": {"transcript_traces": False}},
+        f"forgebench@{other}": {"options": {"transcript_traces": True}}})
+    assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE

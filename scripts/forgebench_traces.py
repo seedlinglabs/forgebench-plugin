@@ -15,8 +15,8 @@ agents, levels and timings from the transcript). The Langfuse SDK is replaced by
 
 Consent. Runs only while all of these hold, checked again at every firing: the plugin's
 Telemetry and Full-transcript traces (``transcript_traces``, default off) settings are on (a
-value saved off in Claude Code's user settings, ``pluginConfigs["forgebench@…"].options``, which is
-where ``/config`` stores them, wins over this session's environment; see "Settings" below), no organisation-managed
+value saved off in Claude Code's user settings, ``pluginConfigs["forgebench@<marketplace>"].options``
+(this edition's own entry only), which is where ``/config`` stores them, wins over this session's environment; see "Settings" below), no organisation-managed
 settings configure telemetry, Claude Code's settings carry the plugin's own exporter with trace
 capture through this hook (Claude Code's own trace export off), and this running session's
 environment matches (prompt logging on, the same endpoint, no native trace export). Never both:
@@ -52,7 +52,8 @@ machine. An option off only in this process's environment (a session started bef
 saved on) closes this session only: nothing is deleted. Settings that cannot be read right now
 (empty, mid-write, not a JSON object) or a missing key skip the firing and change nothing. With
 two editions installed side by side, the hook of the edition whose URL the exporter does not use
-does nothing (decided before any option is looked at).
+does nothing (decided before any option is looked at), and the owning edition reads only its own
+``pluginConfigs`` entry: the other edition's saved values never close, purge or move anything.
 
 Opt-out removes the data. A firing that finds the gate closed for the machine deletes the outbox,
 the transcript parser's state (it holds transcript rows), queued Windows payloads and deferred
@@ -352,12 +353,14 @@ ON, SAVED_OFF, STALE_OFF = "on", "saved-off", "stale-off"  # option states
 
 
 def option_state(name: str, settings: dict) -> str:
-    """A Boolean plugin option as of now. SAVED_OFF: a value saved off in the user settings (that
-    wins: the user's choice as of now). Else this process's ``CLAUDE_PLUGIN_OPTION_<NAME>`` (its
-    value when the session started), else a saved on (Boolean or string), else other saved values
-    and the edition default: ON, or STALE_OFF (no saved "off" says so; only this process's
+    """A Boolean plugin option of this edition as of now, read from its own entry only
+    (``pluginConfigs["forgebench@<its marketplace>"]``, ``otel.own_option_flag``): another
+    edition's saved values never close, purge or move anything here. SAVED_OFF: saved off in
+    that entry (that wins: the user's choice as of now). Else this process's
+    ``CLAUDE_PLUGIN_OPTION_<NAME>`` (its value when the session started), else a saved on, else
+    the edition default: ON, or STALE_OFF (no saved "off" says so; only this process's
     environment or the default)."""
-    saved = otel.saved_option_flag(settings, name)
+    saved = otel.own_option_flag(settings, name)
     if saved is False:
         return SAVED_OFF
     value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name.upper()}", "")
@@ -365,7 +368,7 @@ def option_state(name: str, settings: dict) -> str:
         return ON if launcher.unquote(value).strip().lower() in launcher.SYNC_ON else STALE_OFF
     if saved is True:
         return ON
-    return ON if (launcher.option(name) or "false").strip().lower() in launcher.SYNC_ON else STALE_OFF
+    return ON if (launcher.manifest_default(name) or "false").strip().lower() in launcher.SYNC_ON else STALE_OFF
 
 
 def option_on(name: str, settings: dict) -> bool:

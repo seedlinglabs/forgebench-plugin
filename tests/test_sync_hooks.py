@@ -132,7 +132,8 @@ def test_install_dialog_asks_only_sync_and_url_defaults_live_beside_the_manifest
     assert config["transcript_traces"]["type"] == "boolean" and config["transcript_traces"]["default"] is False
     assert config["sync"]["type"] == "boolean" and config["sync"]["default"] is True  # D15: on for compatibility
     defaults = _json(".claude-plugin/defaults.json")
-    assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp"}
+    assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp",
+                        "marketplace": "forgebench"}
     for key, option in config.items():
         assert option["type"] in {"string", "boolean"} and option["title"] and option["description"], key
         assert option.get("required") is False, key

@@ -365,6 +365,24 @@ def saved_option_flag(settings: dict, name: str) -> bool | None:
     return found
 
 
+def own_plugin_entry() -> str:
+    """This edition's ``pluginConfigs`` key, ``forgebench@<its marketplace>``: release staging
+    writes the marketplace name into ``defaults.json`` (prod ``forgebench``, dev
+    ``forgebench-dev``, staging ``forgebench-staging``)."""
+    return "forgebench@" + (launcher.manifest_default("marketplace") or "forgebench")
+
+
+def own_option_flag(settings: dict, name: str) -> bool | None:
+    """Like ``saved_option_flag``, but read from this edition's own entry only
+    (``own_plugin_entry``): another edition's saved value says nothing about this one."""
+    configs = settings.get("pluginConfigs")
+    entry = configs.get(own_plugin_entry()) if isinstance(configs, dict) else None
+    options = entry.get("options") if isinstance(entry, dict) else None
+    if not isinstance(options, dict) or name not in options:
+        return None
+    return str(options[name]).strip().strip("'\"").lower() in launcher.SYNC_ON
+
+
 def transcript_traces(settings: dict) -> bool:
     """The Full-transcript traces setting (opt-in, default off). Hooks get it as
     ``CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES`` (its value when the process started); a skill's

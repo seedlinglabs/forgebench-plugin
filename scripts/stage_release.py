@@ -64,6 +64,11 @@ def require_production_url(plugin_dir: Path) -> None:
         )
 
 
+def marketplace_name(edition: str) -> str:
+    """A distinct marketplace name lets a non-prod edition install beside prod (forgebench@forgebench-dev)."""
+    return "forgebench" if edition == "prod" else f"forgebench-{edition}"
+
+
 def apply_edition(plugin_dir: Path, edition: str, build: str) -> None:
     """Point a staged copy at its environment and mark its version as a prerelease."""
     manifest_path = plugin_dir / ".claude-plugin/plugin.json"
@@ -74,6 +79,8 @@ def apply_edition(plugin_dir: Path, edition: str, build: str) -> None:
     defaults = json.loads(defaults_path.read_text())
     defaults["forgebench_url"] = EDITION_URLS[edition]
     defaults["mcp_url"] = f"{EDITION_URLS[edition]}/mcp"
+    # The edition's own pluginConfigs key (forgebench@<marketplace>): its hooks read only that entry.
+    defaults["marketplace"] = marketplace_name(edition)
     defaults_path.write_text(json.dumps(defaults, indent=2) + "\n")
     mcp_path = plugin_dir / ".mcp.json"
     mcp = json.loads(mcp_path.read_text())
@@ -100,14 +107,12 @@ def stage(source: Path, destination: Path, edition: str = "prod", build: str = "
     shutil.copytree(source, plugin_destination, ignore=_ignore_dev_artifacts(source))
     if edition != "prod":
         apply_edition(plugin_destination, edition, build)
-    # A distinct marketplace name lets a non-prod edition install beside prod (forgebench@forgebench-dev).
-    marketplace_name = "forgebench" if edition == "prod" else f"forgebench-{edition}"
     marketplace_dir = destination / ".claude-plugin"
     marketplace_dir.mkdir()
     (marketplace_dir / "marketplace.json").write_text(
         json.dumps(
             {
-                "name": marketplace_name,
+                "name": marketplace_name(edition),
                 "owner": {"name": "forgebench", "url": "https://forgebench.ai"},
                 "description": f"The forgebench Claude Code plugin marketplace ({edition}).",
                 "plugins": [
