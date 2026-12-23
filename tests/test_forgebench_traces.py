@@ -1441,16 +1441,20 @@ def test_missing_parents_are_created_private_whatever_the_umask(home):
 
 
 def _compaction(when: float, text: str, trigger: str = "auto", flagged: bool = True, reply: bool = True,
-                n: str = "c") -> list[dict]:
-    """What Claude Code writes when it compacts: a ``compact_boundary`` row, the summary as a user
-    row (``isCompactSummary``), and (auto-compaction mid-turn, or a resumed model) a reply."""
+                n: str = "c", parent: str | None = None) -> list[dict]:
+    """What Claude Code writes when it compacts: a ``compact_boundary`` row (``logicalParentUuid``:
+    the last row it summarises, ``parent``), the summary as a user row linked to it
+    (``parentUuid``, ``isCompactSummary``), and (auto-compaction mid-turn, or a resumed model) a
+    reply."""
     summary = {"type": "user", "timestamp": iso(when + 0.5), "sessionId": "session-simple", "uuid": f"summary-{n}",
+               "parentUuid": f"boundary-{n}",
                "message": {"role": "user", "content": "Summary of the conversation so far: " + text}}
     if flagged:
         summary.update({"isCompactSummary": True, "isVisibleInTranscriptOnly": True})
         summary["message"]["content"] = f"{traces.COMPACT_TEXT} that ran out of context. " + text
     rows = [{"type": "system", "subtype": "compact_boundary", "timestamp": iso(when), "sessionId": "session-simple",
-             "uuid": f"boundary-{n}", "content": "Conversation compacted", "compactMetadata": {"trigger": trigger}},
+             "uuid": f"boundary-{n}", "parentUuid": None, "logicalParentUuid": parent,
+             "content": "Conversation compacted", "compactMetadata": {"trigger": trigger}},
             summary]
     if reply:
         rows.append({"type": "assistant", "timestamp": iso(when + 1), "sessionId": "session-simple",
@@ -1490,12 +1494,14 @@ def test_a_compaction_summary_of_content_from_while_off_is_never_sent(home, serv
     transcript = _on_off_on_with_secret(home, server, tmp_path)
     now = time.time()
     append_turn(transcript, 3, now)
-    _append_rows(transcript, _compaction(now + 2, "the user shared SECRET-WHILE-OFF earlier", trigger, flagged))
+    _append_rows(transcript, _compaction(now + 2, "the user shared SECRET-WHILE-OFF earlier", trigger, flagged,
+                                         parent="assistant-new-3"))
     traces.run(payload(transcript), sleep=no_sleep)
     append_turn(transcript, 4, now + 5)
     traces.run(payload(transcript), sleep=no_sleep)
-    assert sent_prompts(server) == ["Say hello.", "Prompt 3.", "Prompt 4."]
-    assert "SECRET-WHILE-OFF" not in _all_bodies(server)
+    # the summary is left out; the reply written after it (the rest of turn 3) is sent
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3.", traces.COMPACT_PLACEHOLDER, "Prompt 4."]
+    assert "SECRET-WHILE-OFF" not in _all_bodies(server) and "Continuing." in _all_bodies(server)
 
 
 def test_a_compaction_summary_of_a_resumed_pre_opt_in_session_is_never_sent(home, server, tmp_path):
@@ -1509,10 +1515,10 @@ def test_a_compaction_summary_of_a_resumed_pre_opt_in_session_is_never_sent(home
     time.sleep(0.02)
     now = time.time()
     append_turn(transcript, 3, now)
-    _append_rows(transcript, _compaction(now + 2, "earlier the user pasted PRE-CONSENT-SECRET"))
+    _append_rows(transcript, _compaction(now + 2, "earlier the user pasted PRE-CONSENT-SECRET", parent="assistant-new-3"))
     append_turn(transcript, 4, now + 5)
     traces.run(payload(transcript), sleep=no_sleep)
-    assert sent_prompts(server) == ["Prompt 3.", "Prompt 4."]
+    assert sent_prompts(server) == ["Prompt 3.", traces.COMPACT_PLACEHOLDER, "Prompt 4."]
     assert "PRE-CONSENT-SECRET" not in _all_bodies(server)
 
 
@@ -1523,7 +1529,7 @@ def test_a_compaction_summary_of_a_session_all_after_consent_is_sent(home, serve
     transcript = tmp_path / "t.jsonl"
     now = time.time()
     append_turn(transcript, 1, now - 60)
-    _append_rows(transcript, _compaction(now - 30, "the user said hello"))
+    _append_rows(transcript, _compaction(now - 30, "the user said hello", parent="assistant-new-1"))
     traces.run(payload(transcript), sleep=no_sleep)
     assert sent_prompts(server)[0] == "Prompt 1."
     assert any(p.startswith(traces.COMPACT_TEXT) for p in sent_prompts(server))
@@ -1852,3 +1858,71 @@ def test_a_side_record_never_lowers_a_later_closed_moment(home):
         pass
     assert data["closed_at"] == now - 10 and data["closed"] is True and data["not_before"] == now - 50
     assert not list(traces.marks_dir().glob("*.json"))
+
+
+# --------------------------------------------------------------------------- review round 5: compaction (Opus M1, Sonnet L1/L2)
+
+
+@pytest.mark.parametrize("with_boundary", [True, False])
+def test_a_file_that_starts_at_a_compaction_never_sends_its_summary(home, server, tmp_path, with_boundary):
+    """Opus M1 (R1): a resume or fork that copied only the chain after the last compaction: the
+    file starts with the boundary (or, older builds, the flagged summary alone) and the summary
+    (written after consent). What it summarises is not in the file: unknown, so the summary is
+    left out; its reply and later turns are sent."""
+    write_settings(home, server.url, consent=False)
+    traces.bump_watermark()  # consent now
+    time.sleep(0.02)
+    now = time.time()
+    transcript = tmp_path / "t.jsonl"
+    rows = _compaction(now, "the user pasted PRE-CONSENT-SECRET", parent="not-in-this-file")
+    _append_rows(transcript, rows if with_boundary else rows[1:])
+    append_turn(transcript, 2, now + 3)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == [traces.COMPACT_PLACEHOLDER, "Prompt 2."]
+    assert "PRE-CONSENT-SECRET" not in _all_bodies(server) and "Continuing." in _all_bodies(server)
+
+
+def test_a_summary_whose_boundary_points_outside_the_file_is_never_sent(home, server, tmp_path):
+    """Opus M1: rows before the summary are in the file, all after consent, but the boundary's
+    ``logicalParentUuid`` (the last row it summarises) is not: the summary covers rows this file
+    does not hold, so it is left out."""
+    write_settings(home, server.url, consent=False)
+    traces.bump_watermark(now=time.time() - 3600)
+    transcript = tmp_path / "t.jsonl"
+    now = time.time()
+    append_turn(transcript, 1, now - 60)
+    _append_rows(transcript, _compaction(now - 30, "the user pasted PRE-CONSENT-SECRET", parent="elsewhere"))
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 1.", traces.COMPACT_PLACEHOLDER]
+    assert "PRE-CONSENT-SECRET" not in _all_bodies(server)
+
+
+@pytest.mark.parametrize("flag", ["isCompactSummary", "isVisibleInTranscriptOnly"])
+def test_a_summary_known_only_by_its_flag_is_never_sent(home, server, tmp_path, flag):
+    """Sonnet L1: a summary row with its flag only (other wording, no boundary before it) that
+    covers content from while traces were off: not sent, as a turn or in later history."""
+    transcript = _on_off_on_with_secret(home, server, tmp_path)
+    now = time.time()
+    append_turn(transcript, 3, now)
+    _append_rows(transcript, [{"type": "user", "timestamp": iso(now + 2), "sessionId": "session-simple",
+                               "uuid": "flagged-summary", flag: True,
+                               "message": {"role": "user", "content": "Condensed notes: SECRET-WHILE-OFF was shared"}},
+                              _compaction(now + 2, "", n="r")[2]])  # the reply
+    append_turn(transcript, 4, now + 5)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert "SECRET-WHILE-OFF" not in _all_bodies(server)
+    assert sent_prompts(server)[0] == "Say hello." and sent_prompts(server)[-1] == "Prompt 4."
+
+
+def test_a_lone_compact_boundary_does_not_swallow_the_next_prompt(home, server, tmp_path):
+    """Sonnet L2: a ``compact_boundary`` with no summary after it (the next row is an ordinary
+    prompt, not linked to it): that prompt's turn, after consent, is sent."""
+    transcript = _on_off_on_with_secret(home, server, tmp_path)
+    now = time.time()
+    _append_rows(transcript, [{"type": "system", "subtype": "compact_boundary", "timestamp": iso(now),
+                               "sessionId": "session-simple", "uuid": "lone-boundary", "parentUuid": None,
+                               "logicalParentUuid": "assistant-new-2", "content": "Conversation compacted"}])
+    append_turn(transcript, 3, now + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+    assert "SECRET-WHILE-OFF" not in _all_bodies(server)

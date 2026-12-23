@@ -41,7 +41,10 @@ A stored value that is not a finite number counts as now (fail closed); a waterm
 resumed session, turns from while it was off, turns Claude Code already exported) are skipped
 while the transcript position still advances, so they are never sent later either; a turn whose
 prompt has no timestamp is skipped too. A compaction summary counts as starting when the
-earliest row it summarises did (``compaction_starts``). Their messages are also left out of later
+earliest row before it in the file did, or as unknown (before consent) when that cannot be
+known (``compaction_starts``). A summary of earlier content written after the watermark (mid-turn
+auto-compaction, ``/compact`` and its reply) is replaced by COMPACT_PLACEHOLDER and the rest of
+its turn is sent; one written before it is skipped with its turn. Their messages are also left out of later
 turns' generation input history (``ConsentHistory``); ``history_trimmed`` (on the turn's own
 generations only) counts them together with the messages dropped for size. This covers what the
 hook builds from the transcript: a reply the model wrote after consent may still quote earlier
@@ -123,6 +126,7 @@ Python 3.10+, stdlib only.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import email.utils
 import hashlib
 import importlib.util
@@ -809,6 +813,9 @@ def _log_category(message: Any) -> str:
 
 COMPACT_BOUNDARY = "compact_boundary"
 COMPACT_TEXT = "This session is being continued from a previous conversation"
+# What a turn that opens with a compaction summary of earlier content (from before consent, or
+# not placed) carries instead of the summary; the rest of that turn (its replies) is sent.
+COMPACT_PLACEHOLDER = "[compaction summary not sent: it covers conversation from before consent]"
 
 
 def is_compaction_summary(row: dict) -> bool:
@@ -825,43 +832,57 @@ def is_compaction_summary(row: dict) -> bool:
 
 
 def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
-    """For each compaction summary in the whole transcript (``is_compaction_summary``, or the
-    first prompt-like user row after a ``compact_boundary`` row): the earliest start of anything
-    it summarises, i.e. of every message row before it (forked or resumed content included),
-    and its own. None when one of them has no timestamp (never assumed after consent). A turn
-    that opens with such a row is treated as having started then, so a summary of content from
-    before consent, or from while traces were off, is never sent nor kept in later history."""
+    """For each compaction summary in the whole transcript: the earliest start of anything it
+    summarises, i.e. of every message row before it in this file (forked or resumed content
+    included), and its own. A summary is a prompt-like user row that ``is_compaction_summary``,
+    or the message row right after a ``compact_boundary`` row whose ``parentUuid`` is that
+    boundary (a boundary followed by anything else marks nothing: that row is an ordinary
+    prompt). None ("unknown", never assumed after consent) when the summary or a row before it
+    has no timestamp, when no message row comes before it in this file (a file that starts at
+    the compaction: what it summarises is not here), or when its boundary's
+    ``logicalParentUuid`` (the last row it summarises) is not in this file."""
     rows = hook.read_subagent_jsonl(transcript) or []
     out: dict[str, float | None] = {}
     earliest: float | None = math.inf
-    after_boundary = False
+    seen: set = set()
+    boundary: dict | None = None  # a compact_boundary no message row has followed yet
     for row in rows:
         if not isinstance(row, dict):
             continue
+        uuid_ = row.get("uuid") if isinstance(row.get("uuid"), str) and row.get("uuid") else None
         if row.get("type") == "system" and row.get("subtype") == COMPACT_BOUNDARY:
-            after_boundary = True
+            boundary = row
+            if uuid_:
+                seen.add(uuid_)
             continue
         role = hook.get_user_or_assistant_role_from_row(row)
         if role not in ("user", "assistant"):
+            if uuid_:
+                seen.add(uuid_)
             continue
         stamp = hook.parse_timestamp(row)
         own = stamp.timestamp() if stamp is not None else None
         prompt = (role == "user" and not row.get("isMeta") and not hook.is_tool_result(row)
                   and not hook.is_task_notification_row(row))
-        if prompt and (after_boundary or is_compaction_summary(row)):
-            start = None if earliest is None or own is None else min(earliest, own)
-            if isinstance(row.get("uuid"), str) and row["uuid"]:
-                out[row["uuid"]] = start
-            after_boundary = False
+        linked = (boundary is not None and isinstance(boundary.get("uuid"), str) and bool(boundary.get("uuid"))
+                  and row.get("parentUuid") == boundary.get("uuid"))
+        if prompt and (is_compaction_summary(row) or linked):
+            unknown = (earliest is None or earliest == math.inf or own is None
+                       or (boundary is not None and boundary.get("logicalParentUuid") not in seen))
+            if uuid_:
+                out[uuid_] = None if unknown else min(earliest, own)
+        boundary = None
         if earliest is not None:
             earliest = None if own is None else min(earliest, own)
+        if uuid_:
+            seen.add(uuid_)
     return out
 
 
 def _wrap(hook: Any) -> None:
     """Module attributes the vendored code looks up at call time; the vendored file is unchanged."""
     context: dict[str, Any] = {"watermark": None, "pending": None, "skipped": 0, "history_cut": {},
-                               "summaries": {}, "cut": 0, "depth": 0}
+                               "summaries": {}, "cut": 0, "depth": 0, "summaries_cut": 0}
     hook._forgebench = context
     real_emit_turn = hook.emit_turn
     real_save = hook.save_session_state
@@ -870,27 +891,48 @@ def _wrap(hook: Any) -> None:
     real_turn_observations = hook.emit_turn_observations
     real_generation = hook.emit_generation_observation
 
-    def before_consent(turn: Any) -> bool:
-        """The turn started before the watermark (or has no start time: never assumed after). A
-        turn that opens with a compaction summary started when the earliest row it summarises
-        did (``compaction_starts``)."""
+    SEND, CUT, SKIP = "send", "cut", "skip"
+
+    def started_after(row: dict) -> bool:
+        started = hook.parse_timestamp(row)
+        return started is not None and started.timestamp() >= context["watermark"]
+
+    def consent_of(turn: Any) -> str:
+        """SEND: the turn started after the watermark. SKIP: it started before (or has no start
+        time: never assumed after). CUT: it opens with a compaction summary of earlier content
+        (``compaction_starts``: from before the watermark, or unknown) but the summary itself was
+        written after the watermark (auto-compaction in the middle of a turn, ``/compact`` and
+        the reply): the summary is left out, the rest of the turn is sent."""
         row = turn.user_msg
         uuid_ = row.get("uuid")
-        if uuid_ in context["summaries"]:
-            started = context["summaries"][uuid_]
-            return started is None or started < context["watermark"]
-        if is_compaction_summary(row):
-            return True  # a summary the scan could not place: never assumed after
-        started = hook.parse_timestamp(row)
-        return started is None or started.timestamp() < context["watermark"]
+        if uuid_ in context["summaries"] or is_compaction_summary(row):
+            started = context["summaries"].get(uuid_)
+            if started is not None and started >= context["watermark"]:
+                return SEND
+            return CUT if started_after(row) and turn.assistant_msgs else SKIP
+        return SEND if started_after(row) else SKIP
+
+    def before_consent(turn: Any) -> bool:
+        return consent_of(turn) == SKIP
+
+    def without_summary(turn: Any) -> Any:
+        """The turn as sent: its user message (the summary) replaced by COMPACT_PLACEHOLDER; the
+        uuid and times stay, so its ids and timing are upstream's."""
+        message = turn.user_msg.get("message") if isinstance(turn.user_msg.get("message"), dict) else {}
+        row = {**turn.user_msg, "message": {**message, "role": "user", "content": COMPACT_PLACEHOLDER}}
+        return dataclasses.replace(turn, user_msg=row)
 
     def emit_turn(langfuse, session_id, turn_num, turn, *args, progress=None, **kwargs):
         otlp.set_emission_key(None)  # the root (if any) is the next span: no stale key
         if context["watermark"] is None:
             return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
-        if before_consent(turn):
+        verdict = consent_of(turn)
+        if verdict == SKIP:
             context["skipped"] += 1
             return dict(progress or {})  # consumed, never sent
+        if verdict == CUT:
+            turn = without_summary(turn)
+            context["summaries_cut"] += 1
         context["cut"] = context["history_cut"].get(turn.user_msg.get("uuid"), 0)
         try:
             return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
@@ -955,8 +997,11 @@ def _wrap(hook: Any) -> None:
                                    start_index_by_user_row_uuid=history.start_index_by_user_row_uuid)
         consented.cut_ranges, index = [], 0
         for turn, count in seen:
-            if before_consent(turn):
+            verdict = consent_of(turn)
+            if verdict == SKIP:
                 consented.cut_ranges.append((index, index + count))
+            elif verdict == CUT:
+                consented.cut_ranges.append((index, index + 1))  # the summary (the turn's user message) only
             index += count
         return consented
 
@@ -1000,6 +1045,7 @@ def collect(hook: Any, session_id: str, transcript: Path, session_end: bool,
     parser's state. Call ``commit`` only once the spans are safely stashed."""
     context = hook._forgebench
     context["watermark"], context["pending"], context["skipped"] = not_before, [], 0
+    context["summaries_cut"] = 0
     context["history_cut"] = {}
     context["summaries"] = {} if not_before is None else compaction_starts(hook, transcript)
     try:
@@ -1011,6 +1057,8 @@ def collect(hook: Any, session_id: str, transcript: Path, session_end: bool,
         context["summaries"] = {}
     if context["skipped"]:
         log(f"{context['skipped']} turn(s) from before consent skipped, not sent")
+    if context["summaries_cut"]:
+        log(f"{context['summaries_cut']} compaction summary(ies) of earlier content left out, the rest of the turn sent")
     spans = [prepare_span(otlp.encode_span(span), getattr(span, "forgebench_history_cut", 0))
              for span in client.finished_spans]
 
