@@ -305,7 +305,12 @@ def test_session_start_moves_the_exporter_to_a_newly_confirmed_plane(home, data,
     save_option(home, "forgebench_url", control.url)
     assert otel.main(["setting"]) == 0
     message = json.loads(capsys.readouterr().out)["systemMessage"]
-    assert "telemetry now goes to" in message, message
+    assert "telemetry is held" in message and "background" in message, message
+    deadline = time.monotonic() + 30
+    while not otel.signin_result_file().exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert otel.main(["announce"]) == 0
+    assert "telemetry now goes to" in capsys.readouterr().out
     assert settings(home)["env"] == {**before, "OTEL_EXPORTER_OTLP_ENDPOINT": plane.url + "/v1/telemetry/otlp"}
     assert run_helper(home).returncode == 0 and plane.calls == []
 

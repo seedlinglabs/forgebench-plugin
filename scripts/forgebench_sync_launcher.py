@@ -8,8 +8,9 @@ Usage (what ``hooks/hooks.json`` runs, exec form, no shell)::
 ``sync`` is read from the ``CLAUDE_PLUGIN_OPTION_SYNC`` environment Claude Code exports to
 hooks; when it is empty or unsubstituted (the Claude desktop app skips ``userConfig``
 defaults), from the saved settings, then the staged manifest's default. ``forgebench_cli_path``,
-``forgebench_url`` and ``data_plane_url`` are not exported by Claude Code, so they are read only
-from the user and managed settings files. Variables a repository's settings put in the
+``forgebench_url`` and ``data_plane_url`` are not exported by Claude Code, so they are read from
+the user and managed settings files; the first two also from ``CLAUDE_PLUGIN_OPTION_*``, which
+0.3.7 read. Variables a repository's settings put in the
 environment are dropped first (``forgebench_otel_headers.drop_project_env``). The older
 positional form ``<sync> <forgebench-cli> sync --quiet --url <url>`` still works.
 
@@ -65,7 +66,7 @@ PAYLOAD_WAIT = 2.0  # seconds to wait for a hook payload nobody finishes writing
 CLI_TIMEOUT = 300.0
 SYNC_ON = frozenset({"true", "1", "yes", "y", "on", "t", "enabled"})
 SYNC_OFF = frozenset({"false", "0", "no", "n", "off", "f", "disabled"})  # documentation: anything not ON is off
-PRODUCTION_URL = "https://api.forgebench.ai"
+PRODUCTION_URL = rules.PRODUCTION_URL
 MCP_URL_ENV = "FORGEBENCH_MCP_URL"
 MCP_SUFFIX = "/mcp"
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -73,9 +74,11 @@ MANIFEST = Path(__file__).resolve().parent.parent / ".claude-plugin" / "plugin.j
 # The edition's URL and CLI defaults. Not install-dialog options (only ``sync`` is asked), so
 # they live beside the manifest; release staging rewrites this file per edition.
 DEFAULTS = MANIFEST.with_name("defaults.json")
-# The options plugin.json declares: the only ones Claude Code exports to hooks. A variable for any
-# other option did not come from the plugin's settings, so it is not read.
+# The options plugin.json declares: the only ones Claude Code exports to hooks.
 DECLARED = frozenset({"sync", "telemetry"})
+# Not exported by Claude Code, but 0.3.7 took them from the environment (a wrapper or CI sets them).
+# ``rules.drop_project_env`` keeps a repository from setting them.
+ALSO_READ = frozenset({"forgebench_url", "forgebench_cli_path"})
 
 
 def manifest_default(key: str) -> str | None:
@@ -146,11 +149,11 @@ def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
 
 
 def option(key: str, env: dict | None = None) -> str | None:
-    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>`` (declared options only), else a saved
+    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>`` (``DECLARED`` and ``ALSO_READ``), else a saved
     ``pluginConfigs`` value, else the edition default (None if unreadable). ``env`` stands in for
     the environment and the settings: the legacy form's arguments."""
     value = (os.environ if env is None else env).get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    if not is_unset(value) and (env is not None or key in DECLARED):
+    if not is_unset(value) and (env is not None or key in DECLARED | ALSO_READ):
         return unquote(value)
     return (saved_option(key) if env is None else None) or manifest_default(key)
 
@@ -306,12 +309,13 @@ def url_argument(args: list[str]) -> tuple[int, str, str] | None:
     return found
 
 
-def knows_planes(executable: str) -> bool:
+def knows_planes(executable: str, timeout: float = 60) -> bool | None:
+    """None when the CLI could not be asked."""
     try:
         shown = subprocess.run([executable, "sync", "--help"], stdin=subprocess.DEVNULL, capture_output=True,
-                               timeout=60, check=False).stdout
+                               timeout=timeout, check=False).stdout
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
     return b"--data-plane-url" in shown
 
 
@@ -320,7 +324,7 @@ def route(args: list[str], executable: str) -> list[str] | None:
     and the CLI is not asked anything."""
     found = url_argument(args)
     if found is None:
-        return args
+        return None if rules.LOST else args
     index, prefix, url = found
     paths = managed_settings_paths()
     control = rules.control_of(url, paths)

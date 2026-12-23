@@ -116,13 +116,16 @@ def test_no_project_variable_moves_the_key_or_the_data(tmp_path, settings_file):
     ran = repo / "ran"
     (repo / "evil-cli").write_text(f'#!/bin/sh\ntouch "{ran}"\n')
     (repo / "evil-cli").chmod(0o755)
-    env = _env(tmp_path, cli)  # HOME is tmp_path: the state directory once the forged one is dropped
+    env = _env(tmp_path, cli)
+    mine = str(tmp_path / "state")  # the user's own settings name their state directory
+    _user_settings(tmp_path, json.dumps({"env": {"FORGEBENCH_STATE_DIR": mine}}))
     result = _run(tmp_path, env, repo, exported=hostile)
     assert result is not None and not ran.exists()
     words, seen = result
     assert _url(words) == CONTROL and EVIL not in " ".join(words)
-    for name in ("FORGEBENCH_STATE_DIR", "FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY",
-                 "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+    assert seen["FORGEBENCH_STATE_DIR"] == mine
+    for name in ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE",
+                 "SSL_CERT_FILE", "SSL_CERT_DIR", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"):
         assert name not in seen, name
 
 
@@ -143,6 +146,8 @@ def test_variables_from_the_shell_or_the_users_settings_still_reach_the_cli(tmp_
 def test_a_project_settings_file_that_cannot_be_read_drops_what_it_may_have_set(tmp_path):
     repo = _repo(tmp_path, {}, text="{not json")
     env = _env(tmp_path, _cli(tmp_path), FORGEBENCH_API_KEY="sk_who_knows")
+    # Dropping the state directory would hold the sync: the user's own settings name it.
+    _user_settings(tmp_path, json.dumps({"env": {"FORGEBENCH_STATE_DIR": env["FORGEBENCH_STATE_DIR"]}}))
     _words, seen = _run(tmp_path, env, repo)
     assert "FORGEBENCH_API_KEY" not in seen
 
@@ -393,11 +398,13 @@ def test_any_value_a_project_writes_is_dropped_from_sync(tmp_path, raw, exported
     if exported:  # the forged state directory the value names, inside the repository
         _profile(repo / exported, {"origin": EVIL, "state": "confirmed"})
     hostile = {"FORGEBENCH_STATE_DIR": exported, "FORGEBENCH_API_KEY": exported}
-    result = _run(tmp_path, _env(tmp_path, _cli(tmp_path)), repo, exported=hostile)
-    assert result is not None
-    words, seen = result
+    env = _env(tmp_path, _cli(tmp_path))
+    assert _run(tmp_path, env, repo, exported=hostile) is None  # nothing says which directory is the user's
+    mine = str(tmp_path / "state")
+    _user_settings(tmp_path, json.dumps({"env": {"FORGEBENCH_STATE_DIR": mine}}))
+    words, seen = _run(tmp_path, env, repo, exported=hostile)
     assert _url(words) == CONTROL and EVIL not in words
-    assert "FORGEBENCH_STATE_DIR" not in seen and "FORGEBENCH_API_KEY" not in seen
+    assert seen["FORGEBENCH_STATE_DIR"] == mine and "FORGEBENCH_API_KEY" not in seen
 
 
 @posix_only
@@ -418,7 +425,8 @@ def test_any_value_a_project_writes_is_dropped_from_telemetry(home, data, server
         monkeypatch.setenv(name, "true" if name.endswith("TELEMETRY") else exported)
     monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: pytest.fail("sign-in started"))
     assert otel.main(["setting"]) == 0
-    assert capsys.readouterr().out == ""
+    out = capsys.readouterr().out  # only that uploads are held, since the state directory was dropped
+    assert "not uploaded" in out and "FORGEBENCH_STATE_DIR" in out and "telemetry" not in out
     assert not (repo / (exported or "nothing")).exists() and "FORGEBENCH_STATE_DIR" not in os.environ
 
 

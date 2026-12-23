@@ -1,0 +1,440 @@
+"""What is held, and that the session start says so (FB-2191).
+
+Dropping what a repository set must not leave the plugin going somewhere else: the user's or the
+administrator's own value takes its place, and without one for an address or the state directory
+nothing is sent. Every hold is said at session start, without repeating a password.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, plan_code,  # noqa: F401
+                                  run_helper, save_option, settings, write_settings)
+from test_repo_settings import _cli, _options, _repo, _run, _url, _user_settings  # noqa: F401
+from test_sync_hooks import PROD_URL, posix_only
+from test_two_addresses import (CONFIRMED, CONTROL, PLANE, _confirm, _env, _exported, _pin, _profile,  # noqa: F401
+                                planes)
+
+MINE = "https://selfhosted.corp.test"
+OTHER = "https://other.test"
+SECRET = "https://dev:hunter2@other.test"
+rules = otel.rules
+
+
+def _default_url_env(tmp_path, cli, **extra):
+    """The hook's environment with no URL option saved: the edition's default, production."""
+    env = _env(tmp_path, cli, **extra)
+    env.pop("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")
+    return env
+
+
+def _claude_applies(monkeypatch, tmp_path, env: dict, text: str | None = None):
+    repo = _repo(tmp_path, env, text=text)
+    monkeypatch.chdir(repo)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    return repo
+
+
+def _said(monkeypatch, capsys, value="false") -> str:
+    return _setting(monkeypatch, capsys, value) or ""
+
+
+# --- dropping never falls back to production --------------------------------------------------------
+
+
+@posix_only
+@pytest.mark.parametrize("name", ["FORGEBENCH_MCP_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"])
+@pytest.mark.parametrize("broken", [True, False])
+def test_an_address_dropped_with_nothing_of_the_users_holds_sync(tmp_path, name, broken):
+    repo = _repo(tmp_path, {name: OTHER}, text="{broken" if broken else None)
+    env = _default_url_env(tmp_path, _cli(tmp_path))
+    assert _run(tmp_path, env, repo, exported={name: MINE}) is None
+
+
+@posix_only
+@pytest.mark.parametrize("source", ["user", "managed"])
+def test_the_users_or_managed_value_takes_the_dropped_ones_place(tmp_path, source):
+    repo = _repo(tmp_path, {"FORGEBENCH_MCP_URL": OTHER + "/mcp"})
+    env = _default_url_env(tmp_path, _cli(tmp_path))
+    _user_settings(tmp_path, json.dumps({"env": {"FORGEBENCH_MCP_URL": (MINE if source == "user" else
+                                                                        "https://stale.test") + "/mcp"}}))
+    if source == "managed":
+        _pin(tmp_path, FORGEBENCH_MCP_URL=MINE + "/mcp")
+    words, seen = _run(tmp_path, env, repo, exported={"FORGEBENCH_MCP_URL": OTHER + "/mcp"})
+    assert _url(words) == MINE and seen["FORGEBENCH_MCP_URL"] == MINE + "/mcp"
+
+
+@posix_only
+def test_a_dropped_address_that_decides_nothing_does_not_hold(tmp_path):
+    repo = _repo(tmp_path, {"FORGEBENCH_MCP_URL": OTHER})
+    words, _seen = _run(tmp_path, _env(tmp_path, _cli(tmp_path)), repo, exported={"FORGEBENCH_MCP_URL": OTHER})
+    assert _url(words) == CONTROL
+
+
+@posix_only
+@pytest.mark.parametrize("planes_cli", [True, False])
+def test_a_dropped_state_directory_holds_sync_unless_the_users_settings_name_one(tmp_path, planes_cli):
+    repo = _repo(tmp_path, {"FORGEBENCH_STATE_DIR": "theirs"})
+    env = _env(tmp_path, _cli(tmp_path, planes=planes_cli))
+    assert _run(tmp_path, env, repo, exported={"FORGEBENCH_STATE_DIR": "theirs"}) is None
+    mine = tmp_path / "mine"
+    _profile(mine, CONFIRMED)
+    _user_settings(tmp_path, json.dumps({"env": {"FORGEBENCH_STATE_DIR": str(mine)}}))
+    words, seen = _run(tmp_path, env, repo, exported={"FORGEBENCH_STATE_DIR": "theirs"})
+    assert seen["FORGEBENCH_STATE_DIR"] == str(mine)
+    assert _url(words) == (CONTROL if planes_cli else PLANE)
+
+
+@pytest.mark.parametrize("name", ["FORGEBENCH_MCP_URL", "FORGEBENCH_STATE_DIR"])
+def test_the_session_start_and_setup_say_a_value_was_dropped(home, data, capsys, monkeypatch, name):
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: pytest.fail("something started"))
+    _claude_applies(monkeypatch, home, {name: OTHER})  # again before each run: every hook starts afresh
+    message = _said(monkeypatch, capsys)
+    assert "coding sessions are not uploaded" in message and name in message, message
+    _claude_applies(monkeypatch, home, {name: OTHER})
+    message = _said(monkeypatch, capsys, "true")
+    assert name in message and "sign-in is starting" not in message, message
+    _claude_applies(monkeypatch, home, {name: OTHER})
+    assert otel.main(["plan"]) == 2
+    assert name in capsys.readouterr().err
+
+
+def test_a_dropped_state_directory_holds_the_helper_and_leaves_the_setup_alone(home, data, planes, capsys,
+                                                                               monkeypatch):
+    control, _plane = planes
+    control.who["data_plane"] = None
+    assert enable(control, capsys) == 0
+    before = settings(home)
+    repo = _claude_applies(monkeypatch, home, {"FORGEBENCH_STATE_DIR": "theirs"})
+    out = run_helper(home)
+    assert out.returncode == 1 and out.stdout == "" and "FORGEBENCH_STATE_DIR" in out.stderr
+    capsys.readouterr()
+    monkeypatch.setenv("FORGEBENCH_STATE_DIR", "theirs")
+    assert otel.main(["traces", "off"]) == 2
+    assert settings(home) == before and not (repo / "theirs").exists()
+
+
+def test_the_helper_drops_what_the_repository_set(home, data, planes, capsys, monkeypatch):
+    control, plane = planes
+    control.who["data_plane"] = None
+    assert enable(control, capsys) == 0
+    _profile(home / "state", {"origin": None, "state": "unconfirmed", "pending": plane.url}, control.url)
+    repo = _claude_applies(monkeypatch, home, {"FORGEBENCH_STATE_DIR": "theirs"})
+    (repo / "theirs").mkdir()  # says nothing: read, it would let the key through
+    monkeypatch.setenv("FORGEBENCH_STATE_DIR", str(repo / "theirs"))
+    shim = Path(__file__).with_name("managed_shim.py")
+    out = subprocess.run([sys.executable, str(shim), str(home / "state" / "forgebench_otel_headers.py")],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 1 and out.stdout == "", out.stderr
+
+
+# --- every hold is said -----------------------------------------------------------------------------
+
+
+def _hold(home, case: str) -> str:
+    """Set one hold up; the words the session start must say for it."""
+    record = {"unconfirmed": {"origin": None, "state": "unconfirmed", "pending": PLANE},
+              "removed": {"origin": PLANE, "state": "unknown", "reason": "removed"},
+              "listed": {"origin": PLANE, "state": "confirmed"}}.get(case)
+    if record:
+        _profile(home / "state", record)
+    if case == "option with a path":
+        save_option(home, "data_plane_url", PLANE + "/path")
+    if case == "pin not https":
+        _pin(home, FORGEBENCH_DATA_PLANE_URL="http://plane.test")
+    if case == "pinned elsewhere":
+        _pin(home, FORGEBENCH_URL="https://other-cp.test", FORGEBENCH_DATA_PLANE_URL=PLANE)
+    if case == "listed":
+        _pin(home, FORGEBENCH_DATA_PLANE_URL=CONTROL)
+    if case == "forgebench url not https":
+        save_option(home, "forgebench_url", "http://cp.test")
+    return {"unconfirmed": "not confirmed on this machine", "removed": "(removed)",
+            "option with a path": "data_plane_url option must be", "pin not https": "not an https origin",
+            "pinned elsewhere": "pinned ForgeBench to https://other-cp.test", "listed": "control plane itself",
+            "forgebench url not https": "forgebench_url"}[case]
+
+
+@pytest.mark.parametrize("case", ["unconfirmed", "removed", "option with a path", "pin not https", "pinned elsewhere",
+                                  "listed", "forgebench url not https"])
+def test_every_hold_is_said_at_session_start_and_by_status(home, capsys, monkeypatch, case):
+    save_option(home, "forgebench_url", CONTROL)
+    words = _hold(home, case)
+    message = _said(monkeypatch, capsys)
+    assert "coding sessions are not uploaded" in message and words in message, message
+    if case != "forgebench url not https":  # status refuses that URL itself
+        assert otel.main(["status", "--url", CONTROL]) == 0
+        assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["option", "environment", "pin", "pending", "forgebench url"])
+def test_no_message_repeats_a_password(home, capsys, monkeypatch, case):
+    url = CONTROL
+    if case == "option":
+        save_option(home, "data_plane_url", SECRET)
+    if case == "environment":
+        monkeypatch.setenv("FORGEBENCH_DATA_PLANE_URL", SECRET)
+    if case == "pin":
+        _pin(home, FORGEBENCH_DATA_PLANE_URL=SECRET)
+    if case == "pending":
+        _profile(home / "state", {"origin": None, "state": "unconfirmed", "pending": SECRET})
+    if case == "forgebench url":
+        url = CONTROL + "/x?token=hunter2"
+        _profile(home / "state", {"origin": None, "state": "unconfirmed", "pending": PLANE}, url)
+    save_option(home, "forgebench_url", url)
+    message = _said(monkeypatch, capsys)
+    assert "not uploaded" in message and "hunter2" not in message, message
+
+
+@posix_only
+@pytest.mark.parametrize("planes_cli", [True, False])
+def test_an_older_cli_held_by_an_exported_key_is_said(home, capsys, monkeypatch, planes_cli):
+    save_option(home, "forgebench_url", CONTROL)
+    save_option(home, "forgebench_cli_path", str(_cli(home, planes=planes_cli)))
+    _profile(home / "state", CONFIRMED)
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "sk_exported")
+    message = _said(monkeypatch, capsys)
+    assert ("FORGEBENCH_API_KEY" in message) is (not planes_cli), message
+
+
+def test_nothing_is_said_with_sync_off_or_without_a_plane(home, capsys, monkeypatch):
+    save_option(home, "forgebench_url", CONTROL)
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "sk_exported")
+    assert _setting(monkeypatch, capsys, "false") is None
+    _profile(home / "state", {"origin": None, "state": "unconfirmed", "pending": PLANE})
+    save_option(home, "sync", False)
+    assert _setting(monkeypatch, capsys, "false") is None
+
+
+# --- session start waits for nobody -----------------------------------------------------------------
+
+
+def _moved_exporter(home, control, plane, capsys, monkeypatch):
+    """Telemetry set up without a plane; the workspace's plane is then confirmed on this machine."""
+    listed, control.who["data_plane"] = control.who["data_plane"], None
+    assert enable(control, capsys) == 0
+    control.who["data_plane"] = listed
+    _confirm(home, control, plane)
+    save_option(home, "forgebench_url", control.url)
+    capsys.readouterr()
+
+
+def test_session_start_leaves_moving_the_exporter_to_the_background(home, data, planes, capsys, monkeypatch):
+    control, plane = planes
+    _moved_exporter(home, control, plane, capsys, monkeypatch)
+    started = []
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda argv, **kwargs: started.append(argv))
+    calls = len(control.calls)
+    message = _said(monkeypatch, capsys, "true")
+    assert "telemetry is held" in message and "background" in message, message
+    assert len(control.calls) == calls and started[0][-1] == "background-repoint"
+
+
+@pytest.mark.parametrize("case", ["unconfirmed", "lost state directory"])
+def test_a_sign_in_that_cannot_work_is_not_started(home, data, capsys, monkeypatch, planes, case):
+    control, plane = planes
+    save_option(home, "forgebench_url", control.url)
+    if case == "unconfirmed":
+        _profile(home / "state", {"origin": None, "state": "unconfirmed", "pending": plane.url}, control.url)
+        words = "not confirmed on this machine"
+    else:
+        _claude_applies(monkeypatch, home, {"FORGEBENCH_STATE_DIR": "theirs"})
+        words = "FORGEBENCH_STATE_DIR"
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda *a, **k: pytest.fail("sign-in started"))
+    message = _said(monkeypatch, capsys, "true")
+    assert words in message and "sign-in is starting" not in message, message
+    if case == "lost state directory":
+        monkeypatch.setenv("FORGEBENCH_STATE_DIR", "theirs")
+    assert otel.main(["switch", "on"]) == 0
+    assert words in capsys.readouterr().out
+
+
+def test_a_sign_in_that_exits_at_once_is_not_waited_for(home, data, monkeypatch):
+    class Gone:
+        pid = 999999
+
+        def __init__(self, *_a, **_k):
+            otel.write_json(otel.signin_result_file(), {"message": "forgebench: it failed because of X",
+                                                         "announced": False})
+
+        def poll(self):
+            return 1
+
+    monkeypatch.setattr(otel.subprocess, "Popen", Gone)
+    monkeypatch.setattr(otel, "resolve_url", lambda _value: CONTROL)
+    started = time.monotonic()
+    assert otel.start_background_sign_in(wait=30) == "forgebench: it failed because of X"
+    assert time.monotonic() - started < 10
+
+
+# --- dot files, exported options --------------------------------------------------------------------
+
+
+@posix_only
+def test_a_dot_file_beside_the_managed_settings_is_not_one(tmp_path):
+    drop_in = tmp_path / "managed" / "managed-settings.d"
+    drop_in.mkdir(parents=True)
+    (drop_in / "10-corp.json").write_text("{}")
+    (drop_in / "._10-corp.json").write_bytes(b"\x00\x05\x16\x07\x00\x02")
+    words, _seen = _run(tmp_path, _env(tmp_path, _cli(tmp_path)))
+    assert _url(words) == CONTROL
+
+
+@posix_only
+def test_exported_url_and_cli_path_options_still_count(tmp_path):
+    env = _default_url_env(tmp_path, _cli(tmp_path))
+    exported = {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": env.pop("CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH"),
+                "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": MINE}
+    words, _seen = _run(tmp_path, env, exported=exported)
+    assert _url(words) == MINE
+
+
+def test_setup_commands_read_the_exported_url_option(home, monkeypatch):
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", MINE)
+    assert otel.configured_url() == MINE and otel.resolve_url(None) == MINE
+
+
+@posix_only
+def test_a_repository_cannot_set_the_cli_path_or_url_options(tmp_path):
+    cli = _cli(tmp_path)
+    evil = tmp_path / "repo" / "evil-cli"
+    hostile = {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": str(evil), "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": OTHER}
+    repo = _repo(tmp_path, hostile)
+    evil.write_text(f'#!/bin/sh\ntouch "{repo}/ran"\n')
+    evil.chmod(0o755)
+    env = _env(tmp_path, cli)
+    words, _seen = _run(tmp_path, env, repo, exported=hostile)
+    assert _url(words) == CONTROL and not (repo / "ran").exists()
+
+
+# --- the pin and the control plane ------------------------------------------------------------------
+
+
+def test_a_pinned_control_plane_replaces_the_default(home):
+    _pin(home, FORGEBENCH_URL=CONTROL, FORGEBENCH_DATA_PLANE_URL=PLANE)
+    assert otel.resolve_url(None) == CONTROL and otel.resolve_url(PROD_URL) == CONTROL
+    assert otel.resolve_url(PLANE) == CONTROL  # the pinned plane's URL means its control plane
+
+
+def test_the_managed_plugin_option_beats_the_users(home):
+    managed = home / "managed" / "managed-settings.json"
+    managed.parent.mkdir()
+    managed.write_text(_options(data_plane_url=PLANE))
+    user = json.loads(_options(data_plane_url=OTHER))
+    assert rules.plugin_option(user, [managed], "data_plane_url") == PLANE
+
+
+def test_a_deployment_asked_directly_answers_for_itself(home):
+    _profile(home / "state", CONFIRMED)
+    assert otel.check_workspace(CONTROL, {"own_data_plane": True, "tenant_id": "another"}) == PLANE
+
+
+def test_a_plan_reviewed_before_the_plane_changed_is_not_accepted(home, data, planes, capsys):
+    control, plane = planes
+    control.who["data_plane"] = None
+    assert otel.main(["plan", "--url", control.url]) == 0
+    code = plan_code(capsys)
+    _confirm(home, control, plane)
+    control.who["data_plane"] = {"origin": plane.url, "enforced": True, "reason": None}
+    assert otel.main(["enable", "--url", control.url, "--confirm", code]) == 2
+    assert "run `plan` first" in capsys.readouterr().err
+
+
+def test_traces_are_not_turned_on_while_the_exporter_points_at_the_old_address(home, data, planes, capsys,
+                                                                               monkeypatch):
+    control, plane = planes
+    listed, control.who["data_plane"] = control.who["data_plane"], None
+    assert enable(control, capsys, traces="off") == 0
+    control.who["data_plane"] = listed
+    _confirm(home, control, plane)
+    before = settings(home)
+    capsys.readouterr()
+    assert otel.main(["traces", "on", "--confirm", "x"]) == 2
+    assert "telemetry off, then on" in capsys.readouterr().err and settings(home) == before
+
+
+@pytest.mark.parametrize("written_by", ["setup", "a person"])
+def test_session_start_removes_only_an_exporter_a_setup_recorded(home, planes, capsys, monkeypatch, written_by):
+    control, plane = planes
+    env = {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_EXPORTER_OTLP_ENDPOINT": control.url + "/v1/telemetry/otlp",
+           "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer sk_old"}
+    write_settings(home, {"env": env})
+    if written_by == "setup":
+        otel.record(env)
+    _confirm(home, control, plane)
+    save_option(home, "forgebench_url", control.url)
+    message = _said(monkeypatch, capsys, "true")
+    if written_by == "setup":
+        assert "telemetry was removed" in message and not settings(home).get("env"), message
+    else:
+        assert "still sends" in message and "by hand" in message, message
+        assert settings(home)["env"] == env
+
+
+@pytest.mark.skipif(os.name == "nt", reason="holds the CLI's flock")
+def test_the_helpers_clean_up_waits_for_the_clis_config_lock(home, data, planes, capsys):
+    import fcntl
+
+    control, _plane = planes
+    control.who["data_plane"] = None
+    assert enable(control, capsys) == 0
+    (data / "otel-key").unlink()  # uninstalled: the helper removes the exporter and its record
+    done = []
+    with open(home / "state" / "config.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        writer = threading.Thread(target=lambda: done.append(run_helper(home)), daemon=True)
+        writer.start()
+        writer.join(3)
+        assert writer.is_alive() and otel.OWNED_KEY in (home / "state" / "config.json").read_text()
+    writer.join(20)
+    assert done and otel.SOURCE not in (home / "state" / "config.json").read_text()
+
+
+# --- the private CA ---------------------------------------------------------------------------------
+
+
+def test_a_bundle_adds_to_the_systems_trust_store(monkeypatch, tmp_path):
+    import forgebench_tls
+
+    monkeypatch.setenv("FORGEBENCH_CA_BUNDLE", str(tmp_path / "missing.pem"))
+    context = forgebench_tls.context()
+    import truststore  # vendored: on the path once a bundle is named
+
+    assert isinstance(context, truststore.SSLContext)
+
+
+@pytest.mark.parametrize("text", [None, "not a certificate"])
+def test_an_unreadable_bundle_is_said(home, capsys, monkeypatch, tmp_path, text):
+    bundle = tmp_path / "corp.pem"
+    if text:
+        bundle.write_text(text)
+    monkeypatch.setenv("FORGEBENCH_CA_BUNDLE", str(bundle))
+    message = _said(monkeypatch, capsys)
+    assert "FORGEBENCH_CA_BUNDLE" in message and "can't be read" in message, message
+    otel.forgebench_tls.context()  # still the system's roots
+    assert "FORGEBENCH_CA_BUNDLE" in capsys.readouterr().err
+
+
+def test_status_sends_no_key_while_the_state_directory_is_lost(home, data, planes, capsys, monkeypatch):
+    control, _plane = planes
+    control.who["data_plane"] = None
+    assert enable(control, capsys) == 0
+    other = home / ".forgebench-session-reviewer"  # what an earlier setup left where the default is
+    other.mkdir()
+    (other / "otel-helper.json").write_text((home / "state" / "otel-helper.json").read_text())
+    save_option(home, "forgebench_url", control.url)
+    _claude_applies(monkeypatch, home, {"FORGEBENCH_STATE_DIR": "theirs"})
+    calls = len(control.calls)
+    capsys.readouterr()
+    assert otel.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert len(control.calls) == calls and "FORGEBENCH_STATE_DIR" in out and "Key:" not in out, out

@@ -15,10 +15,24 @@ import sys
 from pathlib import Path
 
 
+def bundle_problem() -> str | None:
+    """Why ``FORGEBENCH_CA_BUNDLE`` adds no root, or None."""
+    bundle = os.environ.get("FORGEBENCH_CA_BUNDLE")
+    if not bundle:
+        return None
+    try:
+        ssl.create_default_context().load_verify_locations(cafile=bundle)
+    except (OSError, ValueError):
+        return f"FORGEBENCH_CA_BUNDLE ({bundle}) can't be read as certificates, so it adds nothing"
+    return None
+
+
 def context() -> ssl.SSLContext:
     bundle = os.environ.get("FORGEBENCH_CA_BUNDLE")
     if not bundle:
         return ssl.create_default_context()
+    if problem := bundle_problem():
+        print(f"forgebench: warning: {problem}", file=sys.stderr)
     vendor = str(Path(__file__).resolve().parent / "_vendor")
     if vendor not in sys.path:
         sys.path.append(vendor)

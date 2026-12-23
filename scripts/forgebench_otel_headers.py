@@ -63,6 +63,7 @@ PLANE_ENV = "FORGEBENCH_DATA_PLANE_URL"
 URL_ENV = "FORGEBENCH_URL"
 PLANE_OPTION = "data_plane_url"
 LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+PRODUCTION_URL = "https://api.forgebench.ai"  # what an address left unset falls back to
 
 
 class Held(Exception):
@@ -101,7 +102,13 @@ def read_object(path: Path, *, empty: bool = True) -> dict:
 # variable is judged by its NAME. FORGEBENCH_DATA_PLANE_URL is not here: see ``env_refusal``.
 
 ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR",
-               "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER")
+               "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER",
+               # Not options Claude Code exports, but 0.3.7 read them, so they still count.
+               "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH")
+# Without one of these the plugin would fall back to somewhere else, so dropping one can hold.
+ADDRESS_ENV = ("FORGEBENCH_MCP_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")  # ... to production
+STATE_ENV = "FORGEBENCH_STATE_DIR"  # ... to another sign-in and profile
+LOST: set[str] = set()  # dropped by the last ``drop_project_env`` with no value of the user's own
 SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
 DATA_DIR_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # where the reporting key is written
 CASELESS = os.name == "nt"  # Windows matches variable names whatever their case
@@ -158,14 +165,18 @@ def _project_dirs() -> list[Path]:
 
 def drop_project_env() -> None:
     """Remove every variable a project's settings name, whatever they give it, unless the user or
-    managed settings set exactly what this process has. A project settings file that can't be read
-    names them all."""
+    managed settings set exactly what this process has; their value, if they set one, takes its
+    place. A project settings file that can't be read names them all."""
+    LOST.clear()
     user = user_settings_path()
     own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
     trusted: set = set()
-    for path in (user, *managed_paths()):
+    replace: dict = {}
+    for path in (user, *managed_paths()):  # managed last: it wins
         with contextlib.suppress(OSError, ValueError):
-            trusted.update((name, str(value)) for name, value in _env_block(path).items())
+            block = _env_block(path)
+            trusted.update((name, str(value)) for name, value in block.items())
+            replace.update(block)
     project: set = set()
     unknown = False
     for directory in _project_dirs():
@@ -186,6 +197,40 @@ def drop_project_env() -> None:
         if name in DATA_DIR_ENV and os.path.realpath(value).startswith(data_dirs):
             continue  # Claude Code's own export
         del os.environ[name]
+        theirs = replace.get(_named(name))
+        if isinstance(theirs, str) and theirs:
+            os.environ[name] = theirs
+        elif name == STATE_ENV or name in ADDRESS_ENV:
+            LOST.add(name)
+
+
+def _lost(name: str) -> str:
+    return (f"a project's .claude settings file names {name}, or can't be read, so the value was not used "
+            "and nothing says which to use instead; remove it there, or set it in your own ~/.claude/settings.json")
+
+
+def state_lost() -> str | None:
+    """Why nothing that depends on the state directory can be trusted, or None."""
+    return _lost(STATE_ENV) if STATE_ENV in LOST else None
+
+
+def address_lost(url: str) -> str | None:
+    """Why ``url`` must not be used: it is production only because an address was dropped."""
+    taken = [name for name in ADDRESS_ENV if name in LOST]
+    return _lost(taken[0]) if taken and same(url, PRODUCTION_URL) else None
+
+
+def shown(url: object) -> str:
+    """``url`` as a message may repeat it: never its user name, password, query or fragment."""
+    try:
+        parts = urlsplit(str(url).strip())
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        host = None
+    if not host:
+        return "an address that can't be read"
+    host = f"[{host}]" if ":" in host else host
+    return urlunsplit((parts.scheme, f"{host}:{port}" if port else host, parts.path, "", ""))
 
 
 def canonical(url: str) -> str:
@@ -231,6 +276,8 @@ def origin(value: object) -> str | None:
 
 def profiles() -> dict:
     """The CLI's saved profiles. Only a missing file means there are none."""
+    if why := state_lost():
+        raise Held(why)
     path = state_dir() / "config.json"
     try:
         value = read_object(path, empty=False).get("data_planes")
@@ -278,7 +325,8 @@ def managed_paths() -> list[Path]:
     except OSError:
         paths.append(drop_in)
     else:
-        paths += sorted(drop_in / name for name in names if name.endswith(".json"))
+        # A dot file is not one: macOS leaves ``._name.json`` beside a file copied onto some volumes.
+        paths += sorted(drop_in / name for name in names if name.endswith(".json") and not name.startswith("."))
     return paths
 
 
@@ -385,9 +433,9 @@ def env_refusal(control: str, option: str | None, paths: list[Path]) -> str | No
     confirmed = record.get("origin") if state_of(record) == "confirmed" else None
     if any(same(origin(value), origin(other)) for other in (option, confirmed) if other):
         return None
-    return (f"{PLANE_ENV} is {value}, which nothing on this machine confirms (a project's "
+    return (f"{PLANE_ENV} is {shown(value)}, which nothing on this machine confirms (a project's "
             f".claude/settings.json can set it). If that is your workspace's deployment, run "
-            f"`forgebench login --url {control}` once")
+            f"`forgebench login --url {shown(control)}` once")
 
 
 def _unreadable_reason(broken: list[str]) -> str:
@@ -395,8 +443,11 @@ def _unreadable_reason(broken: list[str]) -> str:
 
 
 def refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
-    """Why nothing may be sent for ``control``, whatever the CLI would decide: a settings file or
-    the saved profile that can't be read, or an address from the environment nothing confirms."""
+    """Why nothing may be sent for ``control``, whatever the CLI would decide: an address a
+    repository took, a settings file or the saved profile that can't be read, or an address from the
+    environment nothing confirms."""
+    if why := address_lost(control):
+        return why
     if broken := unreadable(paths):
         return _unreadable_reason(broken)
     try:
@@ -412,18 +463,18 @@ def destination(control: str, option: str | None, paths: list[Path]) -> tuple[st
     record = profile(control)
     state = state_of(record)
     pinned_control, pinned, _ = pin(paths)
-    again = f"run `forgebench login --url {control}`"
+    again = f"run `forgebench login --url {shown(control)}`"
     if broken := unreadable(paths):
         raise Held(_unreadable_reason(broken))
     if pinned_control and not same(control, pinned_control):
-        raise Held(f"your administrator pinned ForgeBench to {pinned_control}, not {control}")
+        raise Held(f"your administrator pinned ForgeBench to {shown(pinned_control)}, not {shown(control)}")
     named = [(name, value.strip()) for name, value in
              (("the data_plane_url option", option), (PLANE_ENV, os.environ.get(PLANE_ENV)))
              if value and value.strip()]
     if pinned:
         address, source = origin(pinned), "admin"
         if address is None:
-            raise Held(f"the administrator's {PLANE_ENV} ({pinned}) is not an https origin")
+            raise Held(f"the administrator's {PLANE_ENV} is not an https origin")
         if why := pin_conflict(option, paths):
             raise Held(why)
     elif named:
@@ -432,13 +483,13 @@ def destination(control: str, option: str | None, paths: list[Path]) -> tuple[st
         name, value = named[0]
         address, source = origin(value), "env" if name == PLANE_ENV else "option"
         if address is None:
-            raise Held(f"{name} must be https://host[:port] with no path; got {value}")
+            raise Held(f"{name} must be https://host[:port] with no path; got {shown(value)}")
     elif state in (None, "none"):
         return control, "none"
     elif state == "confirmed" and record.get("origin"):
         return record["origin"], "saved"
     elif (record.get("reason") or state) == "unconfirmed":
-        raise Held(f"your workspace's data goes to its own ForgeBench deployment ({record.get('pending')}), "
+        raise Held(f"your workspace's data goes to its own ForgeBench deployment ({shown(record.get('pending'))}), "
                    f"which is not confirmed on this machine; {again}")
     else:
         raise Held(f"your workspace's ForgeBench deployment cannot be used right now "
@@ -446,7 +497,7 @@ def destination(control: str, option: str | None, paths: list[Path]) -> tuple[st
     listed = (state not in (None, "none") and record.get("reason") not in ("removed", "lookup", "tenant")
               and not same(record.get("pending") or record.get("origin"), control))
     if same(address, control) and listed:
-        raise Held(f"the data plane is set to {address}, the control plane itself, but ForgeBench lists a "
+        raise Held(f"the data plane is set to {shown(address)}, the control plane itself, but ForgeBench lists a "
                    "separate deployment for this workspace")
     return address, source
 
@@ -484,7 +535,8 @@ def hold_reason(settings: dict, control: str | None) -> str | None:
     except Held as exc:
         return str(exc)
     if canonical(address) != canonical(base):
-        return f"this workspace's data now goes to {address}, not {base}; run /forgebench:telemetry off, then on"
+        return (f"this workspace's data now goes to {shown(address)}, not {shown(base)}; "
+                "run /forgebench:telemetry off, then on")
     return None
 
 

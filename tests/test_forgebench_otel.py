@@ -133,6 +133,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("FORGEBENCH_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.chdir(tmp_path)  # no real project settings around the tests
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.setattr(otel.rules, "LOST", set())  # each hook is its own process
     monkeypatch.setenv("TEST_MANAGED_DIR", str(tmp_path / "managed"))  # for subprocesses (managed_shim)
     monkeypatch.setattr(otel.rules, "system_managed_dir", lambda: tmp_path / "managed")
     monkeypatch.delenv("FORGEBENCH_MCP_URL", raising=False)
@@ -258,6 +259,9 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
     spawned = []
 
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             spawned.append((argv, kwargs))
             self.pid = os.getpid()  # alive
@@ -278,6 +282,9 @@ def test_setting_on_without_setup_starts_one_background_sign_in(home, capsys, mo
 
 def test_setting_says_so_when_the_browser_tab_opened(home, capsys, monkeypatch):
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             self.pid = os.getpid()
             stdout.write("  https://fb.example/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_OPENED + "\n")
@@ -294,6 +301,9 @@ def _fake_signin(monkeypatch):
     spawned = []
 
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             spawned.append(argv)
             self.pid = os.getpid()
@@ -602,12 +612,18 @@ def test_url_comes_from_plugin_config_in_settings(home, server, capsys):
     assert f"Telemetry goes to {server.url}/v1/telemetry/otlp" in capsys.readouterr().out
 
 
-def test_url_option_env_is_ignored(home, server, monkeypatch, capsys):
-    """Claude Code never exports this option, so a variable by its name came from elsewhere."""
-    write_settings(home, {"pluginConfigs": {"forgebench@x": {"options": {"forgebench_url": server.url}}}})
-    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "https://other.example")
+def test_url_option_env_beats_the_saved_one_unless_a_project_names_it(home, server, monkeypatch, capsys):
+    """Claude Code does not export this option, but 0.3.7 took it from a wrapper's or CI's environment."""
+    write_settings(home, {"pluginConfigs": {"forgebench@x": {"options": {"forgebench_url": "https://saved.example"}}}})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
     assert otel.main(["plan"]) == 0
     assert server.url in capsys.readouterr().out
+    (home / ".claude").mkdir(exist_ok=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps({"env": {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": "x"}}))
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", server.url)
+    assert otel.main(["plan"]) == 0
+    assert "https://saved.example" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("spans, line", [
@@ -973,6 +989,9 @@ def test_a_new_sign_in_clears_an_old_outcome(home, monkeypatch):
     otel.write_json(otel.signin_result_file(), {"ok": True, "message": "old", "announced": False})
 
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             self.pid = os.getpid()
     monkeypatch.setattr(otel.subprocess, "Popen", FakeProc)
@@ -1457,6 +1476,9 @@ def test_background_enable_tells_the_user_no_browser_was_needed(home, data, serv
 
 def test_session_start_says_so_when_the_cli_sign_in_was_reused(home, capsys, monkeypatch):
     class FakeProc:
+        def poll(self):
+            return None
+
         def __init__(self, argv, stdout, **kwargs):
             self.pid = os.getpid()
             stdout.write(otel.CLI_KEY_NOTE + "\n" + otel.CONFIGURED + " usage and traces to https://fb.example as a@b.c.\n")
