@@ -1206,3 +1206,58 @@ def test_another_endpoints_batches_are_kept_not_sent(home, server):
     os.utime(kept, (0, 0))  # past the age bound: then it goes
     traces.drain(server.endpoint, "k", "d", sleep=no_sleep)
     assert not kept.exists()
+
+
+# --------------------------------------------------------------------------- re-review round 3: history (Opus H1)
+
+
+def _all_bodies(server) -> str:
+    return "\n".join(r["body"].decode() for r in server.requests)
+
+
+def _saved_transcript_option(home, on: bool) -> None:
+    path = home / "claude" / "settings.json"
+    settings = json.loads(path.read_text())
+    settings["pluginConfigs"] = {"forgebench@forgebench": {"options": {"transcript_traces": on}}}
+    path.write_text(json.dumps(settings))
+
+
+def test_content_from_while_off_never_rides_in_a_later_generation_input(home, server, tmp_path):
+    """Opus E3: on (turn 1 sent), saved off, turn 2 "SECRET-WHILE-OFF" (Stop while closed), on
+    again, turn 3: turn 3's generation input holds only turns that started after the watermark
+    (turn 3 itself); the messages left out (turns 1 and 2) are counted in history_trimmed."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    traces.run(payload(transcript), sleep=no_sleep)
+    _saved_transcript_option(home, False)
+    append_turn(transcript, 2, time.time() - 5)
+    transcript.write_text(transcript.read_text().replace("Prompt 2.", "SECRET-WHILE-OFF prompt"))
+    traces.run(payload(transcript), sleep=no_sleep)
+    time.sleep(0.02)
+    _saved_transcript_option(home, True)
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Say hello.", "Prompt 3."]
+    assert "SECRET-WHILE-OFF" not in _all_bodies(server)
+    spans = json.loads(server.requests[-1]["body"])["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    generation = next(s for s in spans if s["name"] == "LLM Call")
+    attrs = {a["key"]: a["value"] for a in generation["attributes"]}
+    history = json.loads(attrs["langfuse.observation.input"]["stringValue"])
+    assert history == [{"role": "user", "content": "Prompt 3."}]
+    assert attrs[traces.TRIMMED_ATTR] == {"intValue": "4"}  # turn 1: prompt + reply; turn 2: the same
+
+
+def test_backlog_content_never_rides_in_the_first_consented_turn(home, server, tmp_path):
+    write_settings(home, server.url, consent=False)
+    transcript = simple_transcript(tmp_path)
+    append_turn(transcript, 2, time.time() - 600)
+    append_turn(transcript, 3, time.time() + 1)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server) == ["Prompt 3."]
+    assert "Say hello." not in _all_bodies(server) and "Prompt 2." not in _all_bodies(server)
+
+
+def test_without_a_watermark_the_history_is_upstreams(tmp_path):
+    """Parity: no watermark, no cut and no marker."""
+    spans = [s for f in run_scenario("tool_turn", tmp_path) for s in f]
+    assert not [a for s in spans for a in s["attributes"] if a["key"] == traces.TRIMMED_ATTR]

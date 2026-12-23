@@ -458,20 +458,78 @@ def _log_category(message: Any) -> str:
 
 def _wrap(hook: Any) -> None:
     """Module attributes the vendored code looks up at call time; the vendored file is unchanged."""
-    context: dict[str, Any] = {"watermark": None, "pending": None, "skipped": 0}
+    context: dict[str, Any] = {"watermark": None, "pending": None, "skipped": 0, "history_cut": {}}
     hook._forgebench = context
     real_emit_turn = hook.emit_turn
     real_save = hook.save_session_state
+    real_build_history = hook.build_session_history
+    real_turn_messages = hook.build_turn_history_messages
+
+    def before_consent(turn: Any) -> bool:
+        """The turn started before the watermark (or has no start time: never assumed after)."""
+        started = hook.parse_timestamp(turn.user_msg)
+        return started is None or started.timestamp() < context["watermark"]
 
     def emit_turn(langfuse, session_id, turn_num, turn, *args, progress=None, **kwargs):
         otlp.set_emission_key(None)  # the root (if any) is the next span: no stale key
-        limit = context["watermark"]
-        if limit is not None:
-            started = hook.parse_timestamp(turn.user_msg)
-            if started is None or started.timestamp() < limit:
-                context["skipped"] += 1
-                return dict(progress or {})  # consumed, never sent
-        return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
+        if context["watermark"] is None:
+            return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
+        if before_consent(turn):
+            context["skipped"] += 1
+            return dict(progress or {})  # consumed, never sent
+        cut = context["history_cut"].get(turn.user_msg.get("uuid"), 0)
+        first = len(langfuse.finished_spans)
+        try:
+            return real_emit_turn(langfuse, session_id, turn_num, turn, *args, progress=progress, **kwargs)
+        finally:
+            for span in langfuse.finished_spans[first:]:
+                span.forgebench_history_cut = cut  # counted in history_trimmed (prepare_span)
+
+    class ConsentHistory(hook.SessionHistory):
+        """Upstream's session history without the messages of turns from before the watermark:
+        content from before consent, or from while traces were off, never rides in a later
+        turn's generation input. Leading system messages stay. The number of messages left out
+        is recorded per turn (sent in ``history_trimmed``)."""
+
+        cut_ranges: list = []
+
+        def prefix_for_turn(self, user_row_uuid: Any):
+            prefix = super().prefix_for_turn(user_row_uuid)
+            if prefix is None:
+                return None
+            lead = 0
+            while lead < len(prefix) and isinstance(prefix[lead], dict) and prefix[lead].get("role") == "system":
+                lead += 1
+            kept = [m for i, m in enumerate(prefix)
+                    if i < lead or not any(start <= i < end for start, end in self.cut_ranges)]
+            context["history_cut"][user_row_uuid] = len(prefix) - len(kept)
+            return kept
+
+    def build_session_history(*args, **kwargs):
+        if context["watermark"] is None:
+            return real_build_history(*args, **kwargs)
+        seen: list[tuple[Any, int]] = []
+
+        def turn_messages(turn):
+            messages = real_turn_messages(turn)
+            seen.append((turn, len(messages)))
+            return messages
+
+        hook.build_turn_history_messages = turn_messages  # observes upstream's own walk, in order
+        try:
+            history = real_build_history(*args, **kwargs)
+        finally:
+            hook.build_turn_history_messages = real_turn_messages
+        if history is None:
+            return None
+        consented = ConsentHistory(messages=history.messages,
+                                   start_index_by_user_row_uuid=history.start_index_by_user_row_uuid)
+        consented.cut_ranges, index = [], 0
+        for turn, count in seen:
+            if before_consent(turn):
+                consented.cut_ranges.append((index, index + count))
+            index += count
+        return consented
 
     class EmissionCursor(hook.EmissionCursor):
         def should_emit(self, key: str, complete: bool = True) -> bool:
@@ -486,6 +544,7 @@ def _wrap(hook: Any) -> None:
             context["pending"].append((key, session_state))
 
     hook.emit_turn = emit_turn
+    hook.build_session_history = build_session_history
     hook.EmissionCursor = EmissionCursor
     hook.save_session_state = save_session_state
     hook._forgebench_real_save = real_save
@@ -510,6 +569,7 @@ def collect(hook: Any, session_id: str, transcript: Path, session_end: bool,
     parser's state. Call ``commit`` only once the spans are safely stashed."""
     context = hook._forgebench
     context["watermark"], context["pending"], context["skipped"] = not_before, [], 0
+    context["history_cut"] = {}
     try:
         client = hook.Langfuse()
         hook.emit_new_turns_from_transcript(client, hook_config(hook), session_id, transcript,
@@ -518,7 +578,8 @@ def collect(hook: Any, session_id: str, transcript: Path, session_end: bool,
         pending, context["pending"], context["watermark"] = context["pending"], None, None
     if context["skipped"]:
         log(f"{context['skipped']} turn(s) from before consent skipped, not sent")
-    spans = [prepare_span(otlp.encode_span(span)) for span in client.finished_spans]
+    spans = [prepare_span(otlp.encode_span(span), getattr(span, "forgebench_history_cut", 0))
+             for span in client.finished_spans]
 
     def commit() -> None:
         for key, session_state in pending:
@@ -617,23 +678,26 @@ def trim_history(text: str, cap: int = MAX_FIELD_CHARS) -> tuple[str, int]:
     return json.dumps(kept), dropped
 
 
-def prepare_span(span: dict) -> dict:
+def prepare_span(span: dict, history_cut: int = 0) -> dict:
     """What leaves the machine: no local-path or identity metadata (``DROPPED_METADATA``), and a
-    generation's input history within ``MAX_FIELD_CHARS`` (oldest messages dropped, their count
-    in ``langfuse.observation.metadata.history_trimmed``; then long strings cut)."""
+    generation's input history within ``MAX_FIELD_CHARS`` (oldest messages dropped; then long
+    strings cut). ``langfuse.observation.metadata.history_trimmed`` counts every message left out
+    of the history: ``history_cut`` (messages of turns from before consent, already left out by
+    the parser wrapper) plus the ones dropped for size."""
     span["attributes"] = [a for a in span["attributes"]
                           if not (a["key"].startswith(METADATA_PREFIX)
                                   and a["key"][len(METADATA_PREFIX):] in DROPPED_METADATA)]
     if _string_attr(span, TYPE_ATTR) == "generation":
         text = _string_attr(span, INPUT_ATTR)
+        dropped = 0
         if text is not None and len(text) > MAX_FIELD_CHARS:
             trimmed, dropped = trim_history(text)
             if trimmed != text:
                 for attr in span["attributes"]:
                     if attr["key"] == INPUT_ATTR:
                         attr["value"] = {"stringValue": trimmed}
-            if dropped:
-                span["attributes"].append({"key": TRIMMED_ATTR, "value": otlp.any_value(dropped)})
+        if dropped + history_cut:
+            span["attributes"].append({"key": TRIMMED_ATTR, "value": otlp.any_value(dropped + history_cut)})
     return span
 
 
