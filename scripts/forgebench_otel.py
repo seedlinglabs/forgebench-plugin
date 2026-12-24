@@ -1831,12 +1831,15 @@ def note_transcript(control: str, device: str, value: bool, key: str | None = No
 
 
 def forget_transcript() -> None:
-    """What the server confirmed no longer holds (it refused hook spans): dropped, so the next
-    session start asks it again. A noted failure stays."""
+    """What the server confirmed no longer counts (it refused hook spans, or a re-check was
+    refused): the record is made stale, not dropped. A stale "on" is not confirmed
+    (``transcript_confirmed``), so no hook mode on it and the next session start asks again;
+    but it still says the server may hold the flag, so a later opt-out tells the server
+    (``transcript_sync_needed``). A noted failure stays."""
     state = transcript_state()
     if "transcript" in state:
         with contextlib.suppress(OSError):
-            write_json(transcript_state_file(), {k: v for k, v in state.items() if k != "transcript"})
+            write_json(transcript_state_file(), {**state, "at": 0})
 
 
 def settled(why: str) -> bool:
@@ -1944,7 +1947,7 @@ def transcript_warning(settings: dict) -> str | None:
     if not isinstance(failed, dict) or not transcript_ours(settings):
         return None
     want = wanted_transcript(settings)
-    if failed.get("want") is not want or recorded_transcript(settings) is want:
+    if failed.get("want") is not want or transcript_confirmed(settings, want):
         return None  # a later success (another session, `traces on`) already confirmed it
     if want:
         again = ("it is tried again in a day, or at the next session start once the setting, the address or "
@@ -2012,8 +2015,8 @@ def cmd_background_transcript(args) -> int:
                 transcript_refused(settings, want, reason(exc))
                 return 0
         settings = read_json(settings_path())
-        if transcript_ours(settings) and wanted_transcript(settings) and recorded_transcript(settings) is True:
-            reconcile_trace_mode(settings_path(), True)
+        if transcript_ours(settings) and wanted_transcript(settings) and transcript_confirmed(settings, True):
+            reconcile_trace_mode(settings_path(), True)  # not on a record the trace hook made stale meanwhile
     except Refused:
         return 0
     finally:
@@ -2022,20 +2025,26 @@ def cmd_background_transcript(args) -> int:
     return 0
 
 
+TRANSIENT_STATUSES = (408, 425, 429)  # as forgebench_traces.RETRY_STATUSES: try again, not a refusal
+
+
 def transient(why: str) -> bool:
-    """No answer, or a server error: the server may well still hold what it last confirmed."""
-    return why.startswith("could not reach") or "(HTTP 5" in why
+    """No answer, a server error or a "try again later" (408, 425, 429): the server may well still
+    hold what it last confirmed."""
+    return (why.startswith("could not reach") or "(HTTP 5" in why
+            or any(f"(HTTP {code})" in why for code in TRANSIENT_STATUSES))
 
 
 def transcript_refused(settings: dict, want: bool, why: str) -> None:
     """The background job's ask was not confirmed. On, with the exporter in hook mode: what was
     recorded no longer counts and the exporter goes back to Claude Code's own trace export (no
-    transcript content goes that way), so the warning that says so is true. Only no answer or a
-    server error while the hook already sends under a confirmed "on" being read again leaves it
-    as it is, with no warning: a flag really cleared there makes the server refuse the hook's
-    spans, and the trace hook then does the same (``forgebench_traces.transcript_refused``)."""
+    transcript content goes that way), so the warning that says so is true. Only a transient
+    answer (``transient``) while the hook already sends under a confirmed "on" being read again
+    leaves it as it is, with no warning: a flag really cleared there makes the server refuse the
+    hook's spans, and the trace hook then does the same (``forgebench_traces.transcript_refused``).
+    An "on" the hook's refusal made stale (``forget_transcript``) is not such an "on"."""
     if want and hook_traces(env_of(settings)):
-        if transient(why) and recorded_transcript(settings) is True:
+        if transient(why) and recorded_transcript(settings) is True and transcript_state().get("at") != 0:
             return
         forget_transcript()
         reconcile_trace_mode(settings_path(), False)

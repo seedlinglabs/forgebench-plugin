@@ -63,7 +63,11 @@ def test_a_hook_batch_refused_for_consent_goes_back_to_native_and_asks_again(hom
     new_server.revision += 1
     assert _refused_batch(monkeypatch) == 1
     assert settings(home)["env"] == native  # Claude Code's own trace export: no transcript content
-    assert "transcript" not in json.loads(otel.transcript_state_file().read_text())
+    # The "on" is made stale, not dropped (verify 3, F1): not confirmed, so no hook mode on it,
+    # but still recorded, so a later opt-out tells the server.
+    state = json.loads(otel.transcript_state_file().read_text())
+    assert state["transcript"] is True and state["at"] == 0
+    assert not otel.transcript_confirmed(otel.read_json(otel.settings_path()), True)
     message = _setting(monkeypatch, capsys, "true")
     assert message.endswith(" · traces on · acme") and TRANSCRIPT_JOBS == [1]
     assert run_transcript_jobs() == 1  # the plugin's opt-in is the consent: asked for again
@@ -319,3 +323,109 @@ def test_a_network_failure_is_tried_again_at_the_next_session_start(home, data, 
 
 def test_the_hook_reads_the_control_planes_reason():
     assert traces.NO_CONSENT == NO_CONSENT and NO_CONSENT in REASON
+
+
+# --------------------------------------------------------------------------- verify 3, F1: an opt-out after a forget
+
+
+def _opt_out_reaches_the_server(home, new_server, capsys, monkeypatch) -> None:
+    """Full-transcript traces switched off (telemetry still on): the next session starts tell the
+    server, which then holds no transcript consent."""
+    _option(home, False)
+    for _ in range(2):
+        _setting(monkeypatch, capsys, "true")
+        run_transcript_jobs()
+    assert new_server.transcript is False, "the server still holds transcript consent after the opt-out"
+    assert "transcript" not in new_server.bodies("PATCH")[-1]  # omitted = false
+
+
+def test_an_opt_out_after_a_refused_batch_clears_the_server(home, data, new_server, capsys, monkeypatch):
+    """The whole-batch rule can fire while the server still holds the flag (a stashed turn older
+    than an erasure cutoff gets the same reason): the opt-out must still reach the server."""
+    native = _hook_on(new_server, home, capsys, monkeypatch)
+    otlp_server = FakeServer()
+    try:
+        key, device = otel.current_key(otel.read_json(otel.settings_path())), otel.device_id()
+        body = traces.encode_body([{"traceId": "c" * 32, "spanId": "d" * 16, "name": "turn"}],
+                                  traces.resource_attributes(device, "s"))
+        traces.stash(traces.outbox_dir(otlp_server.endpoint, key), body)
+        otlp_server.script = [(200, {"partialSuccess": {
+            "rejectedSpans": 1, "errorMessage": f"1 span(s) were not stored: {REASON}"}})]
+        traces.drain(otlp_server.endpoint, key, device, sleep=lambda _: None)  # the real post()
+    finally:
+        otlp_server.httpd.shutdown()
+    assert settings(home)["env"] == native and new_server.transcript is True
+    _opt_out_reaches_the_server(home, new_server, capsys, monkeypatch)
+
+
+def _recheck_answers(monkeypatch, code: int) -> None:
+    """The daily re-check's GET of the capture policy is answered ``code`` once."""
+    real, hits = otel.http, []
+
+    def http(url, *a, **k):
+        if "/capture-policy" in url and not hits:
+            hits.append(url)
+            raise urllib.error.HTTPError(url, code, "x", {}, None)
+        return real(url, *a, **k)
+
+    monkeypatch.setattr(otel, "http", http)
+
+
+@pytest.mark.parametrize("code", [408, 425, 429])
+def test_a_try_again_later_on_the_recheck_keeps_hook_mode_quietly(home, data, new_server, capsys, monkeypatch,
+                                                                 code):
+    hook = otel.with_trace_mode(_hook_on(new_server, home, capsys, monkeypatch), True)
+    _age_state(DAY + 60)
+    _recheck_answers(monkeypatch, code)
+    _setting(monkeypatch, capsys, "true")
+    run_transcript_jobs()
+    assert settings(home)["env"] == hook  # as with no answer: not a refusal
+    assert "not on" not in _setting(monkeypatch, capsys, "true")
+    _opt_out_reaches_the_server(home, new_server, capsys, monkeypatch)
+
+
+def test_a_refused_recheck_goes_native_warns_and_an_opt_out_still_clears_the_server(home, data, new_server,
+                                                                                    capsys, monkeypatch):
+    native = _hook_on(new_server, home, capsys, monkeypatch)
+    _age_state(DAY + 60)
+    _recheck_answers(monkeypatch, 403)
+    _setting(monkeypatch, capsys, "true")
+    run_transcript_jobs()
+    assert settings(home)["env"] == native
+    state = json.loads(otel.transcript_state_file().read_text())
+    assert state["transcript"] is True and state["at"] == 0  # stale, still recorded
+    message = _setting(monkeypatch, capsys, "true")  # this start asks again (and gets it)
+    assert "Full-transcript traces are not on" in message  # the stale "on" does not hide the warning
+    _opt_out_reaches_the_server(home, new_server, capsys, monkeypatch)
+
+
+def test_a_transient_answer_does_not_keep_hook_mode_on_a_stale_on(home, data, new_server, capsys, monkeypatch):
+    """The hook made the record stale but could not leave hook mode: a server away at the next
+    start does not count as confirming it."""
+    native = _hook_on(new_server, home, capsys, monkeypatch)
+    otel.forget_transcript()  # hook mode still set
+    new_server.httpd.shutdown()
+    new_server.httpd.server_close()
+    _setting(monkeypatch, capsys, "true")
+    run_transcript_jobs()
+    assert settings(home)["env"] == native
+
+
+def test_the_job_does_not_go_to_hook_mode_on_a_record_made_stale_meanwhile(home, data, new_server, capsys,
+                                                                          monkeypatch):
+    """The trace hook does not take the job's lock: a forget right after the job's confirmation
+    wins, and the job leaves the exporter as it is."""
+    enable(new_server, capsys)
+    capsys.readouterr()
+    native = settings(home)["env"]
+    _option(home, True)
+    real = otel.note_transcript
+
+    def note_then_forget(*a, **k):
+        real(*a, **k)
+        otel.forget_transcript()
+
+    monkeypatch.setattr(otel, "note_transcript", note_then_forget)
+    _setting(monkeypatch, capsys, "true")
+    run_transcript_jobs()
+    assert new_server.transcript is True and settings(home)["env"] == native
