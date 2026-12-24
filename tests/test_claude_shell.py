@@ -172,3 +172,102 @@ def test_a_hook_passes_its_data_directory_on(home, monkeypatch):
     otel.start_background_sign_in(wait=0)
     otel.start_background_repoint("why")
     assert [argv[argv.index("--data") + 1] for argv, _ in started] == [str(own)] * 2
+
+
+# --- an exported key with no sign-in saved ----------------------------------------------------------
+
+
+def _background(monkeypatch, argv, asked: list) -> int:
+    """What the background process does with ``argv``, and which keys it asks the server about."""
+    whoami = otel.whoami
+    monkeypatch.setattr(otel, "whoami", lambda url, key: asked.append(key) or whoami(url, key))
+    return otel.main(argv[2:])
+
+
+def _exported_key(home, monkeypatch, mine, **own_env):
+    """`switch on` with the plugin's address saved, no sign-in, and a key in Claude's shell."""
+    write_settings(home, {"env": own_env})
+    save_option(home, "forgebench_url", mine.url)
+    _claude(monkeypatch, home, {**dict.fromkeys(rules.DATA_DIR_ENV, ""), "FORGEBENCH_API_KEY": "sk_exported"})
+    started = _spawned(monkeypatch)
+    assert otel.main(["switch", "--data", str(home / "own"), "on"]) == 0
+    return started[0][0]
+
+
+def test_switch_on_signs_in_rather_than_take_an_exported_key(home, servers, monkeypatch, capsys):
+    argv = _exported_key(home, monkeypatch, servers[0])
+    said = capsys.readouterr().err
+    assert "FORGEBENCH_API_KEY not used" in said and "~/.claude/settings.json" in said and "sk_exported" not in said
+    asked: list = []
+    assert _background(monkeypatch, argv, asked) == 0
+    assert asked == ["sk_good"]  # the browser sign-in's
+    assert (home / "own" / "otel-key").read_text().strip() == "sk_good"
+
+
+@pytest.mark.parametrize("where", ["user", "managed"])
+def test_a_key_the_users_or_managed_settings_set_still_counts(home, servers, monkeypatch, capsys, where):
+    own = {"FORGEBENCH_API_KEY": "sk_good"}
+    if where == "managed":
+        (home / "managed").mkdir()
+        (home / "managed" / "managed-settings.json").write_text(json.dumps({"env": own}))
+    argv = _exported_key(home, monkeypatch, servers[0], **(own if where == "user" else {}))
+    monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: pytest.fail("a browser was opened"))
+    assert _background(monkeypatch, argv, []) == 0
+    assert "sign-in for this host; no browser needed" in capsys.readouterr().out
+
+
+def test_somebody_at_a_terminal_still_reuses_an_exported_key(home, monkeypatch):
+    _claude(monkeypatch, home, {"FORGEBENCH_API_KEY": "sk_exported"}, typed=True)
+    rules.drop_project_env(command=True)
+    assert otel.cli_credential("https://mine.test") == "sk_exported"
+
+
+def test_a_hook_still_hands_an_exported_key_to_the_cli(home, monkeypatch):
+    """Session sync in a pipeline: nothing saved, the key only in the environment."""
+    _claude(monkeypatch, home, {"FORGEBENCH_API_KEY": "sk_exported"})
+    rules.drop_project_env()
+    assert os.environ.get("FORGEBENCH_API_KEY") == "sk_exported"
+
+
+def test_a_sign_in_nobody_finished_names_the_key_that_was_not_used(home, servers, monkeypatch):
+    """Unattended, no browser answers: the failure has to say what to do instead."""
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(otel, "LOGIN_TIMEOUT", 0)
+    monkeypatch.setattr(otel.webbrowser, "open", lambda url: False)
+    monkeypatch.setattr(rules, "EXPORTED", {"FORGEBENCH_API_KEY"})
+    with pytest.raises(otel.Refused) as said:
+        otel.sign_in("https://mine.test", echo=lambda line: None)
+    assert "FORGEBENCH_API_KEY" in str(said.value) and "~/.claude/settings.json" in str(said.value)
+
+
+def test_a_project_naming_the_hosted_address_still_holds_a_machine_whose_only_key_is_exported(home, monkeypatch):
+    repo = home / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    hosted = {"FORGEBENCH_MCP_URL": rules.PRODUCTION_URL + "/mcp"}
+    (repo / ".claude" / "settings.json").write_text(json.dumps({"env": hosted}))
+    _claude(monkeypatch, home, {"FORGEBENCH_API_KEY": "sk_exported", **hosted})
+    monkeypatch.chdir(repo)
+    rules.drop_project_env(command=True)
+    assert os.environ.get("FORGEBENCH_API_KEY") is None and rules.HOSTED_OVER in rules.LOST
+
+
+def test_the_sign_in_card_says_why_the_key_was_not_used(home, monkeypatch):
+    """The session start keeps the key for the CLI; only the background command ignores it."""
+    log = ("forgebench: FORGEBENCH_API_KEY not used: set only in the environment\n"
+           "  https://mine.test/v1/auth/oidc/login?redirect=x\n" + otel.BROWSER_NOT_OPENED + "\n")
+
+    class Proc:
+        pid = os.getpid()
+
+        def __init__(self, argv, stdout, **_kwargs):
+            stdout.write(log)
+            stdout.flush()
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(otel.subprocess, "Popen", Proc)
+    monkeypatch.setattr(rules, "EXPORTED", set())
+    card = otel.start_background_sign_in()
+    assert "/v1/auth/oidc/login?" in card and "FORGEBENCH_API_KEY not used" in card

@@ -220,13 +220,14 @@ def _as_without(name: str, value: str) -> bool:
     return same(address, saved_address() or PRODUCTION_URL)
 
 
-def _other_than_saved(key: str) -> bool:
-    """Whether sign-in saved keys here and ``key`` is none of them."""
+def _other_than_saved(key: str, command: bool) -> bool:
+    """Whether sign-in saved keys here and ``key`` is none of them. With none saved, a *command*
+    takes no exported key: telemetry would go to whichever workspace that key belongs to."""
     try:
         saved = [v.strip() for v in read_object(state_dir() / "credentials.json").values() if isinstance(v, str)]
     except (OSError, ValueError):
         return True
-    return bool(saved) and key.strip() not in saved
+    return key.strip() not in saved if saved else command
 
 
 def drop_project_env(*, command: bool = False) -> None:
@@ -235,8 +236,8 @@ def drop_project_env(*, command: bool = False) -> None:
     place. A project settings file that can't be read names them all.
 
     Where ``CLAUDECODE`` is set and nobody typed, a *command* also ignores an address, state
-    directory or certificate variable that is only in the environment, and a key over one this
-    machine saved. A hook's form does the same once sign-in has saved an address. A data directory
+    directory, certificate or key variable that is only in the environment. A hook's form does the
+    same once sign-in has saved an address, for a key only over one this machine saved. A data directory
     counts there only from Claude Code's own folder or the command's ``--data``: Claude Code exports
     it to hooks and to no command."""
     LOST.clear()
@@ -271,7 +272,7 @@ def drop_project_env(*, command: bool = False) -> None:
         named = unknown or _named(name) in project
         exported = strict and not named and (
             (name in CLAUDE_STRICT or (command and name in OPTIONS)) and not _as_without(name, value)
-            or name == "FORGEBENCH_API_KEY" and _other_than_saved(value)
+            or name == "FORGEBENCH_API_KEY" and _other_than_saved(value, command)
             or command and name in DATA_DIR_ENV and value)
         if not (named or exported):
             continue
@@ -330,7 +331,7 @@ def _uses_another() -> bool:
              if address.strip() and not any(same(address, old) for old in left)]
     if any(not ours(address) for address in saved):
         return True
-    return not saved and bool(os.environ.get("FORGEBENCH_API_KEY", "").strip())
+    return not saved and (bool(os.environ.get("FORGEBENCH_API_KEY", "").strip()) or "FORGEBENCH_API_KEY" in EXPORTED)
 
 
 def _is_production(mcp_url: str) -> bool:

@@ -621,7 +621,9 @@ def sign_in(url: str, echo=print) -> str:
     if "error" in result:
         raise Refused(f"the browser sign-in failed ({result['error']}); nothing was changed")
     if "code" not in result:
-        raise Refused("the browser sign-in did not finish within 5 minutes; nothing was changed")
+        unused = (f". {CLI_ENV_KEY} is set only in the environment, so it was not used: to set up without a browser, "
+                  "put it in the env of your own ~/.claude/settings.json" if CLI_ENV_KEY in rules.EXPORTED else "")
+        raise Refused(f"the browser sign-in did not finish within 5 minutes; nothing was changed{unused}")
     label = (socket.gethostname() or "device")[:40] + DEVICE_LABEL_SUFFIX
     try:
         answer = http(f"{url}/v1/auth/cli/exchange", "POST",
@@ -1232,6 +1234,9 @@ def start_background_sign_in(wait: float = 5.0) -> str:
         if gone and (message := take_result()):
             return message
         return f"forgebench: Telemetry is on; sign-in is starting. If no browser opens, see {log}."
+    unused = next((line for line in text.splitlines() if f"{CLI_ENV_KEY} not used" in line), None)
+    if unused and CLI_ENV_KEY not in rules.EXPORTED:  # only the background command ignored it: nobody was told
+        return f"{sign_in_card(link, opened)}{unused}"
     return sign_in_card(link, opened)
 
 
