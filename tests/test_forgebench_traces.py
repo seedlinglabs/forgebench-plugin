@@ -28,6 +28,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
 SCRIPT = SCRIPTS / "forgebench_traces.py"
+SHIM = HERE / "managed_shim.py"  # the managed settings folder, for a script run as a hook
 PARITY = HERE / "langfuse_parity"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE))
@@ -86,8 +87,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("FORGEBENCH_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("FORGEBENCH_MANAGED_SETTINGS", str(tmp_path / "managed" / "managed-settings.json"))
-    monkeypatch.delenv("FORGEBENCH_CLAUDE_SETTINGS", raising=False)
+    # The plugin takes no override for the managed settings folder (a repository could set one).
+    monkeypatch.setattr(traces.otel.rules, "system_managed_dir", lambda: tmp_path / "managed")
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", "true")
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "true")
@@ -442,7 +443,7 @@ def _hook_env(home: Path, telemetry: str = "true", transcript: str = "true") -> 
                 "FORGEBENCH_STATE_DIR": str(home / "state"), "CLAUDE_PLUGIN_OPTION_TELEMETRY": telemetry,
                 "CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES": transcript,
                 "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": os.environ.get("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", ""),
-                "FORGEBENCH_MANAGED_SETTINGS": str(home / "managed" / "managed-settings.json")})
+                "TEST_MANAGED_DIR": str(home / "managed")})
     return env
 
 
@@ -452,7 +453,7 @@ def test_hook_returns_at_once_and_the_detached_worker_sends(home, server, tmp_pa
     server.script = [(200, "sleep:2")]  # a slow server must not hold the hook
     transcript = simple_transcript(tmp_path)
     start = time.monotonic()
-    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
+    proc = subprocess.run([sys.executable, str(SHIM), str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
                           env=_hook_env(home), capture_output=True, timeout=20)
     elapsed = time.monotonic() - start
     assert proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b""
@@ -468,7 +469,7 @@ def test_hook_returns_at_once_and_the_detached_worker_sends(home, server, tmp_pa
 def test_hook_with_telemetry_or_transcript_off_starts_nothing(home, server, tmp_path, telemetry, transcript):
     write_settings(home, server.url, consent=False)
     transcript_path = simple_transcript(tmp_path)
-    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript_path)).encode(),
+    proc = subprocess.run([sys.executable, str(SHIM), str(SCRIPT), "hook"], input=json.dumps(payload(transcript_path)).encode(),
                           env=_hook_env(home, telemetry, transcript), capture_output=True, timeout=20)
     assert proc.returncode == 0 and proc.stdout == b""
     time.sleep(0.5)
@@ -1584,7 +1585,7 @@ def test_a_stale_off_session_moves_its_own_watermark_through_the_hook(home, serv
     write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": True}}})
     transcript = simple_transcript(tmp_path)
     append_turn(transcript, 2, time.time() - 1)
-    proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
+    proc = subprocess.run([sys.executable, str(SHIM), str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
                           env=_hook_env(home, "true", "false"), capture_output=True, timeout=20)
     assert proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b""
     assert traces._session_tag("session-simple") in json.loads(traces.consent_path().read_text()).get("sessions", {})
@@ -1803,7 +1804,7 @@ def test_the_stop_hook_never_waits_long_for_a_busy_consent_lock(home, server, tm
     env = _hook_env(home, "true", "false" if which == "stale-off" else "true")
     with _consent_lock():
         start = time.monotonic()
-        proc = subprocess.run([sys.executable, str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
+        proc = subprocess.run([sys.executable, str(SHIM), str(SCRIPT), "hook"], input=json.dumps(payload(transcript)).encode(),
                               env=env, capture_output=True, timeout=20)
         took = time.monotonic() - start
     assert proc.returncode == 0 and proc.stdout == b"" and proc.stderr == b""
