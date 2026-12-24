@@ -210,6 +210,7 @@ LOCK_MAX_AGE = 30 * 24 * 3600
 PAYLOAD_LIMIT = launcher.PAYLOAD_LIMIT
 PAYLOAD_WAIT = launcher.PAYLOAD_WAIT
 OPEN, SESSION, MACHINE, FOREIGN, UNKNOWN = "open", "session", "machine", "foreign", "unknown"  # gate results
+HELD = "traces held: where this workspace's data goes is unknown or not the exporter's address; nothing changed"
 PURGED = ("outbox", "state", "pending", "deferred-ends")  # what opt-out deletes
 PROFILE_FILE = "profile.json"
 PROFILE_MAX_AGE = 30 * 24 * 3600  # a configuration whose settings file is gone: its folder goes
@@ -460,7 +461,35 @@ def foreign_exporter(settings: dict) -> bool:
     by side): decided first, so a non-owning edition's options (saved off, or off in its
     environment) never delete or move anything of the owner's."""
     env = otel.env_of(settings)
-    return otel.exporter_status(env) == "ours" and not own_exporter(env, settings)
+    return otel.exporter_status(env) == "ours" and not own_exporter(env, settings) and not owner_unknown(settings)
+
+
+def owner_unknown(settings: dict) -> bool:
+    """Whose exporter it is can't be told: a static exporter (no headers helper of ours, so no
+    recorded control plane) while the CLI's saved profile, which would name its control plane,
+    can't be read. Samar Verma (FB-2191, 2026-12-24): when its address ends in ForgeBench's
+    telemetry path this is a hold (``owner_held``), not "foreign"; other addresses are unchanged."""
+    if otel.our_helper(settings):
+        return False
+    try:
+        otel.rules.profiles()
+    except otel.rules.Held:
+        return True
+    return False
+
+
+def owner_held(settings: dict) -> bool:
+    """True when ``owner_unknown`` holds the exporter at ForgeBench's telemetry path: the held line
+    is written (through ``hold_reason``), nothing is sent or deleted and no watermark moves."""
+    env = otel.env_of(settings)
+    if otel.exporter_status(env) != "ours" or own_exporter(env, settings) or not owner_unknown(settings):
+        return False
+    with private_umask():
+        if hold_reason(settings):  # the message may name an address: never logged
+            log(HELD)
+        else:
+            log("traces held: whose exporter this is can't be told; nothing changed")
+    return True
 
 
 def hold_reason(settings: dict) -> str | None:
@@ -497,7 +526,8 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
     - SESSION: only this running session says no (its environment from session start: an option
       off only there, other telemetry settings). This session sends nothing; nothing is deleted.
     - FOREIGN: the exporter belongs to another edition of the plugin: this hook does nothing
-      (checked before anything else).
+      (checked before anything else). When whose it is can't be told (``owner_held``), the
+      firing is held instead: UNKNOWN, with the held line logged.
     - UNKNOWN: the settings cannot be read right now, or there is no key: skip this firing only.
     """
     settings = read_settings() if settings is None else settings
@@ -506,6 +536,8 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
         return None, UNKNOWN
     if foreign_exporter(settings):
         return None, FOREIGN
+    if owner_held(settings):
+        return None, UNKNOWN
     states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
     if SAVED_OFF in states:
         return None, MACHINE
@@ -525,7 +557,7 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
         log("traces skipped: the telemetry endpoint is not https (or loopback http)")
         return None, MACHINE
     if hold_reason(settings):  # the message may name an address: never logged
-        log("traces held: where this workspace's data goes is unknown or not the exporter's address; nothing changed")
+        log(HELD)
         return None, UNKNOWN
     key = otel.current_key(settings)
     if not key:
@@ -1950,12 +1982,15 @@ def telemetry_on() -> bool:
 def cheap_state() -> str:
     """ON (start the worker), SAVED_OFF (the saved settings say off: delete now), STALE_OFF (off
     only in this process's environment: this session's watermark moves), FOREIGN (another
-    edition's exporter: nothing at all, decided first) or UNKNOWN (unreadable settings)."""
+    edition's exporter: nothing at all, decided first) or UNKNOWN (unreadable settings, or held
+    because whose exporter it is can't be told: ``owner_held``)."""
     settings = read_settings()
     if settings is None:
         return UNKNOWN
     if foreign_exporter(settings):
         return FOREIGN
+    if owner_held(settings):
+        return UNKNOWN  # held: nothing deleted, no watermark moves
     states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
     return SAVED_OFF if SAVED_OFF in states else STALE_OFF if STALE_OFF in states else ON
 

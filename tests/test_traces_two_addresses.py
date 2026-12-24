@@ -83,12 +83,58 @@ def test_the_administrators_pin_of_another_plane_holds(home, server, tmp_path):
     assert "traces held" in (traces.traces_dir() / "forgebench_traces.log").read_text()
 
 
-def test_an_unreadable_cli_profile_holds(home, server):
+def _held_lines():
+    path = traces.traces_dir() / "forgebench_traces.log"
+    return path.read_text().count("traces held") if path.exists() else 0
+
+
+@pytest.mark.parametrize("saved_off", [False, True])
+def test_an_unreadable_cli_profile_holds_a_static_exporter_at_the_telemetry_path(home, server, tmp_path, saved_off):
+    """Samar Verma (FB-2191, 2026-12-24): whose exporter it is can't be told, so it is held through
+    ``hold_reason`` (the held line is logged), not "foreign": nothing sent, deleted or moved, even
+    with an option saved off (that may be another edition's)."""
     _split(home, server)
+    os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = "https://other-edition.test"  # can't be told apart
     (traces.otel.state_dir() / "config.json").write_text("{not json")
-    # Whose exporter it is can't be told either: nothing is sent, nothing deleted.
-    assert traces.gate()[0] is None and traces.gate()[1] in (traces.UNKNOWN, traces.FOREIGN)
-    assert traces.hold_reason(traces.read_settings())
+    settings = traces.read_settings()
+    if saved_off:
+        settings["pluginConfigs"] = {"forgebench@forgebench": {"options": {"telemetry": False}}}
+        (home / "claude" / "settings.json").write_text(json.dumps(settings))
+    assert not traces.otel.our_helper(settings)  # a static exporter
+    assert traces.hold_reason(settings)
+    assert not traces.foreign_exporter(settings)
+    transcript = simple_transcript(tmp_path)
+    before = traces.consent_path().read_text()
+    assert traces.cheap_state() == traces.UNKNOWN
+    assert traces.gate() == (None, traces.UNKNOWN)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0
+    assert traces.hook_main() == 0
+    assert server.requests == []
+    assert traces.consent_path().read_text() == before  # no watermark moved, nothing deleted
+    assert _held_lines() >= 3
+
+
+def test_an_unreadable_cli_profile_leaves_any_other_address_as_before(home, server):
+    """... any other address is not held: unchanged, it never was ours to send to."""
+    write_settings(home, "https://otel.example.test")
+    settings = traces.read_settings()
+    settings["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"] = "https://otel.example.test/v1/otlp"
+    (home / "claude" / "settings.json").write_text(json.dumps(settings))
+    traces.otel.state_dir().mkdir(parents=True, exist_ok=True)
+    (traces.otel.state_dir() / "config.json").write_text("{not json")
+    settings = traces.read_settings()
+    assert traces.owner_unknown(settings) and not traces.owner_held(settings)
+    assert traces.gate() == (None, traces.MACHINE)
+    assert server.requests == [] and _held_lines() == 0
+
+
+def test_a_readable_profile_keeps_another_editions_exporter_foreign(home, server):
+    _split(home, server)
+    os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = "https://other-edition.test"
+    settings = traces.read_settings()
+    assert not traces.owner_unknown(settings) and not traces.owner_held(settings)
+    assert traces.cheap_state() == traces.FOREIGN and traces.gate() == (None, traces.FOREIGN)
+    assert _held_lines() == 0
 
 
 def test_without_a_plane_nothing_changes(home, server):
