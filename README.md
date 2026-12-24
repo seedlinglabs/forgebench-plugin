@@ -146,6 +146,8 @@ variable that holds nothing (an address, `FORGEBENCH_API_KEY`, `FORGEBENCH_CA_BU
 administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
 confirmed names the same one; otherwise nothing is sent and the session start says why.
 
+The plugin's own requests to `localhost`, `127.0.0.1` or `::1` go through no proxy, whatever `HTTP_PROXY` names.
+
 **Commands Claude runs** (`CLAUDECODE` set, no terminal; `/forgebench:telemetry` and the scanner)
 also ignore `FORGEBENCH_URL`, `FORGEBENCH_MCP_URL`, `FORGEBENCH_STATE_DIR`, `FORGEBENCH_CA_BUNDLE`,
 `SSL_CERT_FILE` and `SSL_CERT_DIR` when they are only in the environment, wherever they run from: a

@@ -343,3 +343,54 @@ def test_a_command_says_it_once(home, monkeypatch, capsys):
     _saved_sign_in(HOSTED)
     assert otel.main(["status"]) == 0
     assert "".join(capsys.readouterr()).count("SSL_CERT_FILE not used") <= 1
+
+
+# --- no proxy on the way to this machine -------------------------------------------------------------
+
+
+@pytest.fixture
+def proxied(servers, monkeypatch):
+    """``(server, proxy)`` with every proxy variable naming the proxy."""
+    mine, proxy = servers
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy.url)
+        monkeypatch.setenv(name.lower(), proxy.url)
+    return mine, proxy
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_a_key_for_a_loopback_address_goes_through_no_proxy(home, proxied, host):
+    mine, proxy = proxied
+    otel.whoami(mine.url.replace("127.0.0.1", host), "sk_good")
+    assert mine.calls and proxy.calls == []
+
+
+def test_a_scans_ticket_for_a_loopback_address_goes_through_no_proxy(home, proxied):
+    import forgebench_scan as scan
+
+    mine, proxy = proxied
+    scan.upload(mine.url + "/v1/scans/x/parts", "fbscan_x", b"{}")
+    assert mine.calls and proxy.calls == []
+
+
+def test_a_loopback_mcp_server_is_dialed_without_a_proxy(home, proxied, monkeypatch):
+    import forgebench_scan as scan
+
+    mine, proxy = proxied
+    findings = scan.Findings()
+    findings.servers.append(scan.common.ServerConfig(name="local", source="x", transport="http", url=mine.url + "/mcp"))
+    scan.dial(findings, ["local"], 5, home)
+    assert mine.calls and proxy.calls == []
+    assert os.environ.get("no_proxy") is None and os.environ.get("NO_PROXY") is None
+
+
+def test_another_address_still_goes_through_the_users_proxy(home, proxied):
+    import forgebench_scan as scan
+
+    _, proxy = proxied
+    with pytest.raises((otel.Refused, OSError)):  # the stub refuses to tunnel
+        otel.whoami("https://mine.test", "sk_good")
+    with pytest.raises(OSError):
+        scan.upload("https://mine.test/v1/scans/x/parts", "fbscan_x", b"{}")

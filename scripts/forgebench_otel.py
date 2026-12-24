@@ -517,10 +517,13 @@ def http(url: str, method: str = "GET", body: dict | None = None, token: str | N
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    if "@" in urllib.parse.urlsplit(url).netloc:  # urllib would repeat it in its own error
+    parts = urllib.parse.urlsplit(url)
+    if "@" in parts.netloc:  # urllib would repeat it in its own error
         raise ValueError("it has a user name or password in it, which can't be used")
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     handlers = [urllib.request.HTTPSHandler(context=forgebench_tls.context())] if url.startswith("https:") else []
+    if parts.hostname in rules.LOOPBACK:  # a proxy, which a repository can name, would read the key on http
+        handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(_NoRedirect, *handlers)
     with opener.open(request, timeout=timeout) as response:  # noqa: S310 - checked URL
         value = json.loads(response.read(256 * 1024) or b"{}")
