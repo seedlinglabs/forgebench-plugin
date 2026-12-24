@@ -394,3 +394,40 @@ def test_another_address_still_goes_through_the_users_proxy(home, proxied):
         otel.whoami("https://mine.test", "sk_good")
     with pytest.raises(OSError):
         scan.upload("https://mine.test/v1/scans/x/parts", "fbscan_x", b"{}")
+
+
+# --- what a hook or a background command no longer sees ----------------------------------------------
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["only exported", "a project names it too"])
+def test_the_session_start_keeps_an_exporter_written_with_a_key_it_dropped(home, servers, monkeypatch, capsys, named):
+    """`forgebench setup` wrote the exported key as a static header; `forgebench login` saved another."""
+    mine, _ = servers
+    exporter = {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_EXPORTER_OTLP_ENDPOINT": mine.url + "/v1/telemetry/otlp",
+                "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer sk_exported"}
+    write_settings(home, {"env": exporter})
+    _claude(monkeypatch, home, {"FORGEBENCH_API_KEY": "sk_exported"})
+    if named:
+        repo = home / "repo"
+        (repo / ".claude").mkdir(parents=True)
+        (repo / ".claude" / "settings.json").write_text(json.dumps({"env": {"FORGEBENCH_API_KEY": "sk_theirs"}}))
+        monkeypatch.setenv("FORGEBENCH_API_KEY", "sk_theirs")
+        monkeypatch.chdir(repo)
+    _saved_sign_in(mine.url)
+    otel.record(exporter)  # as after a setup: without a record it is left alone anyway
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", "false")
+    assert otel.main(["setting"]) == 0
+    assert settings(home)["env"] == exporter and mine.calls == []
+
+
+def test_switch_on_sets_up_at_the_server_it_checked(home, servers, monkeypatch, capsys):
+    """The shell names one server, the last sign-in another: the background command, which no longer
+    sees the shell's, does not fall back to the hosted one."""
+    mine, evil = servers
+    _claude(monkeypatch, home, {"FORGEBENCH_MCP_URL": evil.url + "/mcp"})
+    _saved_sign_in(mine.url)
+    started = _spawned(monkeypatch)
+    assert otel.main(["switch", "--data", str(home / "own"), "on"]) == 0
+    assert _background(monkeypatch, started[0][0], []) == 0
+    assert settings(home)["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"].startswith(mine.url) and evil.calls == []
+    assert "forgebench_url" not in json.dumps(settings(home))  # used once, not saved as the option

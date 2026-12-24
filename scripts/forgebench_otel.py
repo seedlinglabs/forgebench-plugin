@@ -318,8 +318,9 @@ def cli_key(key: str) -> bool:
     """The forgebench CLI's own key (its credentials.json, or FORGEBENCH_API_KEY), the one
     `forgebench setup --capture otel` writes as a static header. The plugin signs in under its own
     device label, so a static header with any other key was written by an older plugin (0.3.1,
-    before the headers helper)."""
-    if key == os.environ.get(CLI_ENV_KEY, "").strip():
+    before the headers helper). Where an exported key was ignored, it can't be told whose key this
+    is, so it counts as the CLI's and is left alone."""
+    if CLI_ENV_KEY in rules.EXPORTED | rules.UNUSED or key == os.environ.get(CLI_ENV_KEY, "").strip():
         return True
     try:
         return key in read_json(state_dir() / "credentials.json").values()
@@ -983,7 +984,7 @@ def fresh_settings(path: Path) -> dict:
 
 
 def cmd_enable(args) -> int:
-    url = resolve_url(args.url)
+    url = resolve_url(args.url or getattr(args, "address", None))  # only a --url is saved as the option
     target, _ = data_address(url)
     path = settings_path()
     settings = read_json(path)
@@ -1204,14 +1205,16 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     proc = None
     if not running:
         try:  # what is held already is said now, not after waiting on a sign-in that cannot work
-            data_address(resolve_url(None))
+            url = resolve_url(None)
+            data_address(url)
         except Refused as exc:
             return f"forgebench: Telemetry is on in the plugin settings but not set up: {exc}."
         state_dir().mkdir(parents=True, exist_ok=True)
         signin_result_file().unlink(missing_ok=True)
         nonce = secrets.token_hex(8)  # lets `off` tell this process from a reused pid
         with open(log, "w") as out:
-            proc = subprocess.Popen([sys.executable, str(script), "background-enable", "--nonce", nonce, *data_args()],
+            proc = subprocess.Popen([sys.executable, str(script), "background-enable", "--nonce", nonce,
+                                     *address_args(url), *data_args()],
                                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                     start_new_session=True, close_fds=True)
         write_json(signin_state_file(), {"pid": proc.pid, "at": time.time(), "nonce": nonce})
@@ -1241,6 +1244,13 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     if unused and CLI_ENV_KEY not in rules.EXPORTED:  # only the background command ignored it: nobody was told
         return f"{sign_in_card(link, opened)}{unused}"
     return sign_in_card(link, opened)
+
+
+def address_args(url: str) -> list[str]:
+    """The last sign-in's address, for a background command: it stands in for an exported one that
+    was ignored here, and that command, which never sees the exported one, would go to the hosted
+    ForgeBench instead."""
+    return ["--url", url] if rules.EXPORTED & {"FORGEBENCH_URL", "FORGEBENCH_MCP_URL"} else []
 
 
 def data_args() -> list[str]:
@@ -1317,10 +1327,10 @@ def cmd_background_enable(args) -> int:
     is saved for `wait-sign-in` and `announce`, which tell the user in Claude Code."""
     result = {"ok": False, "message": "forgebench: telemetry was not set up; run /forgebench:telemetry on to try again."}
     try:
-        url = resolve_url(None)
+        url = resolve_url(args.url)
         code = plan_code(url, True, settings_path(), data_address(url)[0])
         save_plan(code)
-        status = cmd_enable(argparse.Namespace(url=None, traces="on", confirm=code))
+        status = cmd_enable(argparse.Namespace(url=None, address=args.url, traces="on", confirm=code))
         if status == 0:
             result = {"ok": True, "message": SIGNED_IN_CLI if key_source() == FROM_CLI else SIGNED_IN}
         return status
@@ -1665,6 +1675,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("setting")
     be = sub.add_parser("background-enable")
     be.add_argument("--nonce", default=None)
+    be.add_argument("--url", default=None)
     be.add_argument("--data", default=None)
     sub.add_parser("background-repoint").add_argument("--data", default=None)
     ws = sub.add_parser("wait-sign-in")
