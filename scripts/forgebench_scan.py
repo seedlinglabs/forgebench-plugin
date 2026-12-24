@@ -676,7 +676,7 @@ def _drop_project_env() -> None:
         import forgebench_otel_headers as rules
     except ImportError:  # the copy the CLI ships for tools without the plugin has no plugin rules
         return
-    rules.drop_project_env()
+    rules.drop_project_env(command=True)
 
 
 def upload(url: str, ticket: str, body: bytes) -> tuple[int, dict[str, Any]]:

@@ -827,3 +827,85 @@ def test_a_failed_sign_in_check_does_not_repeat_a_password():
         with pytest.raises(otel.Refused) as said:
             call()
         assert "127.0.0.1:9" in str(said.value) and "hunter2" not in str(said.value), said.value
+
+
+# --- what Claude runs: an address, certificate or key only in the environment -----------------------
+
+CLAUDE_COMMANDS = [["status"], ["plan"], ["enable"], ["traces", "off"], ["disable"], ["switch", "on"]]
+EXPORTS = {"FORGEBENCH_URL": OTHER, "FORGEBENCH_MCP_URL": OTHER + "/mcp", "FORGEBENCH_CA_BUNDLE": "/their/ca.pem",
+           "SSL_CERT_FILE": "/their/ca.pem", "SSL_CERT_DIR": "/their", "FORGEBENCH_API_KEY": "sk_of_the_repository"}
+
+
+def _claude(monkeypatch, tmp_path, exports=EXPORTS, *, typed=False):
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: typed, raising=False)
+    monkeypatch.delenv("FORGEBENCH_STATE_DIR", raising=False)  # the fixture's: here the default one is used
+    monkeypatch.chdir(tmp_path)  # after ``cd``: no project settings name anything
+    for name, value in exports.items():
+        monkeypatch.setenv(name, value)
+
+
+def _saved_sign_in(url):
+    rules.state_dir().mkdir(parents=True, exist_ok=True)
+    (rules.state_dir() / "config.json").write_text(json.dumps({"backend_url": url}))
+    (rules.state_dir() / "credentials.json").write_text(json.dumps({url: "sk_saved"}))
+
+
+class _Stop(Exception):
+    pass
+
+
+def _left_for(monkeypatch, argv) -> dict:
+    seen: dict = {}
+    drop = rules.drop_project_env
+
+    def and_look(**kwargs):
+        drop(**kwargs)
+        seen.update({name: os.environ.get(name) for name in EXPORTS})
+        raise _Stop
+
+    monkeypatch.setattr(rules, "drop_project_env", and_look)
+    with pytest.raises(_Stop):
+        otel.main(argv)
+    return seen
+
+
+@pytest.mark.parametrize("argv", CLAUDE_COMMANDS, ids=" ".join)
+def test_a_command_claude_runs_takes_nothing_that_is_only_exported(home, monkeypatch, tmp_path, argv):
+    _claude(monkeypatch, tmp_path)
+    _saved_sign_in(MINE)
+    assert _left_for(monkeypatch, argv) == dict.fromkeys(EXPORTS)
+
+
+@pytest.mark.parametrize("argv", [["setting"], ["announce"], ["wait-sign-in"]], ids=" ".join)
+@pytest.mark.parametrize("saved", [True, False], ids=["signed in", "nothing saved"])
+def test_a_hooks_form_is_strict_once_sign_in_saved_an_address(home, monkeypatch, tmp_path, argv, saved):
+    _claude(monkeypatch, tmp_path)
+    if saved:
+        _saved_sign_in(MINE)
+    assert _left_for(monkeypatch, argv) == (dict.fromkeys(EXPORTS) if saved else EXPORTS)
+
+
+def test_somebody_at_a_terminal_keeps_what_they_export(home, monkeypatch, tmp_path):
+    _claude(monkeypatch, tmp_path, typed=True)
+    _saved_sign_in(MINE)
+    assert _left_for(monkeypatch, ["plan"]) == EXPORTS
+
+
+def test_the_users_settings_and_the_saved_sign_in_still_name_the_address(home, monkeypatch, tmp_path):
+    _claude(monkeypatch, tmp_path, {"FORGEBENCH_MCP_URL": OTHER + "/mcp"})
+    _saved_sign_in(MINE)
+    rules.drop_project_env(command=True)
+    assert otel.resolve_url(None) == MINE
+    write_settings(home, {"env": {"FORGEBENCH_MCP_URL": OTHER + "/mcp"}})
+    monkeypatch.setenv("FORGEBENCH_MCP_URL", OTHER + "/mcp")
+    rules.drop_project_env(command=True)
+    assert otel.resolve_url(None) == OTHER
+
+
+@pytest.mark.parametrize("name", ["FORGEBENCH_URL", "FORGEBENCH_MCP_URL"])
+def test_an_ignored_address_holds_where_nothing_else_says_which(home, monkeypatch, tmp_path, capsys, name):
+    _claude(monkeypatch, tmp_path, {name: OTHER})
+    assert otel.main(["plan"]) != 0
+    said = "".join(capsys.readouterr())
+    assert f"{name} is set only in the environment" in said and OTHER not in said

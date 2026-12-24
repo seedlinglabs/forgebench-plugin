@@ -146,9 +146,14 @@ variable that holds nothing (an address, `FORGEBENCH_API_KEY`, `FORGEBENCH_CA_BU
 administrator's pin, the saved `data_plane_url` option or the address `forgebench login`
 confirmed names the same one; otherwise nothing is sent and the session start says why.
 
-One limit: in Claude's Bash tool (not in hooks) a project's settings can also set `CLAUDE_PROJECT_DIR`.
-A command run there after `cd` out of the project is then not recognised as that project's, and its
-variables count as the shell's.
+**Commands Claude runs** (`CLAUDECODE` set, no terminal; `/forgebench:telemetry` and the scanner)
+also ignore `FORGEBENCH_URL`, `FORGEBENCH_MCP_URL`, `FORGEBENCH_STATE_DIR`, `FORGEBENCH_CA_BUNDLE`,
+`SSL_CERT_FILE` and `SSL_CERT_DIR` when they are only in the environment, wherever they run from: a
+repository's values stay in Claude's shell after `cd`. They count from your user or managed
+settings; an address also from `--url`, your saved plugin option or your last `forgebench login`.
+`FORGEBENCH_API_KEY` is ignored there when `forgebench login` saved a key on this machine. A hook's
+form follows the same rule once a sign-in has saved an address. **If you use a private CA and only
+export `FORGEBENCH_CA_BUNDLE`, add it to the `env` of `~/.claude/settings.json`.**
 
 The launcher validates the URL: a trailing slash is removed, and it must be
 `https://` with no user info or whitespace. Plain `http://` is accepted only for

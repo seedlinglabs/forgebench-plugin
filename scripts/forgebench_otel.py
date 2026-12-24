@@ -727,6 +727,10 @@ def resolve_url(value: str | None) -> str:
     """The control plane: sign-in, the capture policy and status (FB-2191)."""
     paths = managed_paths()
     value = value or configured_url() or ""
+    # Where an environment-only address was ignored and no option names another: the saved sign-in.
+    if (rules.EXPORTED & {"FORGEBENCH_URL", "FORGEBENCH_MCP_URL"} and rules.saved_address()
+            and launcher.unquote(value).rstrip("/") in ("", launcher.PRODUCTION_URL)):
+        value = rules.saved_address()
     pinned_control = rules.pin(paths)[0]
     if pinned_control and launcher.unquote(value).rstrip("/") in ("", launcher.PRODUCTION_URL):
         value = pinned_control
@@ -1618,12 +1622,18 @@ def cmd_finish_sign_in(args) -> int:
     return 0
 
 
+HOOK_COMMANDS = ("setting", "announce", "wait-sign-in")  # hooks.json
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     # Copilot's Claude hook adapter omits the declared arguments.
     if not argv and os.environ.get("COPILOT_HOOK_DIR"):
         return 0
-    rules.drop_project_env()  # before anything reads the environment
+    # Before anything reads the environment. The hooks' own forms are not commands somebody runs.
+    rules.drop_project_env(command=bool(argv) and argv[0] not in HOOK_COMMANDS)
+    if note := rules.exported_note():
+        print(f"forgebench: {note}", file=sys.stderr)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # each line reaches Claude Code as it is printed
     parser = argparse.ArgumentParser(prog="forgebench_otel.py", description=__doc__.split("\n\n")[0])
