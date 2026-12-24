@@ -279,7 +279,7 @@ def drop_project_env(*, command: bool = False) -> None:
             or command and name in DATA_DIR_ENV and value)
         if not (named or exported):
             continue
-        if name in SWITCH_ENV and value.strip().strip("'\"").lower() not in ON:
+        if name in SWITCH_ENV and value.strip().strip("'\"").strip().lower() not in ON:
             continue  # it can only switch off
         if name in DATA_DIR_ENV and os.path.realpath(value).startswith(data_dirs):
             continue  # Claude Code's own export

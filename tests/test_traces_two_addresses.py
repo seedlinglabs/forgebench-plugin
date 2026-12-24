@@ -26,6 +26,8 @@ def _forget_drops():
     yield
     traces.otel.rules.LOST.clear()  # module state the drop of project variables leaves behind
     traces.otel.rules.UNUSED.clear()
+    traces.otel.rules.EXPORTED.clear()
+    traces.otel.rules.IGNORED_KEYS.clear()
 
 
 def _split(home, server, record=None):
@@ -226,6 +228,20 @@ def test_a_repository_value_the_drop_keeps_never_reads_as_on(home, tmp_path, mon
     assert not traces.otel.switch_word_on(os.environ.get(name, ""))
     if name == traces.otel.TRANSCRIPT_ENV:
         assert traces.otel.transcript_traces({}) is False
+
+
+# Samar Verma's ruling (FB-2191 owner, 2026-12-24): the drop strips whitespace again after the
+# quotes, so a repository's quoted, spaced "on" no longer passes as an off and is dropped.
+@pytest.mark.parametrize("command", [False, True])
+@pytest.mark.parametrize("value", ['"true "', "'true '", '" true"'])
+@pytest.mark.parametrize("name", ["CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY",
+                                  "CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES"])
+def test_a_repositorys_quoted_spaced_on_is_dropped(home, tmp_path, monkeypatch, name, value, command):
+    assert name in traces.otel.rules.SWITCH_ENV
+    _project(tmp_path, monkeypatch, {name: value})
+    monkeypatch.setenv(name, value)
+    traces.otel.rules.drop_project_env(command=command)
+    assert name not in os.environ
 
 
 @pytest.mark.parametrize("value", ['"true "', "' true'", '" on "'])
