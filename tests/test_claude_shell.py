@@ -424,7 +424,8 @@ def test_switch_on_sets_up_at_the_server_it_checked(home, servers, monkeypatch, 
     """The shell names one server, the last sign-in another: the background command, which no longer
     sees the shell's, does not fall back to the hosted one."""
     mine, evil = servers
-    _claude(monkeypatch, home, {"FORGEBENCH_MCP_URL": evil.url + "/mcp"})
+    # The data folder is set here so that monkeypatch puts back what ``--data`` leaves in the environment.
+    _claude(monkeypatch, home, {**dict.fromkeys(rules.DATA_DIR_ENV, ""), "FORGEBENCH_MCP_URL": evil.url + "/mcp"})
     _saved_sign_in(mine.url)
     started = _spawned(monkeypatch)
     assert otel.main(["switch", "--data", str(home / "own"), "on"]) == 0
