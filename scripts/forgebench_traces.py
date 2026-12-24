@@ -151,6 +151,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from logging.handlers import RotatingFileHandler
@@ -1690,6 +1691,10 @@ def _opener(endpoint: str) -> urllib.request.OpenerDirector:
     if endpoint.startswith("https:"):
         # FB-2196: the OS trust store and FORGEBENCH_CA_BUNDLE, as the plugin's other HTTPS calls
         handlers.append(urllib.request.HTTPSHandler(context=forgebench_tls.context()))
+    with contextlib.suppress(ValueError):
+        if urllib.parse.urlsplit(endpoint).hostname in otel.rules.LOOPBACK:
+            # FB-2237's rule (otel.http): a proxy, which a repository can name, would read the key on http
+            handlers.append(urllib.request.ProxyHandler({}))
     return urllib.request.build_opener(*handlers)
 
 

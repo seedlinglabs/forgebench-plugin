@@ -1840,7 +1840,7 @@ def sync_transcript(settings: dict, want: bool) -> None:
             return
         raise Refused(f"the capture policy could not be read (HTTP {exc.code})") from None
     except (OSError, ValueError) as exc:
-        raise Refused(f"could not reach {control}: {exc}") from None
+        raise Refused(f"could not reach {rules.shown(control)}: {exc}") from None
     current = effective.get("mode")
     if want:
         mode = "both" if current in ("local", "both") else "otel"

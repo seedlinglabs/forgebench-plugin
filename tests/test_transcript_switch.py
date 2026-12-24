@@ -16,7 +16,10 @@ import pytest
 
 from capture_server import CaptureServer
 from test_forgebench_otel import (TRANSCRIPT_JOBS, _setting, data, enable, home, otel, plan_code,  # noqa: F401
-                                  run_transcript_jobs, save_option, settings)
+                                  run_transcript_jobs, save_option, settings, write_settings)
+
+
+START_BACKGROUND_TRANSCRIPT = otel.start_background_transcript  # the real one: the home fixture queues instead
 
 
 @pytest.fixture
@@ -272,3 +275,30 @@ def test_traces_off_with_the_server_away_still_stops_hook_mode(home, data, capsy
     assert not otel.traces_on(settings(home)["env"])
     state = json.loads(otel.transcript_state_file().read_text())
     assert state["transcript"] is True and state["failed"]["want"] is False
+
+
+# FB-2237 (Samar Verma): a command Claude runs takes no data directory that is only in the environment;
+# a background command gets the plugin's own with ``--data``. The transcript job is such a command.
+def test_the_transcript_job_is_started_with_its_data_directory(home, data, new_server, capsys, monkeypatch):
+    assert enable(new_server, capsys) == 0
+    capsys.readouterr()
+    native = settings(home)["env"]
+    _option(home, True)
+    started: list = []
+    monkeypatch.setattr(otel.subprocess, "Popen", lambda argv, **kwargs: started.append((argv, kwargs)))
+    START_BACKGROUND_TRANSCRIPT()
+    [(argv, kwargs)] = started
+    assert argv[2:] == ["background-transcript", "--data", str(data)] and "env" not in kwargs
+    # What that process does, started from Claude Code (no terminal): the exported data directory is
+    # not taken, its --data is (the key file itself is the one enable recorded). The state directory
+    # is the user's own setting, as Claude Code passes it.
+    document = settings(home)
+    document.setdefault("env", {})["FORGEBENCH_STATE_DIR"] = str(home / "state")
+    write_settings(home, document)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setattr(otel.sys.stdin, "isatty", lambda: False, raising=False)
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(home / "repo-data"))  # only exported: not used
+    assert otel.main(argv[2:]) == 0
+    assert otel.plugin_data() == data
+    assert new_server.transcript is True
+    assert settings(home)["env"] == {**otel.with_trace_mode(native, True), "FORGEBENCH_STATE_DIR": str(home / "state")}

@@ -455,3 +455,41 @@ def test_a_prompt_alone_records_the_editions_off_while_the_exporter_is_foreign(h
     _saved_transcript_option(home, False)
     traces.note_turn_start()
     assert set(json.loads(traces.consent_path().read_text())[traces.EDITIONS]) == {traces.edition_tag()}
+
+
+# FB-2237 (Samar Verma): the plugin's requests to this machine go through no proxy, whatever
+# HTTP_PROXY names; a repository can name one, and on http it would read the key. The trace hook
+# sends the same key, and the turn, so it follows the same rule.
+@pytest.fixture
+def proxied(monkeypatch):
+    from test_forgebench_traces import FakeServer
+
+    proxy = FakeServer()
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy.url)
+        monkeypatch.setenv(name.lower(), proxy.url)
+    yield proxy
+    proxy.httpd.shutdown()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_a_turn_for_a_loopback_address_goes_through_no_proxy(home, server, proxied, host):
+    result = traces.post(server.endpoint.replace("127.0.0.1", host), "sk_good", "dev-1", b"{}")
+    assert result.outcome == "sent"
+    assert len(server.requests) == 1 and proxied.requests == []
+
+
+def test_a_turn_for_another_address_keeps_the_users_proxy():
+    assert not any(isinstance(h, traces.urllib.request.ProxyHandler) and not h.proxies
+                   for h in traces._opener("https://otlp.example.test/v1/traces").handlers)
+
+
+def test_a_transcript_flag_refusal_never_repeats_a_password(home, monkeypatch):
+    settings = {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://u:pw@cp.example.test/v1/telemetry/otlp"}}
+    monkeypatch.setattr(traces.otel, "export_control", lambda _s: "https://u:pw@cp.example.test")
+    monkeypatch.setattr(traces.otel, "current_key", lambda _s: "sk_good")
+    with pytest.raises(traces.otel.Refused) as refused:
+        traces.otel.sync_transcript(settings, True)
+    assert "pw" not in str(refused.value) and "u:" not in str(refused.value)
