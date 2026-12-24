@@ -2031,7 +2031,6 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
         otel.rules.drop_project_env()  # FB-2191: before anything reads the environment
-        otel.drop_project_transcript_switch()  # ... and a repository cannot switch these traces on
         if not argv and os.environ.get("COPILOT_HOOK_DIR"):
             return 0  # Copilot's Claude hook adapter omits the declared arguments
         command = argv[0] if argv else "hook"

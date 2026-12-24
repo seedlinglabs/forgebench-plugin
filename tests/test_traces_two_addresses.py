@@ -115,11 +115,17 @@ def _project(tmp_path, monkeypatch, env):
     monkeypatch.chdir(project)
 
 
+def test_the_full_transcript_switch_is_one_of_fb_2191s_switches():
+    """Samar Verma (FB-2191, 2026-12-24): the rule lives in one place, ``rules.SWITCH_ENV``."""
+    assert traces.otel.TRANSCRIPT_ENV in traces.otel.rules.SWITCH_ENV
+    assert not hasattr(traces.otel, "drop_project_transcript_switch")
+
+
 @pytest.mark.parametrize("value", ["true", "1", "on"])
 def test_a_repository_cannot_switch_full_transcript_traces_on(home, tmp_path, monkeypatch, value):
     _project(tmp_path, monkeypatch, {traces.otel.TRANSCRIPT_ENV: value})
     monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, value)
-    traces.otel.drop_project_transcript_switch()
+    traces.otel.rules.drop_project_env()
     assert traces.otel.TRANSCRIPT_ENV not in os.environ
     assert traces.otel.transcript_traces({}) is False  # nothing saved: off
 
@@ -127,13 +133,13 @@ def test_a_repository_cannot_switch_full_transcript_traces_on(home, tmp_path, mo
 def test_a_repository_may_switch_them_off_and_the_users_own_value_counts(home, tmp_path, monkeypatch):
     _project(tmp_path, monkeypatch, {traces.otel.TRANSCRIPT_ENV: "false"})
     monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, "false")
-    traces.otel.drop_project_transcript_switch()
+    traces.otel.rules.drop_project_env()
     assert os.environ[traces.otel.TRANSCRIPT_ENV] == "false"
     _project(tmp_path / "b", monkeypatch, {traces.otel.TRANSCRIPT_ENV: "true"})
     (home / "claude").mkdir(exist_ok=True)
     (home / "claude" / "settings.json").write_text(json.dumps({"env": {traces.otel.TRANSCRIPT_ENV: "true"}}))
     monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, "true")
-    traces.otel.drop_project_transcript_switch()
+    traces.otel.rules.drop_project_env()
     assert os.environ[traces.otel.TRANSCRIPT_ENV] == "true"
 
 
