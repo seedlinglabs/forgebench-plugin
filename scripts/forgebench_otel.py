@@ -801,38 +801,52 @@ def sign_in(url: str, echo=print) -> str:
     return key
 
 
-def capture_policy(url: str, key: str, mode: str, device: str) -> tuple[int, dict]:
+def capture_policy(url: str, key: str, mode: str, device: str, transcript: bool = False) -> tuple[int, dict]:
     """Ask the server for ``mode`` on this device, as ``forgebench setup --capture`` does.
-    Returns (revision, envelope); refuses when workspace policy overrides it."""
+    Returns (revision, envelope); refuses when workspace policy overrides it.
+    ``transcript``: the plugin's Full-transcript traces opt-in, the person's consent for hook
+    turns (Samar Verma, FB-2166, 2026-12-24). Sent only when true: an older server forbids
+    unknown keys (422), so with it off the request is the same as before. Missing in the answer
+    counts as false."""
     base = f"{url}/v1/sessions/capture-policy"
     query = urllib.parse.urlencode({"source": SOURCE, "device_id": device})
     try:
         before = http(f"{base}?{query}", token=key)
         effective = before.get("effective") or {}
-        if effective.get("mode") == mode and isinstance(effective.get("revision"), int):
+        if (effective.get("mode") == mode and (effective.get("transcript") is True) == transcript
+                and isinstance(effective.get("revision"), int)):
             return effective["revision"], before
         changed = http(f"{base}?{query}", "PATCH", {
             "expected_revision": before.get("revision", 0), "scope": "me", "source": SOURCE,
-            "device_id": device, "mode": mode}, token=key)
+            "device_id": device, "mode": mode, **({"transcript": True} if transcript else {})}, token=key)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return 0, {}  # an older server without capture policy
+        if exc.code == 422 and transcript:
+            raise Refused("this server doesn't support transcript traces yet; nothing was changed") from None
         raise Refused(f"the capture policy was not changed (HTTP {exc.code})") from None
     except (OSError, ValueError) as exc:
         raise Refused(f"could not reach {rules.shown(url)}: {exc}") from None
-    if (changed.get("effective") or {}).get("mode") != mode:
-        ack(url, key, changed.get("revision") or 0, mode, device, "conflict")
+    applied = changed.get("effective") or {}
+    if applied.get("mode") != mode or (applied.get("transcript") is True) != transcript:
+        ack(url, key, changed.get("revision") or 0, mode, device, "conflict", transcript)
         raise Refused("your workspace's capture policy overrides this choice; nothing was changed locally")
     return changed["revision"], before
 
 
-def ack(url: str, key: str, revision: int, mode: str, device: str, status: str) -> None:
+def transcript_arg(on: bool) -> dict:
+    """``capture_policy``'s ``transcript`` argument, given only when true: with it off the call
+    is the four-argument one it always was."""
+    return {"transcript": True} if on else {}
+
+
+def ack(url: str, key: str, revision: int, mode: str, device: str, status: str, transcript: bool = False) -> None:
     if not revision:
         return
     try:
         http(f"{url}/v1/sessions/capture-policy/ack", "POST", {
-            "revision": revision, "source": SOURCE, "device_id": device, "mode": mode, "status": status},
-            token=key)
+            "revision": revision, "source": SOURCE, "device_id": device, "mode": mode, "status": status,
+            **({"transcript": True} if transcript else {})}, token=key)
     except (OSError, ValueError):
         pass  # the server re-asks on the next change; the local result stands
 
@@ -1194,15 +1208,17 @@ def cmd_enable(args) -> int:
     target = check_workspace(url, who)
     settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
     device = device_id()
-    previous = None
+    previous, previous_transcript = None, False
     try:
         before = http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
             {"source": SOURCE, "device_id": device}), token=key)
         previous = (before.get("effective") or {}).get("mode")
+        previous_transcript = (before.get("effective") or {}).get("transcript") is True
     except (OSError, ValueError):
         pass
     mode = "both" if previous in ("local", "both") else "otel"  # keep local sync where it already runs
-    revision, _ = capture_policy(url, key, mode, device)
+    hook = traces and transcript  # the trace hook sends only with traces on
+    revision, _ = capture_policy(url, key, mode, device, **transcript_arg(hook))
     try:
         with settings_lock():  # `switch off` saves under it: no lost update between check and write
             settings = fresh_settings(path)  # and once more after the capture-policy calls
@@ -1214,19 +1230,20 @@ def cmd_enable(args) -> int:
             record(new_settings["env"])
             trace_hook_switched(env_of(settings), new_settings["env"])
     except StayedOff:
-        ack(url, key, revision, mode, device, "error")
-        if revision and previous != mode:  # the off landed after the capture-policy change: undo it
+        ack(url, key, revision, mode, device, "error", hook)
+        if revision and (previous != mode or previous_transcript != hook):  # the off landed after the change: undo it
             back = previous or "off"
+            back_transcript = previous_transcript and back in ("otel", "both")
             try:
-                undo, _ = capture_policy(url, key, back, device)
-                ack(url, key, undo, back, device, "applied")
+                undo, _ = capture_policy(url, key, back, device, **transcript_arg(back_transcript))
+                ack(url, key, undo, back, device, "applied", back_transcript)
             except Refused:
                 pass
         raise
     except (OSError, Refused):
-        ack(url, key, revision, mode, device, "error")
+        ack(url, key, revision, mode, device, "error", hook)
         raise
-    ack(url, key, revision, mode, device, "applied")
+    ack(url, key, revision, mode, device, "applied", hook)
     plan_file().unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # only the status line reads it: never fail a finished enable
         write_json(status_file(), {"workspace": who.get("slug") or None, **({KEY_SOURCE: FROM_CLI} if from_cli else {})})

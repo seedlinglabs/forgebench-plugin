@@ -1580,7 +1580,18 @@ def test_plan_shows_the_full_transcript_fields_and_its_own_code(home, server, ca
     assert otel.main(["enable", "--url", server.url, "--confirm", code_native]) == 2
 
 
-def test_enable_with_transcript_on_writes_the_hook_env(home, server, capsys, monkeypatch):
+@pytest.fixture
+def transcript_server():
+    """A server that stores the capture policy's transcript flag (FB-2166): with the option on,
+    enable asks for it and refuses when the answer does not carry it."""
+    from capture_server import CaptureServer
+    fake = CaptureServer(True)
+    yield fake
+    fake.httpd.shutdown()
+
+
+def test_enable_with_transcript_on_writes_the_hook_env(home, transcript_server, capsys, monkeypatch):
+    server = transcript_server
     _transcript(monkeypatch, "true")
     assert enable(server, capsys) == 0
     assert "full-transcript traces" in capsys.readouterr().out
@@ -1690,9 +1701,10 @@ def _consent(home) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def test_switching_to_the_hook_starts_consent_now(home, data, server, capsys, monkeypatch):
+def test_switching_to_the_hook_starts_consent_now(home, data, transcript_server, capsys, monkeypatch):
     """Enable with Full-transcript traces, and the session-start switch from native traces, mark
     'from now on': turns that started earlier are never sent by the hook."""
+    server = transcript_server
     _transcript(monkeypatch, "true")
     before = time.time()
     assert enable(server, capsys) == 0
