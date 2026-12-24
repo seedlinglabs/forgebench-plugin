@@ -151,6 +151,8 @@ also ignore `FORGEBENCH_URL`, `FORGEBENCH_MCP_URL`, `FORGEBENCH_STATE_DIR`, `FOR
 `SSL_CERT_FILE` and `SSL_CERT_DIR` when they are only in the environment, wherever they run from: a
 repository's values stay in Claude's shell after `cd`. They count from your user or managed
 settings; an address also from `--url`, your saved plugin option or your last `forgebench login`.
+`CLAUDE_PLUGIN_DATA` and `FORGEBENCH_PLUGIN_DATA` count there only inside Claude Code's own
+`plugins/data` folder; a command's `--data` wins over both.
 `FORGEBENCH_API_KEY` is ignored there when `forgebench login` saved a key on this machine. A hook's
 form follows the same rule once a sign-in has saved an address. **If you use a private CA and only
 export `FORGEBENCH_CA_BUNDLE`, add it to the `env` of `~/.claude/settings.json`.**

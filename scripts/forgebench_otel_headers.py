@@ -236,7 +236,9 @@ def drop_project_env(*, command: bool = False) -> None:
 
     Where ``CLAUDECODE`` is set and nobody typed, a *command* also ignores an address, state
     directory or certificate variable that is only in the environment, and a key over one this
-    machine saved. A hook's form does the same once sign-in has saved an address."""
+    machine saved. A hook's form does the same once sign-in has saved an address. A data directory
+    counts there only from Claude Code's own folder or the command's ``--data``: Claude Code exports
+    it to hooks and to no command."""
     LOST.clear()
     UNUSED.clear()
     EXPORTED.clear()
@@ -269,7 +271,8 @@ def drop_project_env(*, command: bool = False) -> None:
         named = unknown or _named(name) in project
         exported = strict and not named and (
             (name in CLAUDE_STRICT or (command and name in OPTIONS)) and not _as_without(name, value)
-            or name == "FORGEBENCH_API_KEY" and _other_than_saved(value))
+            or name == "FORGEBENCH_API_KEY" and _other_than_saved(value)
+            or command and name in DATA_DIR_ENV and value)
         if not (named or exported):
             continue
         if name in SWITCH_ENV and value.strip().strip("'\"").lower() not in ON:

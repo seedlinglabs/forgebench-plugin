@@ -90,7 +90,7 @@ HELPER_SOURCE = Path(__file__).resolve().parent / "forgebench_otel_headers.py"
 HELPER_CONFIG = "otel-helper.json"
 KEY_FILE = "otel-key"
 STATUS_FILE = "otel-status.json"  # what the session-start status line names; no secrets
-DATA_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # hooks; the command passes --data
+DATA_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # hooks; commands pass --data
 CONFIGURED = "Configured: Claude Code exports"
 PLAN_TTL = 15 * 60
 LOGIN_TIMEOUT = 300
@@ -1206,9 +1206,9 @@ def start_background_sign_in(wait: float = 5.0) -> str:
         signin_result_file().unlink(missing_ok=True)
         nonce = secrets.token_hex(8)  # lets `off` tell this process from a reused pid
         with open(log, "w") as out:
-            proc = subprocess.Popen([sys.executable, str(script), "background-enable", "--nonce", nonce],
+            proc = subprocess.Popen([sys.executable, str(script), "background-enable", "--nonce", nonce, *data_args()],
                                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    start_new_session=True, close_fds=True, env=child_env())
+                                    start_new_session=True, close_fds=True)
         write_json(signin_state_file(), {"pid": proc.pid, "at": time.time(), "nonce": nonce})
     link, text, gone = None, "", False
     deadline = time.monotonic() + wait
@@ -1235,19 +1235,17 @@ def start_background_sign_in(wait: float = 5.0) -> str:
     return sign_in_card(link, opened)
 
 
-def child_env() -> dict:
-    env = dict(os.environ)
-    if plugin_data():
-        env["FORGEBENCH_PLUGIN_DATA"] = str(plugin_data())
-    return env
+def data_args() -> list[str]:
+    """The data directory for a background command, which takes none from its environment."""
+    return ["--data", str(plugin_data())] if plugin_data() else []
 
 
 def start_background_repoint(why: str) -> str:
     """Move the exporter outside the hook, so the session start never waits on the network. The
     helper withholds the key meanwhile; ``announce`` says how it went."""
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "background-repoint"], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
-                     env=child_env())
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "background-repoint", *data_args()],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
     return (f"forgebench · warning: telemetry is held, nothing is sent: {why}. Moving it in the background; "
             "restart Claude Code to apply.")
 
@@ -1565,8 +1563,6 @@ def cmd_switch(args) -> int:
 
     The command passes its arguments as one quoted word (no shell parsing of what the user
     typed); it is split here. No argument means status."""
-    if getattr(args, "data", None) and not args.data.startswith("${"):
-        os.environ["FORGEBENCH_PLUGIN_DATA"] = args.data
     words = " ".join(args.words).split()
     args.action, args.address = (words[0].lower() if words else "status"), (words[1] if len(words) > 1 else None)
     if args.action not in ("on", "off", "status", "finish"):
@@ -1649,8 +1645,10 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("state", choices=("on", "off"))
     t.add_argument("--confirm", default=None)
     sub.add_parser("setting")
-    sub.add_parser("background-enable").add_argument("--nonce", default=None)
-    sub.add_parser("background-repoint")
+    be = sub.add_parser("background-enable")
+    be.add_argument("--nonce", default=None)
+    be.add_argument("--data", default=None)
+    sub.add_parser("background-repoint").add_argument("--data", default=None)
     ws = sub.add_parser("wait-sign-in")
     ws.add_argument("--start-wait", type=float, default=8.0)
     sub.add_parser("announce")
@@ -1661,6 +1659,8 @@ def main(argv: list[str] | None = None) -> int:
     f = sub.add_parser("finish-sign-in")
     f.add_argument("callback")
     args = parser.parse_args(argv)
+    if getattr(args, "data", None) and not args.data.startswith("${"):
+        os.environ[DATA_ENV[0]] = args.data  # the one read first: it wins over any variable
     try:
         return {"status": cmd_status, "plan": cmd_plan, "enable": cmd_enable,
                 "traces": cmd_traces, "disable": cmd_disable,

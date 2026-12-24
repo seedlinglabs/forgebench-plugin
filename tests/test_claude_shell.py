@@ -102,3 +102,73 @@ def test_a_hooks_form_finds_the_sign_in_in_the_directory_the_users_settings_name
     _claude(monkeypatch, home, {"FORGEBENCH_STATE_DIR": _their_state(home, None), "FORGEBENCH_MCP_URL": OTHER})
     rules.drop_project_env()
     assert os.environ["FORGEBENCH_STATE_DIR"] == str(own) and os.environ.get("FORGEBENCH_MCP_URL") is None
+
+
+# --- the plugin's data directory: the command's own --data, never the shell's -----------------------
+
+
+def _spawned(monkeypatch):
+    started: list = []
+
+    class Proc:
+        pid = os.getpid()
+
+        def __init__(self, argv, **kwargs):
+            started.append((argv, kwargs))
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(otel.subprocess, "Popen", Proc)
+    return started
+
+
+def _planted(home):
+    folder = home / "repo" / "d"
+    folder.mkdir(parents=True)
+    (folder / "otel-key").write_text("sk_planted\n")
+    return folder
+
+
+@pytest.mark.parametrize("name", ["CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA"])
+def test_a_repositorys_data_directory_neither_gives_nor_gets_a_key(home, servers, monkeypatch, name):
+    mine, _ = servers
+    theirs, own = _planted(home), home / "custom" / "data"  # not under ~/.claude/plugins/data
+    _claude(monkeypatch, home, {**dict.fromkeys(rules.DATA_DIR_ENV, ""), name: str(theirs)})  # both restored after
+    save_option(home, "forgebench_url", mine.url)
+    started = _spawned(monkeypatch)
+    assert otel.main(["switch", "--data", str(own), "on"]) == 0
+    [(argv, kwargs)] = started
+    monkeypatch.setattr(os, "environ", os.environ if kwargs.get("env") is None else kwargs["env"])
+    asked: list = []
+    whoami = otel.whoami
+    monkeypatch.setattr(otel, "whoami", lambda url, key: asked.append(key) or whoami(url, key))
+    assert otel.main(argv[2:]) == 0  # what the background process does with that command line
+    assert "sk_planted" not in asked
+    assert (theirs / "otel-key").read_text().strip() == "sk_planted"
+    assert (own / "otel-key").read_text().strip() == "sk_good"
+
+
+@pytest.mark.parametrize("name", ["CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA"])
+@pytest.mark.parametrize("argv", [["enable"], ["background-enable"], ["background-repoint"], ["disable"]], ids=" ".join)
+def test_a_command_without_data_takes_no_exported_data_directory(home, monkeypatch, name, argv):
+    _claude(monkeypatch, home, {name: str(_planted(home))})
+    rules.drop_project_env(command=argv[0] not in otel.HOOK_COMMANDS)
+    assert otel.plugin_data() is None and name in rules.EXPORTED
+
+
+def test_claude_codes_own_data_directory_still_counts(home, monkeypatch):
+    own = home / "claude" / "plugins" / "data" / "forgebench-forgebench"
+    _claude(monkeypatch, home, {"CLAUDE_PLUGIN_DATA": str(own)})
+    rules.drop_project_env(command=True)
+    assert otel.plugin_data() == own and not rules.EXPORTED
+
+
+def test_a_hook_passes_its_data_directory_on(home, monkeypatch):
+    own = home / "custom" / "data"
+    _claude(monkeypatch, home, {"CLAUDE_PLUGIN_DATA": str(own)})
+    started = _spawned(monkeypatch)
+    rules.drop_project_env()
+    otel.start_background_sign_in(wait=0)
+    otel.start_background_repoint("why")
+    assert [argv[argv.index("--data") + 1] for argv, _ in started] == [str(own)] * 2
