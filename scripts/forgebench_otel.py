@@ -318,9 +318,9 @@ def cli_key(key: str) -> bool:
     """The forgebench CLI's own key (its credentials.json, or FORGEBENCH_API_KEY), the one
     `forgebench setup --capture otel` writes as a static header. The plugin signs in under its own
     device label, so a static header with any other key was written by an older plugin (0.3.1,
-    before the headers helper). Where an exported key was ignored, it can't be told whose key this
-    is, so it counts as the CLI's and is left alone."""
-    if CLI_ENV_KEY in rules.EXPORTED | rules.UNUSED or key == os.environ.get(CLI_ENV_KEY, "").strip():
+    before the headers helper). An exported key that was ignored still counts here. Where a
+    project's settings replaced it, it can't be told whose key this is: it is left alone."""
+    if CLI_ENV_KEY in rules.UNUSED or key in rules.IGNORED_KEYS or key == os.environ.get(CLI_ENV_KEY, "").strip():
         return True
     try:
         return key in read_json(state_dir() / "credentials.json").values()

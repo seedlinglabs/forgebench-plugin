@@ -122,6 +122,7 @@ CLAUDE_STRICT = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", STATE_ENV, *CERTIFICATE
 # Claude Code exports these to hooks from the user's saved options, and to no command Claude runs.
 OPTIONS = ("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH")
 EXPORTED: set[str] = set()  # dropped by the last ``drop_project_env`` only for being in the environment
+IGNORED_KEYS: set[str] = set()  # the API key among them: only to recognise the CLI's exporter, never to send or show
 SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
 DATA_DIR_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # where the reporting key is written
 CASELESS = os.name == "nt"  # Windows matches variable names whatever their case
@@ -243,6 +244,7 @@ def drop_project_env(*, command: bool = False) -> None:
     LOST.clear()
     UNUSED.clear()
     EXPORTED.clear()
+    IGNORED_KEYS.clear()
     user = user_settings_path()
     own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
     trusted: set = set()
@@ -290,6 +292,8 @@ def drop_project_env(*, command: bool = False) -> None:
             continue  # nothing changes
         elif exported:
             EXPORTED.add(name)
+            if name == "FORGEBENCH_API_KEY":
+                IGNORED_KEYS.add(value.strip())
             if name == STATE_ENV or name in ADDRESS_ENV or name == "FORGEBENCH_URL":
                 LOST.add(name)
         else:

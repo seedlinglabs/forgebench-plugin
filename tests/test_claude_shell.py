@@ -431,3 +431,17 @@ def test_switch_on_sets_up_at_the_server_it_checked(home, servers, monkeypatch, 
     assert _background(monkeypatch, started[0][0], []) == 0
     assert settings(home)["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"].startswith(mine.url) and evil.calls == []
     assert "forgebench_url" not in json.dumps(settings(home))  # used once, not saved as the option
+
+
+def test_the_session_start_still_removes_an_older_plugins_exporter(home, servers, monkeypatch, capsys):
+    """Its key is neither the exported one nor the saved one, so it is not the CLI's."""
+    mine, _ = servers
+    exporter = {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_EXPORTER_OTLP_ENDPOINT": mine.url + "/v1/telemetry/otlp",
+                "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer sk_legacy"}
+    write_settings(home, {"env": exporter})
+    _claude(monkeypatch, home, {"FORGEBENCH_API_KEY": "sk_exported"})
+    _saved_sign_in(mine.url)
+    otel.record(exporter)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", "false")
+    assert otel.main(["setting"]) == 0
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in settings(home).get("env", {})
