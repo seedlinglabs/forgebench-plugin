@@ -476,7 +476,9 @@ def test_hook_with_telemetry_or_transcript_off_starts_nothing(home, server, tmp_
     assert server.requests == [] and not (home / "state" / "claude-traces").exists()
 
 
-def test_copilot_without_arguments_is_quiet(monkeypatch):
+def test_copilot_without_arguments_is_quiet(home, monkeypatch):
+    """``home``: main drops project variables first, which reads the managed settings folder (the
+    test's own, never the machine's)."""
     monkeypatch.setenv("COPILOT_HOOK_DIR", "/x")
     assert traces.main([]) == 0
 
