@@ -287,7 +287,7 @@ def test_session_start_leaves_moving_the_exporter_to_the_background(home, data, 
     calls = len(control.calls)
     message = _said(monkeypatch, capsys, "true")
     assert "telemetry is held" in message and "background" in message, message
-    assert len(control.calls) == calls and started[0][-1] == "background-repoint"
+    assert len(control.calls) == calls and started[0][2:] == ["background-repoint", "--data", str(data)]
 
 
 @pytest.mark.parametrize("case", ["unconfirmed", "lost state directory"])
