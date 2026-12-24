@@ -1446,6 +1446,12 @@ def sync_held() -> str | None:
     return f"forgebench · warning: coding sessions are not uploaded: {why}" if why else None
 
 
+def moved_by_a_drop() -> str | None:
+    """Why a session start signs in nowhere: the address the environment named was dropped, and
+    what is left is another server's. Somebody who runs `switch on` is told, and gets the last sign-in's."""
+    return rules.address_lost(configured_url() or launcher.PRODUCTION_URL, uploads=True)
+
+
 def uploads_refusal(url: str) -> str | None:
     """What ``launcher.route``, or the CLI it starts, would hold ``url``'s uploads for."""
     paths = managed_paths()
@@ -1464,12 +1470,14 @@ def uploads_refusal(url: str) -> str | None:
     return None
 
 
-def warnings() -> list[str | None]:
-    """What the session start and ``status`` add: held uploads, variables not used, the CA bundle."""
+def warnings(hook: bool = False) -> list[str | None]:
+    """What the session start and ``status`` add: held uploads, variables not used, the CA bundle.
+    A *hook* names here what a command says on stderr, which nobody sees of a hook."""
     on = (launcher.sync_enabled(launcher.option("sync") or "false")
           or (launcher.option("telemetry") or "false").strip().lower() in launcher.SYNC_ON)
     held = sync_held()
-    notes = (rules.unused_note(held is not None) if on else None, forgebench_tls.bundle_problem())
+    notes = (rules.unused_note(held is not None) if on else None,
+             rules.exported_note(held or "") if on and hook else None, forgebench_tls.bundle_problem())
     return [held, *(f"forgebench · warning: {note}" for note in notes if note)]
 
 
@@ -1517,7 +1525,8 @@ def cmd_setting(args) -> int:
         elif on and lost and status != "other":
             message = f"forgebench · warning: telemetry is held, nothing is sent: {lost}"
         elif on and (status == "absent" or (mine and not current_key(settings))):
-            message = start_background_sign_in()
+            why = moved_by_a_drop()
+            message = f"forgebench · warning: telemetry is not set up: {why}" if why else start_background_sign_in()
         elif on and (mine or (legacy and owned(env))) and (moved := exporter_moved(settings)):
             target, why = moved
             if not mine:  # a static header keeps sending until it is removed
@@ -1540,7 +1549,7 @@ def cmd_setting(args) -> int:
             raise
         return 0
     try:
-        message = "\n".join(filter(None, (message, *warnings()))) or None
+        message = "\n".join(filter(None, (message, *warnings(hook=True)))) or None
     except Exception:  # noqa: BLE001 - a hook must never break the session
         if os.environ.get("FORGEBENCH_DEBUG"):
             raise
@@ -1632,8 +1641,9 @@ def main(argv: list[str] | None = None) -> int:
     if not argv and os.environ.get("COPILOT_HOOK_DIR"):
         return 0
     # Before anything reads the environment. The hooks' own forms are not commands somebody runs.
-    rules.drop_project_env(command=bool(argv) and argv[0] not in HOOK_COMMANDS)
-    if note := rules.exported_note():
+    command = bool(argv) and argv[0] not in HOOK_COMMANDS
+    rules.drop_project_env(command=command)
+    if command and (note := rules.exported_note()):
         print(f"forgebench: {note}", file=sys.stderr)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # each line reaches Claude Code as it is printed

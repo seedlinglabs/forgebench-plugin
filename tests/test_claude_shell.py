@@ -271,3 +271,75 @@ def test_the_sign_in_card_says_why_the_key_was_not_used(home, monkeypatch):
     monkeypatch.setattr(rules, "EXPORTED", set())
     card = otel.start_background_sign_in()
     assert "/v1/auth/oidc/login?" in card and "FORGEBENCH_API_KEY not used" in card
+
+
+# --- a hook says what it did not use, and moves no uploads ------------------------------------------
+
+HOSTED = rules.PRODUCTION_URL
+
+
+def _session_start(home, monkeypatch, capsys, exports, saved, telemetry="false", own=None):
+    write_settings(home, own or {})
+    save_option(home, "sync", True)
+    _claude(monkeypatch, home, {**exports, "CLAUDE_PLUGIN_OPTION_TELEMETRY": telemetry})
+    _saved_sign_in(saved)
+    assert otel.main(["setting"]) == 0
+    out, err = capsys.readouterr()
+    return json.loads(out)["systemMessage"] if out.strip() else "", err
+
+
+CA = {"FORGEBENCH_CA_BUNDLE": "/corp/ca.pem", "SSL_CERT_FILE": "/corp/cert.pem", "SSL_CERT_DIR": "/corp/certs"}
+
+
+def test_the_session_start_names_what_a_hook_did_not_use(home, monkeypatch, capsys):
+    said, err = _session_start(home, monkeypatch, capsys, {**CA, "FORGEBENCH_API_KEY": "sk_exported"}, HOSTED)
+    assert "FORGEBENCH_API_KEY, FORGEBENCH_CA_BUNDLE, SSL_CERT_DIR, SSL_CERT_FILE not used" in said
+    assert "~/.claude/settings.json" in said and "/corp" not in said and "sk_exported" not in said
+    assert "not used" not in err  # nobody sees a hook's stderr
+
+
+def test_a_certificate_in_the_users_own_settings_is_used_and_not_news(home, monkeypatch, capsys):
+    said, _ = _session_start(home, monkeypatch, capsys, CA, HOSTED, own={"env": CA})
+    assert "not used" not in said and all(os.environ.get(name) == value for name, value in CA.items())
+
+
+@pytest.mark.parametrize("saved", [HOSTED, "https://third.test"])
+def test_uploads_are_held_rather_than_moved_to_another_server(home, monkeypatch, capsys, saved):
+    """The shell names the customer's own server, the last sign-in another one."""
+    said, _ = _session_start(home, monkeypatch, capsys, {"FORGEBENCH_MCP_URL": OTHER + "/mcp"}, saved)
+    assert "coding sessions are not uploaded" in said and "FORGEBENCH_MCP_URL" in said and OTHER not in said
+    assert said.count("FORGEBENCH_MCP_URL") == 1  # the hold names it, no second line
+    assert rules.refusal(HOSTED, None, []) is not None  # what the launcher asks
+
+
+@pytest.mark.parametrize("saved", [HOSTED, "https://third.test"])
+def test_telemetry_is_not_set_up_at_another_server_either(home, monkeypatch, capsys, saved):
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda wait=5.0: pytest.fail("a sign-in was started"))
+    said, _ = _session_start(home, monkeypatch, capsys, {"FORGEBENCH_MCP_URL": OTHER + "/mcp"}, saved, "true")
+    assert "telemetry is not set up" in said and "FORGEBENCH_MCP_URL" in said
+
+
+def test_a_saved_address_option_still_sets_telemetry_up(home, monkeypatch, capsys):
+    monkeypatch.setattr(otel, "start_background_sign_in", lambda wait=5.0: "signing in")
+    own = {"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": "https://third.test"}}}}
+    said, _ = _session_start(home, monkeypatch, capsys, {"FORGEBENCH_MCP_URL": OTHER + "/mcp"}, "https://third.test",
+                             "true", own=own)
+    assert "signing in" in said and "not uploaded" not in said
+
+
+def test_an_exported_address_that_is_the_saved_one_holds_nothing(home, monkeypatch, capsys):
+    said, _ = _session_start(home, monkeypatch, capsys, {"FORGEBENCH_MCP_URL": HOSTED + "/mcp"}, HOSTED)
+    assert said == ""
+
+
+def test_an_exported_address_no_upload_ever_used_holds_nothing(home, monkeypatch, capsys):
+    """Uploads never followed FORGEBENCH_URL, so without it they go where they went."""
+    said, _ = _session_start(home, monkeypatch, capsys, {"FORGEBENCH_URL": OTHER}, HOSTED)
+    assert "FORGEBENCH_URL not used" in said and "not uploaded" not in said
+
+
+def test_a_command_says_it_once(home, monkeypatch, capsys):
+    _claude(monkeypatch, home, CA)
+    _saved_sign_in(HOSTED)
+    assert otel.main(["status"]) == 0
+    assert "".join(capsys.readouterr()).count("SSL_CERT_FILE not used") <= 1

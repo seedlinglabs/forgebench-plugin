@@ -360,7 +360,7 @@ def _lost(name: str) -> str:
                 "here places there); sign in with `forgebench login`, remove it from that file, or set "
                 "FORGEBENCH_MCP_URL in your own ~/.claude/settings.json")
     if name in EXPORTED:
-        return (f"{name} is set only in the environment, which a repository can set too, so a command Claude runs "
+        return (f"{name} is set only in the environment, which a repository can set too, so what Claude runs "
                 "does not take it; set it in your own ~/.claude/settings.json, or sign in with `forgebench login`")
     return (f"a project's .claude settings file names {name}, or can't be read, so the value was not used "
             "and nothing says which to use instead; remove it there, or set it in your own ~/.claude/settings.json")
@@ -371,11 +371,13 @@ def state_lost() -> str | None:
     return _lost(STATE_ENV) if STATE_ENV in LOST else None
 
 
-def exported_note() -> str | None:
-    """One line naming what was ignored for being only in the environment; never a value."""
-    if not EXPORTED:
+def exported_note(held: str = "") -> str | None:
+    """One line naming what was ignored for being only in the environment; never a value. What the
+    *held* message names already is left out."""
+    names = [name for name in sorted(EXPORTED) if name not in held]
+    if not names:
         return None
-    return (f"{', '.join(sorted(EXPORTED))} not used: set only in the environment, which a repository can set too; "
+    return (f"{', '.join(names)} not used: set only in the environment, which a repository can set too; "
             "set it in your own ~/.claude/settings.json")
 
 
@@ -389,15 +391,17 @@ def unused_note(held: bool = False) -> str | None:
             "read; remove it there, or set it in your own ~/.claude/settings.json")
 
 
-def address_lost(url: str) -> str | None:
+def address_lost(url: str, uploads: bool = False) -> str | None:
     """Why ``url`` must not be used: it is production only because an address was dropped. The
     administrator's pin of the control plane settles that. A saved ``forgebench_url`` option stands
     in only for a dropped ``forgebench_url`` variable: ``FORGEBENCH_MCP_URL`` overrides a saved
-    production URL, so a self-hosted one that was dropped is not replaced by it."""
+    production URL, so a self-hosted one that was dropped is not replaced by it. The last sign-in
+    settles it for what somebody runs, not for *uploads* that went to the dropped address."""
     taken = [name for name in (*ADDRESS_ENV, "FORGEBENCH_URL", HOSTED_OVER) if name in LOST]
     if not (taken and same(url, PRODUCTION_URL)):
         return None
-    if EXPORTED.issuperset(taken) and same(url, saved_address()):
+    moved = uploads and any(name in ADDRESS_ENV for name in taken)
+    if not moved and EXPORTED.issuperset(taken) and same(url, saved_address()):
         return None  # sign-in saved the hosted ForgeBench
     paths = managed_paths()
     if pin(paths)[0]:
@@ -637,7 +641,7 @@ def refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
     """Why nothing may be sent for ``control``, whatever the CLI would decide: an address a
     repository took, a settings file or the saved profile that can't be read, or an address from the
     environment nothing confirms."""
-    if why := address_lost(control):
+    if why := address_lost(control, uploads=True):
         return why
     if broken := unreadable(paths):
         return _unreadable_reason(broken)

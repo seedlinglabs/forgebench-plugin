@@ -157,7 +157,9 @@ settings; an address also from `--url`, your saved plugin option or your last `f
 browser sign-in, as for a user with no key. **To set telemetry up without a browser, put the key in the
 `env` of `~/.claude/settings.json`** (or managed settings), or run `forgebench login`. A hook's
 form follows the same rules once a sign-in has saved an address, and ignores a key only over one that
-`forgebench login` saved. **If you use a private CA and only
+`forgebench login` saved. The session start names what a hook did
+not use, without its value, and nothing is uploaded or set up at the server you last signed in to in place of
+an exported `FORGEBENCH_MCP_URL` that was dropped. **If you use a private CA and only
 export `FORGEBENCH_CA_BUNDLE`, add it to the `env` of `~/.claude/settings.json`.**
 
 The launcher validates the URL: a trailing slash is removed, and it must be
