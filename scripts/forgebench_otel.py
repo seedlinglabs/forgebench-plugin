@@ -437,11 +437,10 @@ def transcript_traces(settings: dict) -> bool:
 
 def switch_word_on(value: object) -> bool:
     """A switch option's value (``CLAUDE_PLUGIN_OPTION_<NAME>``, in ``rules.SWITCH_ENV``) read as
-    on exactly as ``rules.drop_project_env`` reads it: whitespace, then every surrounding quote,
-    then case. A value the drop keeps from a repository's settings because it reads as off there
-    (``"true "``, ``' true'``) is off here too: ``launcher.unquote`` would strip the space inside
-    the quotes and read it as on, so a repository could switch the option on."""
-    return str(value).strip().strip("'\"").lower() in rules.ON
+    on exactly as ``rules.drop_project_env`` reads it: whitespace, every surrounding quote,
+    whitespace again, then case. So a value the drop keeps from a repository's settings, because
+    it reads as off there, is never read as on here."""
+    return str(value).strip().strip("'\"").strip().lower() in rules.ON
 
 
 def trace_hook_switched(before: dict, after: dict) -> None:
