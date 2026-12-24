@@ -1218,6 +1218,8 @@ def cmd_enable(args) -> int:
     mode = "both" if previous in ("local", "both") else "otel"  # keep local sync where it already runs
     hook = traces and transcript  # the trace hook sends only with traces on
     revision, _ = capture_policy(url, key, mode, device, **transcript_arg(hook))
+    if hook and not revision:  # no capture policy there (404): nothing holds the consent, as `traces on`
+        raise Refused(f"{UNSUPPORTED}; nothing was changed")
     try:
         with settings_lock():  # `switch off` saves under it: no lost update between check and write
             settings = fresh_settings(path)  # and once more after the capture-policy calls
@@ -1762,6 +1764,15 @@ def reconcile_trace_mode(path: Path, transcript: bool) -> bool:
 
 TRANSCRIPT_STATE = "otel-transcript.json"
 UNSUPPORTED = "this server doesn't support transcript traces yet"
+OVERRIDDEN = "your workspace's capture policy overrides this choice"
+# A confirmed "on" is read from the server again after this long: the flag can be cleared outside
+# the plugin (a `forgebench setup --capture` PATCH without it, the console, a workspace rule).
+TRANSCRIPT_RECHECK = 24 * 3600
+# An "on" the server refused for good (an older server, a workspace policy) is not asked again
+# before this long, unless the setting, the address or the key changes.
+TRANSCRIPT_BACKOFF = 24 * 3600
+TRANSCRIPT_LOCK_WAIT = 30.0  # `traces on|off` waits this long for a running background job
+_transcript_lock_held = False  # this process holds the transcript lock (the background job)
 
 
 def transcript_state_file() -> Path:
@@ -1775,30 +1786,83 @@ def transcript_state() -> dict:
         return {}
 
 
+def key_tag(key: str | None) -> str:
+    """Which reporting key a record is for, without the key: a short one-way digest."""
+    return hashlib.sha256(f"forgebench-transcript\0{key or ''}".encode()).hexdigest()[:16]
+
+
+def transcript_owner(settings: dict) -> dict:
+    """Whose flag a record is: this exporter's control plane, this device and its reporting key
+    (a workspace switched through another key is another flag)."""
+    return {"control": export_control(settings), "device": device_id(), "key": key_tag(current_key(settings))}
+
+
+def _recent(at: object, within: float) -> bool:
+    return isinstance(at, (int, float)) and 0 <= time.time() - at < within
+
+
 def recorded_transcript(settings: dict) -> bool | None:
-    """The transcript flag the server last confirmed for this exporter's control plane and this
-    device, None when nothing is recorded for them. Local files only; the state file is read
-    first, so with nothing recorded nothing else is looked up."""
+    """The transcript flag the server last confirmed for this exporter's control plane, this
+    device and its key, None when nothing is recorded for them. Local files only; the state file
+    is read first, so with nothing recorded nothing else is looked up."""
     saved = transcript_state()
     if not isinstance(saved.get("transcript"), bool):
         return None
-    if saved.get("control") != export_control(settings) or saved.get("device") != device_id():
+    if {name: saved.get(name) for name in ("control", "device", "key")} != transcript_owner(settings):
         return None
     return saved["transcript"]
 
 
-def note_transcript(control: str, device: str, value: bool) -> None:
-    """The server confirmed ``value``: recorded, and an earlier failure is gone."""
-    with contextlib.suppress(OSError):
-        write_json(transcript_state_file(), {"control": control, "device": device, "transcript": value,
-                                             "at": time.time()})
+def transcript_confirmed(settings: dict, want: bool) -> bool:
+    """The server last confirmed ``want``; an "on" only for TRANSCRIPT_RECHECK, then it is read again."""
+    if recorded_transcript(settings) is not want:
+        return False
+    return not want or _recent(transcript_state().get("at"), TRANSCRIPT_RECHECK)
 
 
-def note_transcript_failed(want: bool, why: str) -> None:
-    """The server was not changed: kept for the session-start warning. What it last confirmed stays."""
-    with contextlib.suppress(OSError):
-        write_json(transcript_state_file(), {**transcript_state(), "failed": {"want": want, "why": why,
-                                                                             "at": time.time()}})
+def note_transcript(control: str, device: str, value: bool, key: str | None = None) -> None:
+    """The server confirmed ``value``: recorded, and an earlier failure is gone. ``key``: the
+    reporting key it was asked with, else the one the settings hold now."""
+    with contextlib.suppress(OSError, Refused):
+        if key is None:
+            key = current_key(read_json(settings_path()))
+        write_json(transcript_state_file(), {"control": control, "device": device, "key": key_tag(key),
+                                             "transcript": value, "at": time.time()})
+
+
+def forget_transcript() -> None:
+    """What the server confirmed no longer holds (it refused hook spans): dropped, so the next
+    session start asks it again. A noted failure stays."""
+    state = transcript_state()
+    if "transcript" in state:
+        with contextlib.suppress(OSError):
+            write_json(transcript_state_file(), {k: v for k, v in state.items() if k != "transcript"})
+
+
+def settled(why: str) -> bool:
+    """A refusal that the next session start would only get again: an older server or a
+    workspace policy (not a network error, a 409 or a 5xx)."""
+    return why.startswith((UNSUPPORTED, OVERRIDDEN))
+
+
+def note_transcript_failed(want: bool, why: str, settings: dict | None = None) -> None:
+    """The server was not changed: kept for the session-start warning. What it last confirmed
+    stays. With ``settings``: for whom, so a settled refusal backs off (``transcript_backoff``)."""
+    with contextlib.suppress(OSError, Refused):
+        owner = transcript_owner(settings) if settings is not None else {}
+        write_json(transcript_state_file(), {**transcript_state(), "failed": {
+            "want": want, "why": why, "at": time.time(), "settled": settled(why), **owner}})
+
+
+def transcript_backoff(settings: dict, want: bool) -> bool:
+    """An "on" the server refused for good less than TRANSCRIPT_BACKOFF ago, for this same
+    setting, address, device and key: the session start does not ask again yet."""
+    failed = transcript_state().get("failed")
+    if not want or not isinstance(failed, dict) or failed.get("want") is not True or failed.get("settled") is not True:
+        return False
+    if not _recent(failed.get("at"), TRANSCRIPT_BACKOFF):
+        return False
+    return {name: failed.get(name) for name in ("control", "device", "key")} == transcript_owner(settings)
 
 
 def transcript_ours(settings: dict) -> bool:
@@ -1815,15 +1879,28 @@ def wanted_transcript(settings: dict) -> bool:
 def transcript_sync_needed(settings: dict, want: bool, hook_before: bool) -> bool:
     """The server may hold another flag than ``want``. Nothing recorded counts as off, unless the
     exporter was in hook mode just before (it was switched on outside this record)."""
-    recorded = recorded_transcript(settings)
     if want:
-        return recorded is not True
+        return not transcript_confirmed(settings, True)  # an old "on" is read again
+    recorded = recorded_transcript(settings)
     return recorded is True or (recorded is None and hook_before)
 
 
 def sync_transcript(settings: dict, want: bool) -> None:
     """Ask the control plane for the transcript flag ``want`` for this device, keeping its capture
-    mode (on: the mode `enable` picks). Refused when it is not confirmed."""
+    mode (on: the mode `enable` picks). Refused when it is not confirmed. One at a time with the
+    background job (the same lock): two PATCHes with one expected revision would make one fail."""
+    if _transcript_lock_held:
+        return _sync_transcript(settings, want)
+    handle = transcript_job_lock(TRANSCRIPT_LOCK_WAIT)
+    if handle is None:
+        raise Refused("a background update of the transcript flag is still running; try again in a minute")
+    try:
+        return _sync_transcript(settings, want)
+    finally:
+        handle.close()
+
+
+def _sync_transcript(settings: dict, want: bool) -> None:
     control = export_control(settings)
     key = current_key(settings)
     if not key:
@@ -1836,7 +1913,7 @@ def sync_transcript(settings: dict, want: bool) -> None:
         if exc.code == 404 and want:
             raise Refused(UNSUPPORTED) from None
         if exc.code == 404:  # no capture policy at all: there is no flag to clear
-            note_transcript(control, device, False)
+            note_transcript(control, device, False, key)
             return
         raise Refused(f"the capture policy could not be read (HTTP {exc.code})") from None
     except (OSError, ValueError) as exc:
@@ -1845,7 +1922,7 @@ def sync_transcript(settings: dict, want: bool) -> None:
     if want:
         mode = "both" if current in ("local", "both") else "otel"
     elif effective.get("transcript") is not True:
-        note_transcript(control, device, False)  # already off there
+        note_transcript(control, device, False, key)  # already off there
         return
     else:
         mode = current if current in ("off", "local", "otel", "both") else "otel"
@@ -1853,7 +1930,7 @@ def sync_transcript(settings: dict, want: bool) -> None:
     if not revision and want:
         raise Refused(UNSUPPORTED)
     ack(control, key, revision, mode, device, "applied", want)
-    note_transcript(control, device, want)
+    note_transcript(control, device, want, key)
 
 
 def reason(exc: Refused) -> str:
@@ -1867,30 +1944,37 @@ def transcript_warning(settings: dict) -> str | None:
     if not isinstance(failed, dict) or not transcript_ours(settings):
         return None
     want = wanted_transcript(settings)
-    if failed.get("want") is not want:
-        return None
+    if failed.get("want") is not want or recorded_transcript(settings) is want:
+        return None  # a later success (another session, `traces on`) already confirmed it
     if want:
+        again = ("it is tried again in a day, or at the next session start once the setting, the address or "
+                 "the key changes" if failed.get("settled") is True else "it is tried again at the next session start")
         return (f"forgebench · warning: Full-transcript traces are not on: {failed.get('why')}. "
-                "Traces still go through Claude Code's own export; it is tried again at the next session start.")
+                f"Traces still go through Claude Code's own export; {again}.")
     return (f"forgebench · warning: Full-transcript traces are off here, but the server was not told yet: "
             f"{failed.get('why')}. It is tried again at the next session start.")
 
 
-def transcript_job_lock():
-    """Held by the running transcript job (POSIX ``flock``, released if it dies). None when another
-    job holds it. Without ``fcntl`` (Windows) nothing is locked: two jobs ask for the same flag."""
+def transcript_job_lock(wait: float = 0.0):
+    """Held by the running transcript job and by `traces on|off` while they ask the server (POSIX
+    ``flock``, released if the holder dies). None when another holds it after ``wait`` seconds.
+    Without ``fcntl`` (Windows) nothing is locked: two of them ask for the same flag."""
     state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = open(state_dir() / "otel-transcript.lock", "a")  # noqa: SIM115 - held by the caller
     try:
         import fcntl
     except ImportError:
         return handle
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return None
-    return handle
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if time.monotonic() >= deadline:
+                handle.close()
+                return None
+            time.sleep(0.2)
 
 
 def start_background_transcript() -> None:
@@ -1909,21 +1993,23 @@ def cmd_background_transcript(args) -> int:
     """Bring the server's transcript flag in line with the setting, then (on) put the exporter in
     hook mode. One at a time; the setting is read again after each round trip, so a switch made
     meanwhile is followed (at most three rounds). A failure is kept for the session-start warning."""
+    global _transcript_lock_held
     handle = transcript_job_lock()
     if handle is None:
         return 0
+    _transcript_lock_held = True
     try:
         for _ in range(3):
             settings = read_json(settings_path())
             if not transcript_ours(settings) or rules.state_lost():
                 return 0
             want = wanted_transcript(settings)
-            if recorded_transcript(settings) is want:
+            if transcript_confirmed(settings, want):
                 break
             try:
                 sync_transcript(settings, want)
             except Refused as exc:
-                note_transcript_failed(want, reason(exc))
+                transcript_refused(settings, want, reason(exc))
                 return 0
         settings = read_json(settings_path())
         if transcript_ours(settings) and wanted_transcript(settings) and recorded_transcript(settings) is True:
@@ -1931,8 +2017,29 @@ def cmd_background_transcript(args) -> int:
     except Refused:
         return 0
     finally:
+        _transcript_lock_held = False
         handle.close()
     return 0
+
+
+def transient(why: str) -> bool:
+    """No answer, or a server error: the server may well still hold what it last confirmed."""
+    return why.startswith("could not reach") or "(HTTP 5" in why
+
+
+def transcript_refused(settings: dict, want: bool, why: str) -> None:
+    """The background job's ask was not confirmed. On, with the exporter in hook mode: what was
+    recorded no longer counts and the exporter goes back to Claude Code's own trace export (no
+    transcript content goes that way), so the warning that says so is true. Only no answer or a
+    server error while the hook already sends under a confirmed "on" being read again leaves it
+    as it is, with no warning: a flag really cleared there makes the server refuse the hook's
+    spans, and the trace hook then does the same (``forgebench_traces.transcript_refused``)."""
+    if want and hook_traces(env_of(settings)):
+        if transient(why) and recorded_transcript(settings) is True:
+            return
+        forget_transcript()
+        reconcile_trace_mode(settings_path(), False)
+    note_transcript_failed(want, why, settings)
 
 
 def reconcile_transcript(settings: dict) -> bool:
@@ -1952,11 +2059,21 @@ def reconcile_transcript(settings: dict) -> bool:
         return wrote  # never switched on here: as before, no network and nothing more read
     if rules.state_lost():
         return wrote  # whose setup this is can't be told: the server is not asked (the line says held)
+    failed = transcript_state().get("failed")
+    if isinstance(failed, dict) and failed.get("want") is not want:
+        note_transcript_changed()  # the setting changed since: a backoff for the other one ends
     if transcript_sync_needed(settings, want, hook_before):
-        start_background_transcript()
+        if not transcript_backoff(settings, want):
+            start_background_transcript()
     elif want:
         wrote = reconcile_trace_mode(settings_path(), True)
     return wrote
+
+
+def note_transcript_changed() -> None:
+    """The noted failure was for the other value of the setting: dropped."""
+    with contextlib.suppress(OSError):
+        write_json(transcript_state_file(), {k: v for k, v in transcript_state().items() if k != "failed"})
 
 
 def cmd_setting(args) -> int:

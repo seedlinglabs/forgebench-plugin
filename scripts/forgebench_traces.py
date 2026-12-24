@@ -1677,6 +1677,22 @@ class Result(NamedTuple):
     detail: str = ""
     status: int = 0
     retry_after: float = 0.0
+    no_consent: bool = False  # every span refused: the server holds no transcript consent now
+
+
+# The control plane's reason when the capture policy does not admit hook turns now (FB-2166,
+# apps/control-plane/app/routers/telemetry.py: mode off, or no ``transcript`` flag).
+NO_CONSENT = "full-transcript capture is not enabled"
+
+
+def span_count(body: bytes) -> int:
+    """Spans in one of our own batches (0 if it cannot be read)."""
+    try:
+        data = json.loads(body)
+        return sum(len(scope.get("spans") or []) for resource in data.get("resourceSpans") or []
+                   for scope in resource.get("scopeSpans") or [])
+    except (ValueError, TypeError, AttributeError):
+        return 0
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1763,6 +1779,10 @@ def post(endpoint: str, key: str, device: str, body: bytes, timeout: float | Non
         except (TypeError, ValueError):
             rejected = 0
         if rejected:
+            message = partial.get("errorMessage")
+            if isinstance(message, str) and NO_CONSENT in message and rejected >= span_count(body) > 0:
+                return Result("sent", f"{rejected} span(s) rejected: no transcript consent on the server",
+                              status, no_consent=True)
             return Result("sent", f"{rejected} span(s) rejected", status)
     return Result("sent", "", status)
 
@@ -1814,7 +1834,7 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
         return 0  # the server asked for a pause: nothing is tried before it ends
     meta.pop(BUSY_KEY, None)
     failed: list[tuple[Path, Result]] = []
-    sent = False
+    sent = refused = False
     try:
         for path in _batch_files(directory):
             entry = meta.get(path.name) if isinstance(meta.get(path.name), dict) else {}
@@ -1830,6 +1850,7 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
                     log(f"batch {path.name} refused, not resent: {result.detail}")
                 else:
                     sent = True
+                    refused = refused or result.no_consent
                     if result.detail:
                         log(f"batch {path.name} sent; {result.detail}")
                 with contextlib.suppress(OSError):
@@ -1871,7 +1892,22 @@ def drain(endpoint: str, key: str, device: str, sleep=time.sleep, now: float | N
                 log(f"batch {path.name} kept, attempt {attempts} of {MAX_ATTEMPTS}: {result.detail}")
     finally:
         save_meta(directory, meta)
+    if refused:
+        transcript_refused()
     return done
+
+
+def transcript_refused() -> None:
+    """The server refused a whole batch for want of transcript consent: its flag was cleared
+    outside the plugin (a `forgebench setup --capture` PATCH without it, the console, a workspace
+    rule, another key). What the plugin recorded is dropped and the plugin's exporter goes back to
+    Claude Code's own trace export (no transcript content goes that way), so the hook sends no
+    more refused turns and the next session start asks the server again (FB-2166)."""
+    with contextlib.suppress(OSError, otel.Refused):
+        otel.forget_transcript()
+        if otel.reconcile_trace_mode(otel.settings_path(), False):
+            log("the server holds no full-transcript consent: back to Claude Code's own trace export "
+                "until it confirms it again")
 
 
 # --------------------------------------------------------------------------- worker
