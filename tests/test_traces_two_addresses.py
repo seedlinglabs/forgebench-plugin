@@ -383,3 +383,50 @@ def test_a_changed_key_after_the_last_check_stops_the_drain(home, server, tmp_pa
     monkeypatch.setattr(traces, "gate", key_changes_before_the_drain)
     assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 0
     assert server.requests == [] and len(calls) == 2
+
+
+def test_the_administrators_pinned_control_plane_makes_the_exporter_this_editions(home, server, tmp_path, monkeypatch):
+    """``own_exporter`` reads this edition's URL through ``launcher.with_pinned_control``: with only
+    the default URL set, the administrator's pinned control plane is this edition's, so its data
+    plane's exporter is sent to (not foreign)."""
+    _split(home, server)
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", raising=False)  # only the default
+    monkeypatch.setattr(traces.otel, "configured_url", lambda: None)
+    _pin(home, FORGEBENCH_URL=CONTROL, FORGEBENCH_DATA_PLANE_URL=server.url)
+    settings = traces.read_settings()
+    assert traces.own_exporter(traces.otel.env_of(settings), settings)
+    target, scope = traces.gate()
+    assert scope == traces.OPEN and target[0].startswith(server.url)
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 1
+
+
+def test_an_unconfirmed_data_plane_variable_holds_through_rules_refusal(home, server, tmp_path, monkeypatch):
+    """``hold_reason`` asks FB-2191's ``rules.refusal`` first: a ``FORGEBENCH_DATA_PLANE_URL``
+    nothing on this machine confirms (a project can set it) holds; nothing is sent or moved."""
+    _split(home, server)
+    monkeypatch.setenv("FORGEBENCH_DATA_PLANE_URL", "https://unconfirmed.corp.test")
+    settings = traces.read_settings()
+    control = traces.otel.export_control(settings)
+    assert traces.otel.rules.refusal(control, None, traces.otel.managed_paths())
+    assert traces.hold_reason(settings)
+    before = traces.consent_path().read_text()
+    assert traces.gate() == (None, traces.UNKNOWN)
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 0
+    assert server.requests == [] and traces.consent_path().read_text() == before
+    # each of FB-2191's helpers counts on its own (they overlap today; none is left to the others)
+    monkeypatch.setattr(traces.otel, "exporter_moved", lambda _settings: None)
+    assert traces.hold_reason(settings)
+    monkeypatch.setattr(traces.otel.rules, "refusal", lambda *_: None)
+    assert traces.hold_reason(settings)  # rules.hold_reason, as the headers helper applies it
+    monkeypatch.setattr(traces.otel.rules, "hold_reason", lambda *_: None)
+    assert traces.hold_reason(settings) is None
+
+
+def test_a_prompt_alone_records_the_editions_off_while_the_exporter_is_foreign(home, server):
+    """The UserPromptSubmit check goes through ``gate``: it records the off too (not only Stop)."""
+    _split(home, server)
+    traces.private_dir(traces.traces_dir())
+    _not_own("url")
+    _saved_transcript_option(home, False)
+    traces.note_turn_start()
+    assert set(json.loads(traces.consent_path().read_text())[traces.EDITIONS]) == {traces.edition_tag()}
