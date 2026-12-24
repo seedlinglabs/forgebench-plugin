@@ -101,7 +101,8 @@ def read_object(path: Path, *, empty: bool = True) -> dict:
 # of these. It turns a value that is not a string into one first (a list is exported joined), so a
 # variable is judged by its NAME. FORGEBENCH_DATA_PLANE_URL is not here: see ``env_refusal``.
 
-ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR",
+# The state directory is first: what sign-in saved is read from it to judge the others.
+ROUTING_ENV = ("FORGEBENCH_STATE_DIR", "FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY",
                "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER",
                # Claude Code exports the user's own saved options, declared or not; 0.3.7 read these two.
                "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH")
@@ -192,12 +193,14 @@ def saved_address() -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _address_saved(trusted: set) -> bool:
-    """``saved_address`` in the user's own state directory."""
+def _address_saved(trusted: set, own: object) -> bool:
+    """``saved_address`` in the user's own state directory: *own* when their settings name one."""
     theirs = os.environ.get(STATE_ENV)
     hidden = theirs is not None and (STATE_ENV, theirs) not in trusted
     if hidden:
         del os.environ[STATE_ENV]
+        if isinstance(own, str) and own:
+            os.environ[STATE_ENV] = own
     try:
         return bool(saved_address())
     finally:
@@ -258,7 +261,7 @@ def drop_project_env(*, command: bool = False) -> None:
             except (OSError, ValueError, RecursionError):
                 unknown = True
     data_dirs = os.path.realpath(user.parent / "plugins" / "data") + os.sep  # only Claude Code writes here
-    strict = _claude_shell() and (command or _address_saved(trusted))
+    strict = _claude_shell() and (command or _address_saved(trusted, replace.get(STATE_ENV)))
     for name in (*ROUTING_ENV, *SWITCH_ENV, *DATA_DIR_ENV):
         value = os.environ.get(name)
         if value is None or (_named(name), value) in trusted:
