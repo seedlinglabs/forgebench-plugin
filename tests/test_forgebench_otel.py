@@ -141,7 +141,21 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv("FORGEBENCH_API_KEY", raising=False)
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", raising=False)
     monkeypatch.setattr(otel, "sign_in", lambda url, echo=print: "sk_good")
+    TRANSCRIPT_JOBS.clear()  # the session start's detached transcript job: queued, run by run_transcript_jobs
+    monkeypatch.setattr(otel, "start_background_transcript", lambda: TRANSCRIPT_JOBS.append(1), raising=False)
     return tmp_path
+
+
+TRANSCRIPT_JOBS: list[int] = []
+
+
+def run_transcript_jobs() -> int:
+    """Run the transcript jobs the session start would have started in the background; how many."""
+    started = len(TRANSCRIPT_JOBS)
+    TRANSCRIPT_JOBS.clear()
+    for _ in range(started):
+        assert otel.main(["background-transcript"]) == 0
+    return started
 
 
 @pytest.fixture
@@ -1602,14 +1616,19 @@ def test_enable_with_transcript_on_writes_the_hook_env(home, transcript_server, 
     assert "traces on (full transcript, sent by the plugin's hook)" in capsys.readouterr().out
 
 
-def test_session_start_switches_develop_native_traces_to_the_hook_and_back(home, data, server, capsys, monkeypatch):
+def test_session_start_switches_develop_native_traces_to_the_hook_and_back(home, data, transcript_server, capsys,
+                                                                           monkeypatch):
     """Upgrade from develop (transcript on), and back (transcript off): only the plugin's trace
-    keys change, the rest of the env and the ownership record follow, and it happens once."""
+    keys change, the rest of the env and the ownership record follow, and it happens once. On
+    waits for the server's transcript flag (the background job)."""
+    server = transcript_server
     assert enable(server, capsys) == 0
     capsys.readouterr()
     native = settings(home)["env"]
     assert otel.has_native_traces(native)
     _transcript(monkeypatch, "true")
+    assert _setting(monkeypatch, capsys, "true").endswith(" · traces on · acme")
+    assert run_transcript_jobs() == 1
     message = _setting(monkeypatch, capsys, "true")
     assert message.endswith(" · traces on (full transcript) · acme")
     hook = settings(home)["env"]
@@ -1619,6 +1638,7 @@ def test_session_start_switches_develop_native_traces_to_the_hook_and_back(home,
     message = _setting(monkeypatch, capsys, "true")
     assert message.endswith(" · traces on · acme")
     assert settings(home)["env"] == native and otel.owned(native)
+    assert run_transcript_jobs() == 1 and server.transcript is False
 
 
 def test_session_start_restores_native_traces_from_the_hook_only_build(home, data, server, capsys, monkeypatch):
@@ -1657,7 +1677,8 @@ def test_session_start_never_rewrites_the_cli_native_traces(home, server, capsys
     assert settings(home) == {"env": env}
 
 
-def test_session_start_switches_an_older_plugins_static_exporter(home, server, capsys, monkeypatch):
+def test_session_start_switches_an_older_plugins_static_exporter(home, transcript_server, capsys, monkeypatch):
+    server = transcript_server
     monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
     monkeypatch.setattr(otel.launcher, "managed_settings_paths", list)
     env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
@@ -1665,6 +1686,8 @@ def test_session_start_switches_an_older_plugins_static_exporter(home, server, c
     otel.record(env)  # plugin 0.3.1: static header with its own key (not the CLI's)
     _transcript(monkeypatch, "true")
     _setting(monkeypatch, capsys, "true")
+    assert settings(home)["env"] == env  # until the server holds the transcript flag
+    assert run_transcript_jobs() == 1 and server.transcript is True
     new = settings(home)["env"]
     assert new == otel.with_trace_mode(env, True) and otel.owned(new)
 
@@ -1679,7 +1702,8 @@ def test_session_start_leaves_an_unrecorded_exporter_alone(home, data, server, c
     assert settings(home)["env"] == edited
 
 
-def test_traces_on_follows_the_transcript_setting(home, data, server, capsys, monkeypatch):
+def test_traces_on_follows_the_transcript_setting(home, data, transcript_server, capsys, monkeypatch):
+    server = transcript_server
     assert enable(server, capsys, traces="off") == 0
     capsys.readouterr()
     _transcript(monkeypatch, "true")
