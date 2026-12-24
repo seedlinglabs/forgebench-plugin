@@ -2000,6 +2000,8 @@ def _run(payload: dict, target: tuple[str, str, str] | None, sleep) -> int:
     with file_lock(traces_dir() / "locks" / "outbox.lock", OUTBOX_LOCK_TIMEOUT):
         if not still_on():
             return 0
+        if gate()[0] != target:  # a hold (``hold_reason``), a new key or address since the start
+            return 0  # nothing deleted: the next firing decides
         return drain(endpoint, key, device, sleep=sleep)
 
 

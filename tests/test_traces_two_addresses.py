@@ -339,3 +339,47 @@ def test_an_edition_mark_never_closes_the_machine_record(home):
     traces.write_mark(time.time() - 5, None, edition=True)  # no tag: nothing written
     with traces.consent_record() as data:
         assert data == {traces.EDITIONS: {"a" * 16: pytest.approx(time.time() - 5, abs=1)}}
+
+
+def test_a_hold_that_starts_after_the_last_check_stops_the_drain(home, server, tmp_path, monkeypatch):
+    """Review F3: the drain re-reads the gate under the outbox lock, after ``still_on``: a hold
+    (here the administrator's pin of another plane) that started while the worker ran sends
+    nothing and keeps the batch; it is sent once the hold ends."""
+    _split(home, server)
+    real, calls = traces.still_on, []
+
+    def hold_after_the_drain_check():
+        result = real()
+        calls.append(result)
+        if len(calls) == 2:  # the check before the drain (the first is before the collect)
+            _pin(home, FORGEBENCH_URL=CONTROL, FORGEBENCH_DATA_PLANE_URL="https://pinned.corp.test")
+        return result
+
+    monkeypatch.setattr(traces, "still_on", hold_after_the_drain_check)
+    transcript = simple_transcript(tmp_path)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0
+    assert server.requests == [] and len(calls) == 2
+    stored = [p for p in traces.traces_dir().rglob("*") if p.is_file() and p.parent.parent.parent.name == "outbox"]
+    assert stored  # kept for later
+    monkeypatch.setattr(traces, "still_on", real)
+    (home / "managed" / "managed-settings.json").unlink()
+    assert traces.run(payload(transcript), sleep=no_sleep) == 1
+    assert len(server.requests) == 1
+
+
+def test_a_changed_key_after_the_last_check_stops_the_drain(home, server, tmp_path, monkeypatch):
+    """The same recheck: the batch was stashed for the key the worker started with; a gate whose
+    key or endpoint changed since sends nothing now (the next firing switches account)."""
+    write_settings(home, server.url)
+    real, calls = traces.gate, []
+
+    def key_changes_before_the_drain(*args, **kwargs):
+        result = real(*args, **kwargs)
+        calls.append(result)
+        if len(calls) == 2 and result[0]:
+            return (result[0][0], "sk_other", result[0][2]), result[1]
+        return result
+
+    monkeypatch.setattr(traces, "gate", key_changes_before_the_drain)
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 0
+    assert server.requests == [] and len(calls) == 2
