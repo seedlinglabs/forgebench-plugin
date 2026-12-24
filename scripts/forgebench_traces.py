@@ -381,10 +381,10 @@ def option_state(name: str, settings: dict) -> str:
         return SAVED_OFF
     value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name.upper()}", "")
     if not launcher.is_unset(value):
-        return ON if launcher.unquote(value).strip().lower() in launcher.SYNC_ON else STALE_OFF
+        return ON if otel.switch_word_on(value) else STALE_OFF  # as the repository drop reads it
     if saved is True:
         return ON
-    return ON if (launcher.manifest_default(name) or "false").strip().lower() in launcher.SYNC_ON else STALE_OFF
+    return ON if otel.switch_word_on(launcher.manifest_default(name) or "false") else STALE_OFF
 
 
 def option_on(name: str, settings: dict) -> bool:

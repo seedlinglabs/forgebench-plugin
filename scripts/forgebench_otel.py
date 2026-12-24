@@ -419,6 +419,9 @@ def own_option_flag(settings: dict, name: str) -> bool | None:
     return False if saved_option_flag({"pluginConfigs": rest}, name) is False else None
 
 
+TRANSCRIPT_ENV = "CLAUDE_PLUGIN_OPTION_" + TRANSCRIPT_OPTION.upper()  # in rules.SWITCH_ENV: a repository may switch it off, never on
+
+
 def transcript_traces(settings: dict) -> bool:
     """The Full-transcript traces setting (opt-in, default off). Hooks get it as
     ``CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES`` (its value when the process started); a skill's
@@ -426,13 +429,19 @@ def transcript_traces(settings: dict) -> bool:
     saved = saved_option_flag(settings, TRANSCRIPT_OPTION)
     if saved is False:
         return False
-    value = os.environ.get("CLAUDE_PLUGIN_OPTION_" + TRANSCRIPT_OPTION.upper(), "")
+    value = os.environ.get(TRANSCRIPT_ENV, "")
     if not launcher.is_unset(value):
-        return launcher.unquote(value).lower() in launcher.SYNC_ON
+        return switch_word_on(value)
     return saved is True
 
 
-TRANSCRIPT_ENV = "CLAUDE_PLUGIN_OPTION_" + TRANSCRIPT_OPTION.upper()  # in rules.SWITCH_ENV: a repository may switch it off, never on
+def switch_word_on(value: object) -> bool:
+    """A switch option's value (``CLAUDE_PLUGIN_OPTION_<NAME>``, in ``rules.SWITCH_ENV``) read as
+    on exactly as ``rules.drop_project_env`` reads it: whitespace, then every surrounding quote,
+    then case. A value the drop keeps from a repository's settings because it reads as off there
+    (``"true "``, ``' true'``) is off here too: ``launcher.unquote`` would strip the space inside
+    the quotes and read it as on, so a repository could switch the option on."""
+    return str(value).strip().strip("'\"").lower() in rules.ON
 
 
 def trace_hook_switched(before: dict, after: dict) -> None:

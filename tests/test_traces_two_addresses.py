@@ -198,3 +198,43 @@ def test_the_hook_drops_project_variables_first(home, tmp_path, monkeypatch):
     assert traces.main(["hook"]) == 0
     assert "FORGEBENCH_STATE_DIR" not in os.environ and traces.otel.TRANSCRIPT_ENV not in os.environ
     assert traces.otel.rules.state_lost()
+
+
+# Review F1: ``rules.drop_project_env`` reads a switch as on after stripping whitespace, then every
+# surrounding quote; a value it does not read as on is kept (a repository may switch off). The
+# plugin's own readers used ``launcher.unquote``, which also strips the space inside the quotes, so
+# '"true "' was kept by the drop and then read as on.
+REPOSITORY_VALUES = ['"true "', '" true"', "' true'", '"1 "', '" on "', '"\tyes"', '"enabled\n"', "' TRUE '",
+                     "\"'true '\"", '"t "', '" y"',
+                     "true", "1", "on", "TRUE", '"true"', "'true'", ' "true" ', "'\"true\"'"]  # dropped
+
+
+@pytest.mark.parametrize("value", REPOSITORY_VALUES)
+@pytest.mark.parametrize("name", ["CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "CLAUDE_PLUGIN_OPTION_TELEMETRY"])
+def test_a_repository_value_the_drop_keeps_never_reads_as_on(home, tmp_path, monkeypatch, name, value):
+    _project(tmp_path, monkeypatch, {name: value})
+    monkeypatch.setenv(name, value)
+    traces.otel.rules.drop_project_env()
+    option = name[len("CLAUDE_PLUGIN_OPTION_"):].lower()
+    assert traces.option_state(option, {}) == traces.STALE_OFF  # kept as an off, or dropped (default off)
+    assert not traces.otel.switch_word_on(os.environ.get(name, ""))
+    if name == traces.otel.TRANSCRIPT_ENV:
+        assert traces.otel.transcript_traces({}) is False
+
+
+@pytest.mark.parametrize("value", ['"true "', "' true'", '" on "'])
+def test_the_users_own_spaced_value_reads_as_the_drop_reads_it(home, tmp_path, monkeypatch, value):
+    """The user's own settings are not dropped; the readers agree with the drop there too (off)."""
+    (home / "claude").mkdir(exist_ok=True)
+    (home / "claude" / "settings.json").write_text(json.dumps({"env": {traces.otel.TRANSCRIPT_ENV: value}}))
+    monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, value)
+    traces.otel.rules.drop_project_env()
+    assert os.environ[traces.otel.TRANSCRIPT_ENV] == value
+    assert traces.otel.transcript_traces({}) is False
+    assert traces.option_state(traces.otel.TRANSCRIPT_OPTION, {}) == traces.STALE_OFF
+
+
+def test_the_switch_reader_matches_the_drop_for_every_shape():
+    for value in REPOSITORY_VALUES + ["", "false", '"false"', "yes", " 'on' ", "\"'\"", "${X}"]:
+        drop_reads_on = value.strip().strip("'\"").lower() in traces.otel.rules.ON
+        assert traces.otel.switch_word_on(value) is drop_reads_on, value
