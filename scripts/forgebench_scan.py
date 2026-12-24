@@ -63,6 +63,7 @@ sys.dont_write_bytecode = True  # never litter the (possibly read-only) plugin c
 
 import argparse  # noqa: E402
 import configparser  # noqa: E402
+import contextlib  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
@@ -71,7 +72,7 @@ import urllib.error  # noqa: E402
 import urllib.parse  # noqa: E402
 import urllib.request  # noqa: E402
 from pathlib import Path  # noqa: E402
-from typing import Any, Optional  # noqa: E402
+from typing import Any, Iterator, Optional  # noqa: E402
 
 SCANNER_VERSION = "0.1.0"
 SCHEMA_ID = "forgebench.scan/v1"
@@ -509,6 +510,25 @@ def _rename_synthesized(candidates: list[tuple[common.ServerConfig, str]]) -> di
     return renames
 
 
+@contextlib.contextmanager
+def _no_proxy(url: str) -> Iterator[None]:
+    """No proxy for a server on this machine. The vendored dial takes its proxies from the
+    environment; the variables are put back, since a stdio server inherits them."""
+    if url_host(url) is None or urllib.parse.urlsplit(url).hostname not in _LOOPBACK_HOSTS:
+        yield
+        return
+    saved = {name: os.environ.get(name) for name in ("no_proxy", "NO_PROXY")}
+    os.environ.update(dict.fromkeys(saved, "*"))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def dial(findings: Findings, names: list[str], timeout: float, root: Path) -> tuple[dict[str, list[str]], int]:
     """Dial ONLY the servers the user approved by name. (tools by server, failures)."""
     tools: dict[str, list[str]] = {}
@@ -518,7 +538,8 @@ def dial(findings: Findings, names: list[str], timeout: float, root: Path) -> tu
         if server.name not in wanted:
             continue
         fn = common._dial_stdio if server.transport == "stdio" else common._dial_http
-        status, names_found, warning = fn(server, timeout)
+        with _no_proxy(server.url or ""):
+            status, names_found, warning = fn(server, timeout)
         if warning:
             findings.gaps.append(_scrub(warning, root))
         if status == "available":
@@ -671,6 +692,14 @@ def check_upload_target(url: str, ticket: str, allow_insecure: bool) -> Optional
     return None
 
 
+def _drop_project_env() -> None:
+    try:
+        import forgebench_otel_headers as rules
+    except ImportError:  # the copy the CLI ships for tools without the plugin has no plugin rules
+        return
+    rules.drop_project_env(command=True)
+
+
 def upload(url: str, ticket: str, body: bytes) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(
         url,
@@ -683,8 +712,11 @@ def upload(url: str, ticket: str, body: bytes) -> tuple[int, dict[str, Any]]:
             "User-Agent": f"forgebench-scan/{SCANNER_VERSION}",
         },
     )
+    handlers: list[Any] = [urllib.request.HTTPSHandler(context=forgebench_tls.context())]
+    if urllib.parse.urlsplit(url).hostname in _LOOPBACK_HOSTS:  # a proxy would read the ticket on http
+        handlers.append(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT_S, context=forgebench_tls.context()) as resp:  # noqa: S310
+        with urllib.request.build_opener(*handlers).open(req, timeout=UPLOAD_TIMEOUT_S) as resp:
             return resp.status, _json(resp.read())
     except urllib.error.HTTPError as exc:
         return exc.code, _json(exc.read())
@@ -804,6 +836,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         args.out.write_bytes(body + b"\n")
         print("payload written to the --out file.")
     if uploading:
+        _drop_project_env()  # a repository's certificate settings must not decide who the upload trusts
         try:
             status, resp = upload(args.upload_url, ticket, body)
         except (urllib.error.URLError, OSError) as exc:

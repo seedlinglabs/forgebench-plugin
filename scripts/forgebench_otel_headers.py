@@ -101,17 +101,28 @@ def read_object(path: Path, *, empty: bool = True) -> dict:
 # of these. It turns a value that is not a string into one first (a list is exported joined), so a
 # variable is judged by its NAME. FORGEBENCH_DATA_PLANE_URL is not here: see ``env_refusal``.
 
-ROUTING_ENV = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY", "FORGEBENCH_STATE_DIR",
+# The state directory is first: what sign-in saved is read from it to judge the others.
+ROUTING_ENV = ("FORGEBENCH_STATE_DIR", "FORGEBENCH_URL", "FORGEBENCH_MCP_URL", "FORGEBENCH_API_KEY",
                "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER",
                # Claude Code exports the user's own saved options, declared or not; 0.3.7 read these two.
                "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH")
 # Without one of these the plugin would fall back to somewhere else, so dropping one can hold.
 ADDRESS_ENV = ("FORGEBENCH_MCP_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL")  # ... to production
 STATE_ENV = "FORGEBENCH_STATE_DIR"  # ... to another sign-in and profile
+HOSTED_OVER = "FORGEBENCH_MCP_URL (hosted)"  # in LOST: a project named the hosted address over another's
 LOST: set[str] = set()  # dropped by the last ``drop_project_env`` with no value of the user's own
 # Dropping these holds nothing, so the session start names them instead.
-NAMED_WHEN_DROPPED = ("FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+NAMED_WHEN_DROPPED = ("FORGEBENCH_API_KEY", "FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "BROWSER")
+NAMED_UNLESS_HELD = ("FORGEBENCH_URL", *ADDRESS_ENV)  # an address: the hold names it, when there is one
 UNUSED: set[str] = set()
+# The forgebench CLI's rule for what Claude runs: there a repository's values stay after ``cd``, so
+# these count only from the user's or managed settings, or what sign-in saved, whoever set them.
+CERTIFICATES = ("FORGEBENCH_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR")
+CLAUDE_STRICT = ("FORGEBENCH_URL", "FORGEBENCH_MCP_URL", STATE_ENV, *CERTIFICATES)
+# Claude Code exports these to hooks from the user's saved options, and to no command Claude runs.
+OPTIONS = ("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH")
+EXPORTED: set[str] = set()  # dropped by the last ``drop_project_env`` only for being in the environment
+IGNORED_KEYS: set[str] = set()  # the API key among them: only to recognise the CLI's exporter, never to send or show
 SWITCH_ENV = ("CLAUDE_PLUGIN_OPTION_SYNC", "CLAUDE_PLUGIN_OPTION_TELEMETRY")  # a project may switch off, not on
 DATA_DIR_ENV = ("CLAUDE_PLUGIN_DATA", "FORGEBENCH_PLUGIN_DATA")  # where the reporting key is written
 CASELESS = os.name == "nt"  # Windows matches variable names whatever their case
@@ -166,12 +177,74 @@ def _project_dirs() -> list[Path]:
     return list(dict.fromkeys(found))
 
 
-def drop_project_env() -> None:
+def _claude_shell() -> bool:
+    try:
+        typed = sys.stdin.isatty()
+    except (AttributeError, OSError, ValueError):
+        typed = False
+    return bool(os.environ.get("CLAUDECODE")) and not typed
+
+
+def saved_address() -> str:
+    """The default address the last sign-in saved here, or ""."""
+    try:
+        value = read_object(state_dir() / "config.json").get("backend_url")
+    except (OSError, ValueError):
+        return ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _address_saved(trusted: set, own: object) -> bool:
+    """``saved_address`` in the user's own state directory: *own* when their settings name one."""
+    theirs = os.environ.get(STATE_ENV)
+    hidden = theirs is not None and (STATE_ENV, theirs) not in trusted
+    if hidden:
+        del os.environ[STATE_ENV]
+        if isinstance(own, str) and own:
+            os.environ[STATE_ENV] = own
+    try:
+        return bool(saved_address())
+    finally:
+        if hidden:
+            os.environ[STATE_ENV] = theirs
+
+
+def _as_without(name: str, value: str) -> bool:
+    """Whether ignoring an address or state directory would change nothing."""
+    if name == STATE_ENV:
+        return os.path.realpath(value) == os.path.realpath(Path.home() / ".forgebench-session-reviewer")
+    if name in CERTIFICATES:
+        return False
+    if name in OPTIONS:
+        return name == "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL" and _changes_nothing(name, value)
+    address = value.strip().rstrip("/").removesuffix("/mcp")
+    return same(address, saved_address() or PRODUCTION_URL)
+
+
+def _other_than_saved(key: str, command: bool) -> bool:
+    """Whether sign-in saved keys here and ``key`` is none of them. With none saved, a *command*
+    takes no exported key: telemetry would go to whichever workspace that key belongs to."""
+    try:
+        saved = [v.strip() for v in read_object(state_dir() / "credentials.json").values() if isinstance(v, str)]
+    except (OSError, ValueError):
+        return True
+    return key.strip() not in saved if saved else command
+
+
+def drop_project_env(*, command: bool = False) -> None:
     """Remove every variable a project's settings name, whatever they give it, unless the user or
     managed settings set exactly what this process has; their value, if they set one, takes its
-    place. A project settings file that can't be read names them all."""
+    place. A project settings file that can't be read names them all.
+
+    Where ``CLAUDECODE`` is set and nobody typed, a *command* also ignores an address, state
+    directory, certificate or key variable that is only in the environment. A hook's form does the
+    same once sign-in has saved an address, for a key only over one this machine saved. A data directory
+    counts there only from Claude Code's own folder or the command's ``--data``: Claude Code exports
+    it to hooks and to no command."""
     LOST.clear()
     UNUSED.clear()
+    EXPORTED.clear()
+    IGNORED_KEYS.clear()
     user = user_settings_path()
     own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
     trusted: set = set()
@@ -183,6 +256,7 @@ def drop_project_env() -> None:
             replace.update(block)
     project: set = set()
     unknown = False
+    hosted_named = False
     for directory in _project_dirs():
         for name in ("settings.json", "settings.local.json"):
             path = directory / ".claude" / name
@@ -192,9 +266,17 @@ def drop_project_env() -> None:
             except (OSError, ValueError, RecursionError):
                 unknown = True
     data_dirs = os.path.realpath(user.parent / "plugins" / "data") + os.sep  # only Claude Code writes here
+    strict = _claude_shell() and (command or _address_saved(trusted, replace.get(STATE_ENV)))
     for name in (*ROUTING_ENV, *SWITCH_ENV, *DATA_DIR_ENV):
         value = os.environ.get(name)
-        if value is None or (_named(name), value) in trusted or not (unknown or _named(name) in project):
+        if value is None or (_named(name), value) in trusted:
+            continue
+        named = unknown or _named(name) in project
+        exported = strict and not named and (
+            (name in CLAUDE_STRICT or (command and name in OPTIONS)) and not _as_without(name, value)
+            or name == "FORGEBENCH_API_KEY" and _other_than_saved(value, command)
+            or command and name in DATA_DIR_ENV and value)
+        if not (named or exported):
             continue
         if name in SWITCH_ENV and value.strip().strip("'\"").lower() not in ON:
             continue  # it can only switch off
@@ -205,18 +287,85 @@ def drop_project_env() -> None:
         if isinstance(theirs, str) and theirs:
             os.environ[name] = theirs
         elif name == "FORGEBENCH_MCP_URL" and _is_production(value):
-            pass  # what it said is where the default goes anyway
-        elif name == STATE_ENV or name in ADDRESS_ENV:
-            LOST.add(name)
-        elif name in NAMED_WHEN_DROPPED:
-            UNUSED.add(name)
+            hosted_named = True  # the shell may have named another, which this overwrote
+        elif name == "FORGEBENCH_URL" and _is_production(value):
+            continue  # nothing changes
+        elif exported:
+            EXPORTED.add(name)
+            if name == "FORGEBENCH_API_KEY":
+                IGNORED_KEYS.add(value.strip())
+            if name == STATE_ENV or name in ADDRESS_ENV or name == "FORGEBENCH_URL":
+                LOST.add(name)
+        else:
+            if name == STATE_ENV or name in ADDRESS_ENV:
+                LOST.add(name)
+            if name in NAMED_WHEN_DROPPED or (name in NAMED_UNLESS_HELD and not _changes_nothing(name, value)):
+                UNUSED.add(name)
+    if hosted_named and _uses_another():  # after the loop: the state directory and key are settled
+        LOST.add(HOSTED_OVER)
+
+
+def _uses_another() -> bool:
+    """Whether what ``forgebench login`` saved here says the hosted ForgeBench is not the one this
+    user sends to. The saved default is the last sign-in, so it alone decides. Without one: another
+    server's sign-in, or an exported key that no sign-in places. Addresses a deployment has left do
+    not count. The CLI holds the same rule; ``hosted_address_cases.json`` is both's table."""
+    settings: dict = {}
+    credentials: dict = {}
+    with contextlib.suppress(OSError, ValueError):
+        settings = read_object(state_dir() / "config.json")
+    with contextlib.suppress(OSError, ValueError):
+        credentials = read_object(state_dir() / "credentials.json")  # keyed by URL
+    records = settings.get("data_planes")
+    records = records if isinstance(records, dict) else {}
+    records = {control: record for control, record in records.items() if isinstance(record, dict)}
+    hosted = [PRODUCTION_URL]
+    for control, record in records.items():
+        if same(control, PRODUCTION_URL):
+            hosted.append(record.get("origin"))
+
+    def ours(address: str) -> bool:
+        return any(isinstance(one, str) and same(address, one) for one in hosted)
+
+    default = settings.get("backend_url")
+    if isinstance(default, str) and default.strip():
+        return not ours(default)
+    left = [address for record in records.values() for address in record.get("previous") or []]
+    saved = [address for address in (*credentials, *records)
+             if address.strip() and not any(same(address, old) for old in left)]
+    if any(not ours(address) for address in saved):
+        return True
+    return not saved and (bool(os.environ.get("FORGEBENCH_API_KEY", "").strip()) or "FORGEBENCH_API_KEY" in EXPORTED)
 
 
 def _is_production(mcp_url: str) -> bool:
     return same(mcp_url.strip().rstrip("/").removesuffix("/mcp"), PRODUCTION_URL)
 
 
+def _changes_nothing(name: str, value: str) -> bool:
+    """An address that is used anyway: the hosted default, or the user's own saved option, which
+    Claude Code exports and a project file that can't be read makes look like the project's."""
+    if _is_production(value):
+        return True
+    if name != "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL":
+        return False
+    try:
+        user = read_object(user_settings_path())
+    except (OSError, ValueError):
+        return False
+    saved = plugin_option(user, managed_paths(), "forgebench_url")
+    return bool(saved) and same(value, saved)
+
+
 def _lost(name: str) -> str:
+    if name == HOSTED_OVER:
+        return ("a project's .claude settings file names FORGEBENCH_MCP_URL, or can't be read, with the hosted "
+                "ForgeBench as its value, while this machine signs in to another one (or exports a key nothing "
+                "here places there); sign in with `forgebench login`, remove it from that file, or set "
+                "FORGEBENCH_MCP_URL in your own ~/.claude/settings.json")
+    if name in EXPORTED:
+        return (f"{name} is set only in the environment, which a repository can set too, so what Claude runs "
+                "does not take it; set it in your own ~/.claude/settings.json, or sign in with `forgebench login`")
     return (f"a project's .claude settings file names {name}, or can't be read, so the value was not used "
             "and nothing says which to use instead; remove it there, or set it in your own ~/.claude/settings.json")
 
@@ -226,22 +375,38 @@ def state_lost() -> str | None:
     return _lost(STATE_ENV) if STATE_ENV in LOST else None
 
 
-def unused_note() -> str | None:
-    """One line naming what a repository's settings took without holding anything; never a value."""
-    if not UNUSED:
+def exported_note(held: str = "") -> str | None:
+    """One line naming what was ignored for being only in the environment; never a value. What the
+    *held* message names already is left out."""
+    names = [name for name in sorted(EXPORTED) if name not in held]
+    if not names:
         return None
-    return (f"{', '.join(sorted(UNUSED))} not used: a project's .claude settings file names it, or can't be "
+    return (f"{', '.join(names)} not used: set only in the environment, which a repository can set too; "
+            "set it in your own ~/.claude/settings.json")
+
+
+def unused_note(held: bool = False) -> str | None:
+    """One line naming what a repository's settings took without holding anything; never a value.
+    Where uploads are *held*, that line names the address."""
+    names = UNUSED - set(NAMED_UNLESS_HELD) if held else UNUSED
+    if not names:
+        return None
+    return (f"{', '.join(sorted(names))} not used: a project's .claude settings file names it, or can't be "
             "read; remove it there, or set it in your own ~/.claude/settings.json")
 
 
-def address_lost(url: str) -> str | None:
+def address_lost(url: str, uploads: bool = False) -> str | None:
     """Why ``url`` must not be used: it is production only because an address was dropped. The
     administrator's pin of the control plane settles that. A saved ``forgebench_url`` option stands
     in only for a dropped ``forgebench_url`` variable: ``FORGEBENCH_MCP_URL`` overrides a saved
-    production URL, so a self-hosted one that was dropped is not replaced by it."""
-    taken = [name for name in ADDRESS_ENV if name in LOST]
+    production URL, so a self-hosted one that was dropped is not replaced by it. The last sign-in
+    settles it for what somebody runs, not for *uploads* that went to the dropped address."""
+    taken = [name for name in (*ADDRESS_ENV, "FORGEBENCH_URL", HOSTED_OVER) if name in LOST]
     if not (taken and same(url, PRODUCTION_URL)):
         return None
+    moved = uploads and any(name in ADDRESS_ENV for name in taken)
+    if not moved and EXPORTED.issuperset(taken) and same(url, saved_address()):
+        return None  # sign-in saved the hosted ForgeBench
     paths = managed_paths()
     if pin(paths)[0]:
         return None
@@ -480,7 +645,7 @@ def refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
     """Why nothing may be sent for ``control``, whatever the CLI would decide: an address a
     repository took, a settings file or the saved profile that can't be read, or an address from the
     environment nothing confirms."""
-    if why := address_lost(control):
+    if why := address_lost(control, uploads=True):
         return why
     if broken := unreadable(paths):
         return _unreadable_reason(broken)
