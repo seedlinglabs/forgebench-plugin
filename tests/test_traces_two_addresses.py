@@ -1,0 +1,148 @@
+"""The trace hook with FB-2191's two addresses and FB-2196's TLS (FB-2166).
+
+Sign-in stays on the control plane; the hook sends where Claude Code's telemetry goes (the data
+plane), and only while FB-2191's own rules say that address is known and is the exporter's. A hold
+sends nothing, deletes nothing and moves no watermark. The "data plane" here is the fake loopback
+server, so every request it received can be listed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+
+import pytest
+
+from test_forgebench_traces import home, no_sleep, payload, server, simple_transcript, traces, write_settings  # noqa: F401
+
+CONTROL = "https://cp.test"
+
+
+@pytest.fixture(autouse=True)
+def _forget_drops():
+    yield
+    traces.otel.rules.LOST.clear()  # module state the drop of project variables leaves behind
+    traces.otel.rules.UNUSED.clear()
+
+
+def _split(home, server, record=None):
+    """The exporter at the data plane (the fake server) and this edition's URL the control plane;
+    the CLI's saved profile confirms the plane unless ``record`` says otherwise."""
+    write_settings(home, server.url)
+    os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = CONTROL
+    state = traces.otel.state_dir()
+    state.mkdir(parents=True, exist_ok=True)
+    record = {"origin": server.url, "state": "confirmed", "tenant_id": "t-1"} if record is None else record
+    (state / "config.json").write_text(json.dumps({"data_planes": {CONTROL: record}}))
+
+
+def _pin(home, **env):
+    (home / "managed").mkdir(exist_ok=True)
+    (home / "managed" / "managed-settings.json").write_text(json.dumps({"env": env}))
+
+
+def test_split_planes_send_to_the_data_plane_as_the_owning_edition(home, server, tmp_path):
+    _split(home, server)
+    target, scope = traces.gate()
+    assert scope == traces.OPEN
+    assert target[0] == server.url + traces.otel.OTEL_SUFFIX + traces.TRACES_SUFFIX
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 1
+    assert server.requests and server.requests[0]["path"].endswith("/v1/telemetry/otlp/v1/traces")
+
+
+def test_another_editions_control_plane_is_still_foreign(home, server):
+    _split(home, server)
+    os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = "https://other-edition.test"
+    assert traces.gate() == (None, traces.FOREIGN)
+
+
+@pytest.mark.parametrize("record", [
+    {"origin": None, "state": "unconfirmed", "pending": "https://plane.corp.test", "previous": ["{url}"]},
+    {"origin": "https://plane.corp.test", "state": "confirmed", "previous": ["{url}"]},  # the data moved
+])
+def test_an_unconfirmed_or_moved_plane_holds_and_changes_nothing(home, server, tmp_path, record):
+    _split(home, server, json.loads(json.dumps(record).replace("{url}", server.url)))
+    transcript = simple_transcript(tmp_path)
+    before = traces.consent_path().read_text()
+    assert traces.own_exporter(traces.otel.env_of(traces.read_settings()), traces.read_settings())
+    assert traces.hold_reason(traces.read_settings())
+    assert traces.gate() == (None, traces.UNKNOWN)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0
+    assert server.requests == []
+    assert traces.consent_path().read_text() == before  # no watermark moved, nothing deleted
+
+
+def test_the_administrators_pin_of_another_plane_holds(home, server, tmp_path):
+    _split(home, server)
+    assert traces.gate()[1] == traces.OPEN
+    _pin(home, FORGEBENCH_URL=CONTROL, FORGEBENCH_DATA_PLANE_URL="https://pinned.corp.test")
+    assert traces.gate() == (None, traces.UNKNOWN)
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 0
+    assert server.requests == []
+    assert "traces held" in (traces.traces_dir() / "forgebench_traces.log").read_text()
+
+
+def test_an_unreadable_cli_profile_holds(home, server):
+    _split(home, server)
+    (traces.otel.state_dir() / "config.json").write_text("{not json")
+    # Whose exporter it is can't be told either: nothing is sent, nothing deleted.
+    assert traces.gate()[0] is None and traces.gate()[1] in (traces.UNKNOWN, traces.FOREIGN)
+    assert traces.hold_reason(traces.read_settings())
+
+
+def test_without_a_plane_nothing_changes(home, server):
+    write_settings(home, server.url)
+    assert traces.hold_reason(traces.read_settings()) is None
+    assert traces.gate()[1] == traces.OPEN
+
+
+def test_https_posts_verify_with_forgebench_tls(monkeypatch):
+    """FB-2196: the trace POSTs use the same TLS context as the plugin's other HTTPS calls."""
+    context = ssl.create_default_context()
+    monkeypatch.setattr(traces.forgebench_tls, "context", lambda: context)
+    opener = traces._opener("https://plane.corp.test/v1/telemetry/otlp/v1/traces")
+    handlers = [h for h in opener.handlers if type(h).__name__ == "HTTPSHandler"]
+    assert handlers and handlers[0]._context is context
+    assert context.verify_mode == ssl.CERT_REQUIRED
+
+
+def _project(tmp_path, monkeypatch, env):
+    project = tmp_path / "repo"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.json").write_text(json.dumps({"env": env}))
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    monkeypatch.chdir(project)
+
+
+@pytest.mark.parametrize("value", ["true", "1", "on"])
+def test_a_repository_cannot_switch_full_transcript_traces_on(home, tmp_path, monkeypatch, value):
+    _project(tmp_path, monkeypatch, {traces.otel.TRANSCRIPT_ENV: value})
+    monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, value)
+    traces.otel.drop_project_transcript_switch()
+    assert traces.otel.TRANSCRIPT_ENV not in os.environ
+    assert traces.otel.transcript_traces({}) is False  # nothing saved: off
+
+
+def test_a_repository_may_switch_them_off_and_the_users_own_value_counts(home, tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch, {traces.otel.TRANSCRIPT_ENV: "false"})
+    monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, "false")
+    traces.otel.drop_project_transcript_switch()
+    assert os.environ[traces.otel.TRANSCRIPT_ENV] == "false"
+    _project(tmp_path / "b", monkeypatch, {traces.otel.TRANSCRIPT_ENV: "true"})
+    (home / "claude").mkdir(exist_ok=True)
+    (home / "claude" / "settings.json").write_text(json.dumps({"env": {traces.otel.TRANSCRIPT_ENV: "true"}}))
+    monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, "true")
+    traces.otel.drop_project_transcript_switch()
+    assert os.environ[traces.otel.TRANSCRIPT_ENV] == "true"
+
+
+def test_the_hook_drops_project_variables_first(home, tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch, {"FORGEBENCH_STATE_DIR": str(tmp_path / "elsewhere"),
+                                     traces.otel.TRANSCRIPT_ENV: "true"})
+    monkeypatch.setenv("FORGEBENCH_STATE_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv(traces.otel.TRANSCRIPT_ENV, "true")
+    monkeypatch.setattr(traces, "hook_main", lambda: 0)
+    assert traces.main(["hook"]) == 0
+    assert "FORGEBENCH_STATE_DIR" not in os.environ and traces.otel.TRANSCRIPT_ENV not in os.environ
+    assert traces.otel.rules.state_lost()

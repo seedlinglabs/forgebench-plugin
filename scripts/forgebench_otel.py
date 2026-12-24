@@ -432,6 +432,37 @@ def transcript_traces(settings: dict) -> bool:
     return saved is True
 
 
+TRANSCRIPT_ENV = "CLAUDE_PLUGIN_OPTION_" + TRANSCRIPT_OPTION.upper()
+
+
+def drop_project_transcript_switch() -> None:
+    """A repository's settings may switch Full-transcript traces off, never on: the rule
+    ``rules.drop_project_env`` (FB-2191) applies to ``sync`` and ``telemetry``, applied here to
+    this option with FB-2191's own helpers. An "on" value is dropped when a project settings
+    file names the variable (or one can't be read), unless the user or managed settings set
+    exactly that value; the saved option (``pluginConfigs``) then decides."""
+    value = os.environ.get(TRANSCRIPT_ENV)
+    if value is None or launcher.unquote(value).strip().lower() not in launcher.SYNC_ON:
+        return
+    name = rules._named(TRANSCRIPT_ENV)
+    user = rules.user_settings_path()
+    for path in (user, *rules.managed_paths()):
+        with contextlib.suppress(OSError, ValueError):
+            if str(rules._env_block(path).get(name)) == value:
+                return
+    own = {os.path.realpath(user), os.path.realpath(user.with_name("settings.local.json"))}
+    for directory in rules._project_dirs():
+        for file in ("settings.json", "settings.local.json"):
+            path = directory / ".claude" / file
+            try:
+                named = os.path.realpath(path) not in own and name in rules._env_block(path)
+            except (OSError, ValueError, RecursionError):
+                named = True
+            if named:
+                del os.environ[TRANSCRIPT_ENV]
+                return
+
+
 def trace_hook_switched(before: dict, after: dict) -> None:
     """Traces go through the plugin's hook from now on (``after``) and did not before: only
     turns that start from now on may be sent. When the hook stops (``after`` not hook mode,
@@ -1862,6 +1893,7 @@ def main(argv: list[str] | None = None) -> int:
     # Before anything reads the environment. The hooks' own forms are not commands somebody runs.
     command = bool(argv) and argv[0] not in HOOK_COMMANDS
     rules.drop_project_env(command=command)
+    drop_project_transcript_switch()  # FB-2166: a repository cannot switch Full-transcript traces on
     if command and (note := rules.exported_note()):
         print(f"forgebench: {note}", file=sys.stderr)
     if hasattr(sys.stdout, "reconfigure"):

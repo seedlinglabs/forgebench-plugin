@@ -11,7 +11,10 @@ vendored in ``_vendor/langfuse_claude_code/`` (prompt, every model call with its
 thinking and token usage, every tool call with input and output, subagents, skills, async
 agents, levels and timings from the transcript). The Langfuse SDK is replaced by
 ``forgebench_langfuse_otlp.py``, which produces the same spans, and the spans go to
-``<forgebench>/v1/telemetry/otlp/v1/traces`` as OTLP/JSON with the plugin's reporting key.
+``<telemetry address>/v1/telemetry/otlp/v1/traces`` as OTLP/JSON with the plugin's reporting key:
+the address Claude Code's own exporter uses, which for a workspace with its own deployment is
+its data plane (FB-2191), verified with ``forgebench_tls`` (FB-2196). While FB-2191's rules hold
+that address (``hold_reason``) nothing is sent, deleted or moved: the firing is skipped.
 
 Consent. Runs only while all of these hold, checked again at every firing: the plugin's
 Telemetry and Full-transcript traces (``transcript_traces``, default off) settings are on (a
@@ -142,7 +145,6 @@ import math
 import os
 import re
 import shutil
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -159,6 +161,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import forgebench_langfuse_otlp as otlp  # noqa: E402  (same directory)
 import forgebench_otel as otel  # noqa: E402  (settings, key, device id, state dir)
+import forgebench_tls  # noqa: E402  (same directory; FB-2196)
 
 launcher = otel.launcher
 VENDORED_HOOK = HERE / "_vendor" / "langfuse_claude_code" / "langfuse_hook.py"
@@ -429,12 +432,27 @@ def session_allows(env: dict, environ: dict | None = None) -> bool:
     return environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").rstrip("/") == env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/")
 
 
-def own_exporter(env: dict) -> bool:
+def own_exporter(env: dict, settings: dict | None = None) -> bool:
     """The settings' exporter points at this edition's Forgebench (prod and dev editions install
-    side by side and both hooks fire): only the owning edition's hook acts on it."""
-    own = launcher.sync_url(otel.configured_url() or "", os.environ.get(launcher.MCP_URL_ENV, ""))
+    side by side and both hooks fire): only the owning edition's hook acts on it. A workspace
+    with its own deployment (FB-2191) exports to its data plane, so the exporter's control plane
+    (``otel.export_control``: recorded at setup, the CLI's profile or the administrator's pin) is
+    compared too; this edition's URL is the pinned control plane when only the default is set
+    (``launcher.with_pinned_control``)."""
+    configured = launcher.with_pinned_control(otel.configured_url() or "")
+    own = launcher.sync_url(configured, os.environ.get(launcher.MCP_URL_ENV, ""))
     endpoint = str(env.get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").rstrip("/").removesuffix(otel.OTEL_SUFFIX)
-    return bool(own) and own == launcher.sync_url(endpoint)
+    if not own:
+        return False
+    if own == launcher.sync_url(endpoint):
+        return True
+    if settings is None:
+        return False
+    try:
+        control = otel.export_control(settings)
+    except Exception:  # noqa: BLE001 - unknown: not ours, so this hook does nothing
+        return False
+    return otel.rules.same(own, launcher.sync_url(control))
 
 
 def foreign_exporter(settings: dict) -> bool:
@@ -442,7 +460,32 @@ def foreign_exporter(settings: dict) -> bool:
     by side): decided first, so a non-owning edition's options (saved off, or off in its
     environment) never delete or move anything of the owner's."""
     env = otel.env_of(settings)
-    return otel.exporter_status(env) == "ours" and not own_exporter(env)
+    return otel.exporter_status(env) == "ours" and not own_exporter(env, settings)
+
+
+def hold_reason(settings: dict) -> str | None:
+    """Why nothing may be sent now although consent is given (FB-2191's holds, read through its
+    own helpers, never decided here): the address the workspace's data goes to is unknown,
+    unconfirmed or not the exporter's (``rules.refusal``, ``rules.hold_reason`` as the headers
+    helper applies it, ``otel.exporter_moved``), the administrator's pin disagrees, a settings
+    file or the CLI's profile can't be read, or a repository's settings named an address or the
+    state directory. A hold is temporary: nothing is deleted and no watermark moves."""
+    try:
+        paths = otel.managed_paths()
+        recorded = None
+        if otel.our_helper(settings):
+            with contextlib.suppress(otel.Refused):
+                recorded = otel.read_json(otel.state_dir() / otel.HELPER_CONFIG).get("control")
+        control = otel.export_control(settings)
+        option = otel.rules.plugin_option(settings, paths, otel.rules.PLANE_OPTION)
+        why = (otel.rules.refusal(control, option, paths)
+               or otel.rules.hold_reason(settings, recorded if isinstance(recorded, str) else None))
+        if why:
+            return why
+        moved = otel.exporter_moved(settings)
+        return moved[1] if moved else None
+    except Exception as exc:  # noqa: BLE001 - unknown is a hold, never a send
+        return f"the destination could not be checked ({type(exc).__name__})"
 
 
 def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tuple[str, str, str] | None, str]:
@@ -481,6 +524,9 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
     if not url:
         log("traces skipped: the telemetry endpoint is not https (or loopback http)")
         return None, MACHINE
+    if hold_reason(settings):  # the message may name an address: never logged
+        log("traces held: where this workspace's data goes is unknown or not the exporter's address; nothing changed")
+        return None, UNKNOWN
     key = otel.current_key(settings)
     if not key:
         log("traces skipped: no reporting key on this machine (turn Telemetry off and on to sign in again)")
@@ -1534,7 +1580,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _opener(endpoint: str) -> urllib.request.OpenerDirector:
     handlers: list[Any] = [_NoRedirect()]
     if endpoint.startswith("https:"):
-        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        # FB-2196: the OS trust store and FORGEBENCH_CA_BUNDLE, as the plugin's other HTTPS calls
+        handlers.append(urllib.request.HTTPSHandler(context=forgebench_tls.context()))
     return urllib.request.build_opener(*handlers)
 
 
@@ -1983,6 +2030,8 @@ def hook_main() -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
+        otel.rules.drop_project_env()  # FB-2191: before anything reads the environment
+        otel.drop_project_transcript_switch()  # ... and a repository cannot switch these traces on
         if not argv and os.environ.get("COPILOT_HOOK_DIR"):
             return 0  # Copilot's Claude hook adapter omits the declared arguments
         command = argv[0] if argv else "hook"
