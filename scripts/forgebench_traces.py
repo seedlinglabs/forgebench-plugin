@@ -527,7 +527,8 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
       off only there, other telemetry settings). This session sends nothing; nothing is deleted.
     - FOREIGN: the exporter belongs to another edition of the plugin: this hook does nothing
       (checked before anything else). When whose it is can't be told (``owner_held``), the
-      firing is held instead: UNKNOWN, with the held line logged.
+      firing is held instead: UNKNOWN, with the held line logged. Either way, an option saved off
+      in this edition's own entry is recorded for this edition only (``note_unowned_off``).
     - UNKNOWN: the settings cannot be read right now, or there is no key: skip this firing only.
     """
     settings = read_settings() if settings is None else settings
@@ -535,8 +536,10 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
         log("traces skipped: the settings file cannot be read right now; nothing changed")
         return None, UNKNOWN
     if foreign_exporter(settings):
+        note_unowned_off(settings)
         return None, FOREIGN
     if owner_held(settings):
+        note_unowned_off(settings)
         return None, UNKNOWN
     states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
     if SAVED_OFF in states:
@@ -643,23 +646,28 @@ def marks_dir() -> Path:
     return traces_dir() / MARKS
 
 
-# A side record is an empty file whose name holds the moment: ``<ns>-<c|o>-<session tag|m>-<rand>.json``
-# (``c``: the gate was found closed; ``m``: machine-wide), so merging one never opens it.
-MARK_NAME = re.compile(r"^(\d{1,20})-([co])-([0-9a-f]{16}|m)-[0-9a-f]{8}\.json\Z", re.ASCII)
+# A side record is an empty file whose name holds the moment: ``<ns>-<c|o|e>-<session or edition tag|m>-<rand>.json``
+# (``c``: the gate was found closed; ``m``: machine-wide; ``e``: an edition's own off,
+# ``note_unowned_off``), so merging one never opens it.
+MARK_NAME = re.compile(r"^(\d{1,20})-([coe])-([0-9a-f]{16}|m)-[0-9a-f]{8}\.json\Z", re.ASCII)
 MARKS_PER_HOLDER = 200  # a synchronous holder removes at most this many (merged again: idempotent)
 MARK_JUNK_AGE = 300  # anything else in ``consent-marks/`` (set aside, not ours) goes after this
 
 
-def write_mark(at: float, session_tag: str | None = None, closed: bool = False) -> None:
+def write_mark(at: float, session_tag: str | None = None, closed: bool = False, edition: bool = False) -> None:
     """The consent lock was busy on a synchronous hook path: the moment (a watermark move, and
     whether the gate was found closed) is written as its own empty file, created atomically
     under its final name and without the lock, and merged into ``consent.json`` by the next
-    holder of the lock (``consent_record``)."""
+    holder of the lock (``consent_record``). ``edition``: ``session_tag`` is an edition's tag and
+    the moment its own option was found saved off (``note_unowned_off``)."""
     directory = private_dir(marks_dir())
     moment = _finite(at)
     moment = time.time() if moment is None else min(max(moment, 0.0), 1e10)
     tag = session_tag if session_tag and re.fullmatch(r"[0-9a-f]{16}", session_tag) else "m"
-    name = f"{int(moment * 1e9):020d}-{'c' if closed else 'o'}-{tag}-{uuid.uuid4().hex[:8]}.json"
+    if edition and tag == "m":
+        return  # never: an edition's record always has its tag
+    kind = "e" if edition else "c" if closed else "o"
+    name = f"{int(moment * 1e9):020d}-{kind}-{tag}-{uuid.uuid4().hex[:8]}.json"
     os.close(os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
     log("consent lock busy: the moment was recorded beside it, merged later")
 
@@ -706,8 +714,12 @@ def _merge_marks(data: dict, clock: float) -> list[Path]:
             _sweep_mark_junk(entry, clock)
     marks.sort()
     for at_ns, _, match in marks:
+        if match[2] == "e":
+            if match[3] != "m":
+                _note_edition_off(data, match[3], at_ns / 1e9, clock)
+            continue
         _apply_bump(data, at_ns / 1e9, None if match[3] == "m" else match[3], match[2] == "c", clock)
-    if any(match[3] != "m" for _, _, match in marks):
+    if any(match[3] != "m" and match[2] != "e" for _, _, match in marks):
         _prune_sessions(data, clock)
     return [marks_dir() / name for _, name, _ in marks]
 
@@ -799,6 +811,67 @@ def _prune_sessions(data: dict, clock: float) -> None:
     data["sessions"] = {k: v for k, v in _sessions(data).items() if _number(v) > clock - LOCK_MAX_AGE}
 
 
+EDITIONS = "editions"  # in consent.json: per edition tag, the last moment its own option was found saved off
+
+
+def edition_tag() -> str:
+    """Names this edition (``otel.own_plugin_entry``) in ``consent.json``: prod and dev share one
+    configuration's folder."""
+    return hashlib.sha256(f"forgebench-edition\0{otel.own_plugin_entry()}".encode()).hexdigest()[:16]
+
+
+def _note_edition_off(data: dict, tag: str, at: float, clock: float) -> None:
+    """``tag``'s own option was found saved off at ``at`` (kept: the latest such moment, at most
+    ``clock``). The machine record is not touched: the exporter may be another edition's."""
+    editions = data.get(EDITIONS) if isinstance(data.get(EDITIONS), dict) else {}
+    at = min(at, clock)
+    previous = _finite(editions.get(tag))
+    editions[tag] = at if previous is None else max(min(previous, clock), at)
+    data[EDITIONS] = editions
+
+
+def _fold_edition_off(data: dict, clock: float) -> None:
+    """An open check of this edition: an off of its own recorded while it could not act
+    (``note_unowned_off``) closes the machine record at that moment, so the reopen that follows
+    dates consent from the save on (``_reopen``). It is this edition's exporter now, so its own
+    record applies to the machine. A value that is not a number counts as now (fail closed)."""
+    editions, tag = data.get(EDITIONS), edition_tag()
+    if not isinstance(editions, dict) or tag not in editions:
+        return
+    at = _finite(editions.pop(tag))
+    if not editions:
+        data.pop(EDITIONS, None)
+    _set_closed(data, clock if at is None else min(at, clock), clock)
+
+
+def note_unowned_off(settings: dict, now: float | None = None) -> None:
+    """The gate stopped before its saved-off check: the exporter is another edition's
+    (FOREIGN) or whose it is can't be told (``owner_held``). Nothing of the machine's is moved
+    or deleted then, but an option saved off in this edition's own entry is still the user's
+    choice for this edition: its moment is recorded under this edition's tag only, and folded
+    into the machine record at this edition's next open check (``_fold_edition_off``). Without
+    it, a turn typed while saved off would be sent once the exporter is this edition's again
+    and the option saved on (review F2). On a machine that never ran the trace hook nothing is
+    written. Synchronous hook paths: the lock is tried briefly; busy, a side record is written.
+    Never raises (it runs in the synchronous hook): a failure is logged."""
+    if not traces_dir().exists():
+        return
+    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    if SAVED_OFF not in states:
+        return
+    now = time.time() if now is None else now
+    try:
+        with private_umask():
+            tag = edition_tag()
+            try:
+                with consent_record(PROMPT_LOCK_TIMEOUT) as data:
+                    _note_edition_off(data, tag, now, time.time())
+            except TimeoutError:
+                write_mark(now, tag, edition=True)
+    except Exception as exc:  # noqa: BLE001 - a hook never fails
+        log(f"could not record the saved off: {type(exc).__name__}")
+
+
 def bump_watermark(session_id: str | None = None, now: float | None = None, closed: bool = False,
                    timeout: float = PROMPT_LOCK_TIMEOUT) -> float:
     """Record that consent was missing at ``now`` (machine-wide, or for one session). Turns
@@ -843,9 +916,11 @@ def note_turn_start(now: float | None = None) -> None:
             clock = time.time()
             if scope == MACHINE:
                 _set_closed(data, now, clock)
-            elif data.get("closed"):
-                machine, _ = _mark(data.get("not_before"), clock, 0.0)
-                data["not_before"] = max(machine, _reopen(data, clock))
+            else:
+                _fold_edition_off(data, clock)
+                if data.get("closed"):
+                    machine, _ = _mark(data.get("not_before"), clock, 0.0)
+                    data["not_before"] = max(machine, _reopen(data, clock))
     except TimeoutError:
         if scope == MACHINE:
             write_mark(now, None, closed=True)
@@ -862,6 +937,7 @@ def watermark(session_id: str) -> float:
     with consent_record() as data:
         clock = time.time()
         machine, repaired = _mark(data.get("not_before"), clock, settings_saved_at(clock))
+        _fold_edition_off(data, clock)
         if data.get("closed"):
             machine, repaired = max(machine, _reopen(data, clock)), True
         if repaired:
@@ -1982,14 +2058,17 @@ def telemetry_on() -> bool:
 def cheap_state() -> str:
     """ON (start the worker), SAVED_OFF (the saved settings say off: delete now), STALE_OFF (off
     only in this process's environment: this session's watermark moves), FOREIGN (another
-    edition's exporter: nothing at all, decided first) or UNKNOWN (unreadable settings, or held
-    because whose exporter it is can't be told: ``owner_held``)."""
+    edition's exporter: nothing of the machine's, decided first) or UNKNOWN (unreadable settings,
+    or held because whose exporter it is can't be told: ``owner_held``). With FOREIGN or held, an
+    option saved off in this edition's own entry is recorded for this edition (``note_unowned_off``)."""
     settings = read_settings()
     if settings is None:
         return UNKNOWN
     if foreign_exporter(settings):
+        note_unowned_off(settings)
         return FOREIGN
     if owner_held(settings):
+        note_unowned_off(settings)
         return UNKNOWN  # held: nothing deleted, no watermark moves
     states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
     return SAVED_OFF if SAVED_OFF in states else STALE_OFF if STALE_OFF in states else ON

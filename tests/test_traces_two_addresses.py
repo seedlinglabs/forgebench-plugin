@@ -11,10 +11,12 @@ from __future__ import annotations
 import json
 import os
 import ssl
+import time
 
 import pytest
 
-from test_forgebench_traces import home, no_sleep, payload, server, simple_transcript, traces, write_settings  # noqa: F401
+from test_forgebench_traces import (_saved_transcript_option, append_turn, home, no_sleep, payload,  # noqa: F401
+                                    sent_prompts, server, simple_transcript, traces, write_settings)
 
 CONTROL = "https://cp.test"
 
@@ -110,7 +112,11 @@ def test_an_unreadable_cli_profile_holds_a_static_exporter_at_the_telemetry_path
     assert traces.run(payload(transcript), sleep=no_sleep) == 0
     assert traces.hook_main() == 0
     assert server.requests == []
-    assert traces.consent_path().read_text() == before  # no watermark moved, nothing deleted
+    after = json.loads(traces.consent_path().read_text())
+    recorded = after.pop(traces.EDITIONS, None)
+    assert after == json.loads(before)  # no machine watermark moved, nothing deleted
+    # an off saved in this edition's own entry is recorded for this edition only (review F2)
+    assert (recorded is not None) is saved_off and (not recorded or set(recorded) == {traces.edition_tag()})
     assert _held_lines() >= 3
 
 
@@ -238,3 +244,98 @@ def test_the_switch_reader_matches_the_drop_for_every_shape():
     for value in REPOSITORY_VALUES + ["", "false", '"false"', "yes", " 'on' ", "\"'\"", "${X}"]:
         drop_reads_on = value.strip().strip("'\"").lower() in traces.otel.rules.ON
         assert traces.otel.switch_word_on(value) is drop_reads_on, value
+
+
+# Review F2: the gate stops at FOREIGN or at a hold (``owner_held``) before its saved-off check, so an
+# off saved while the exporter was another edition's, or while whose it is couldn't be told, was
+# never recorded: a turn typed then was sent once the exporter was this edition's and the option
+# saved on again.
+def _not_own(how):
+    if how == "held":
+        (traces.otel.state_dir() / "config.json").write_text("{not json")  # the CLI's profile unreadable
+    elif how == "unlisted":
+        (traces.otel.state_dir() / "config.json").write_text(json.dumps({"data_planes": {}}))
+    else:  # this edition's URL is another deployment's
+        os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = "https://other-edition.test"
+
+
+@pytest.mark.parametrize("how", ["held", "unlisted", "url"])
+def test_a_turn_typed_while_saved_off_and_not_own_is_never_sent(home, server, tmp_path, how):
+    _split(home, server)
+    profile = (traces.otel.state_dir() / "config.json").read_text()
+    transcript = simple_transcript(tmp_path)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 1  # turn 1 sent
+    sent = len(sent_prompts(server))
+    _not_own(how)
+    _saved_transcript_option(home, False)  # the user opts out
+    assert traces.gate()[1] in (traces.FOREIGN, traces.UNKNOWN)
+    time.sleep(0.05)
+    append_turn(transcript, 2, time.time())  # typed while saved off
+    traces.note_turn_start()
+    assert traces.hook_main() == 0
+    traces.run(payload(transcript), sleep=no_sleep)
+    time.sleep(0.05)
+    _saved_transcript_option(home, True)  # opts in again
+    (traces.otel.state_dir() / "config.json").write_text(profile)
+    os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = CONTROL
+    append_turn(transcript, 3, time.time() + 0.5)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server)[sent:] == ["Prompt 3."]
+    assert traces.EDITIONS not in json.loads(traces.consent_path().read_text())  # folded at the open check
+
+
+def test_a_hold_with_the_options_on_still_sends_its_turns_afterwards(home, server, tmp_path):
+    """Unchanged: a hold is temporary; with consent on, the turns typed during it are sent after."""
+    _split(home, server)
+    profile = (traces.otel.state_dir() / "config.json").read_text()
+    transcript = simple_transcript(tmp_path)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 1
+    sent = len(sent_prompts(server))
+    _not_own("held")
+    append_turn(transcript, 2, time.time())
+    traces.note_turn_start()
+    assert traces.run(payload(transcript), sleep=no_sleep) == 0
+    assert traces.EDITIONS not in json.loads(traces.consent_path().read_text())
+    (traces.otel.state_dir() / "config.json").write_text(profile)
+    append_turn(transcript, 3, time.time() + 0.5)
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server)[sent:] == ["Prompt 2.", "Prompt 3."]
+
+
+def test_another_editions_off_never_moves_this_editions_watermark(home, server, tmp_path, monkeypatch):
+    """The record is per edition: the exporter's owner keeps sending while the other edition is off."""
+    write_settings(home, server.url)
+    transcript = simple_transcript(tmp_path)
+    assert traces.run(payload(transcript), sleep=no_sleep) == 1
+    with traces.consent_record() as data:
+        traces._note_edition_off(data, "0" * 16, time.time() + 0.2, time.time() + 1)  # another edition
+    before = json.loads(traces.consent_path().read_text())
+    time.sleep(0.3)
+    append_turn(transcript, 2, time.time() - 0.2)  # started while the other edition was off
+    traces.run(payload(transcript), sleep=no_sleep)
+    assert sent_prompts(server)[-1] == "Prompt 2."
+    after = json.loads(traces.consent_path().read_text())
+    assert after[traces.EDITIONS] == before[traces.EDITIONS] and not after.get("closed")
+
+
+def test_a_busy_lock_records_the_editions_off_beside_it(home, server, tmp_path, monkeypatch):
+    _split(home, server)
+    traces.private_dir(traces.traces_dir())
+    _not_own("url")
+    _saved_transcript_option(home, False)
+    with traces.file_lock(traces.traces_dir() / "locks" / "consent.lock", 5):
+        assert traces.cheap_state() == traces.FOREIGN
+    marks = [p.name for p in traces.marks_dir().iterdir()]
+    assert len(marks) == 1 and traces.MARK_NAME.match(marks[0])[2] == "e"
+    assert f"-e-{traces.edition_tag()}-" in marks[0]
+    with traces.consent_record() as data:
+        assert set(data[traces.EDITIONS]) == {traces.edition_tag()}
+    assert not list(traces.marks_dir().iterdir())
+
+
+def test_an_edition_mark_never_closes_the_machine_record(home):
+    traces.private_dir(traces.traces_dir())
+    traces.write_mark(time.time() - 5, "a" * 16, edition=True)
+    traces.write_mark(time.time() - 5, None, edition=True)  # no tag: nothing written
+    with traces.consent_record() as data:
+        assert data == {traces.EDITIONS: {"a" * 16: pytest.approx(time.time() - 5, abs=1)}}
