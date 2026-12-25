@@ -97,7 +97,7 @@ def test_traces_on_run_by_the_person_may_still_change_the_mode(home, data, new_s
 
 
 @pytest.mark.parametrize("mode, expected", [("off", "otel"),
-                                            ("local", "otel")])  # disable leaves local as off (FB-911, as on develop)
+                                            ("local", "both")])  # disable keeps local (FB-2429), enable adds otel
 def test_enable_again_as_the_warning_says_changes_the_mode(home, data, new_server, capsys, monkeypatch,
                                                            mode, expected):
     native = _hook_on(new_server, home, capsys, monkeypatch)
