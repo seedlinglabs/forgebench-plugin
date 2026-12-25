@@ -1,0 +1,1352 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.46.2"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "<random uuid4 per process>"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "unknown_service:python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "langfuse-sdk",
+            "version": "4.18.0",
+            "attributes": [
+              {
+                "key": "public_key",
+                "value": {
+                  "stringValue": "pk-lf-golden"
+                }
+              }
+            ]
+          },
+          "spans": [
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000001",
+              "parentSpanId": "8c3d3f6420c2109f",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800800000000000",
+              "endTimeUnixNano": "1784800955000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Run the two-agent verification workflow.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 40}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "3"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.cwd",
+                  "value": {
+                    "stringValue": "/repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.project",
+                  "value": {
+                    "stringValue": "repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.git_branch",
+                  "value": {
+                    "stringValue": "main"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Both workflow agents completed; claims A and B hold.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000002",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800800000000000",
+              "endTimeUnixNano": "1784800805000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Run the two-agent verification workflow.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Launching the verification workflow.\", \"tool_calls\": [{\"id\": \"toolu_workflow_launch\", \"type\": \"function\", \"function\": {\"name\": \"Workflow\"}}]}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 320, \"cache_read_input_tokens\": 12000, \"cache_creation_input_tokens\": 450}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 36}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000003",
+              "parentSpanId": "1000000000000001",
+              "name": "Tool: Workflow",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800805000000000",
+              "endTimeUnixNano": "1784800915000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"script\": \"phase('Verify')\\nawait parallel([() => agent('Verify claim A'), () => agent('Verify claim B')])\\n\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_name",
+                  "value": {
+                    "stringValue": "Workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_id",
+                  "value": {
+                    "stringValue": "toolu_workflow_launch"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.output_meta",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 190}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_run_id",
+                  "value": {
+                    "stringValue": "wf_test001"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_name",
+                  "value": {
+                    "stringValue": "verify-claims"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_agent_count",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "Workflow launched in background. Task ID: wtest001\nSummary: Two-agent verification workflow\nRun ID: wf_test001\n\nYou will be notified when it completes. Use /workflows to watch live progress."
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "100000000000000c",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800808000000000",
+              "endTimeUnixNano": "1784800815000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Run the two-agent verification workflow.\"}, {\"role\": \"assistant\", \"content\": \"Launching the verification workflow.\", \"tool_calls\": [{\"id\": \"toolu_workflow_launch\", \"type\": \"function\", \"function\": {\"name\": \"Workflow\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_workflow_launch\", \"tool_name\": \"Workflow\", \"output\": \"Workflow launched in background. Task ID: wtest001\\nSummary: Two-agent verification workflow\\nRun ID: wf_test001\\n\\nYou will be notified when it completes. Use /workflows to watch live progress.\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"The verification workflow is running in the background; I'll summarize the findings when it completes.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 180, \"cache_read_input_tokens\": 12450, \"cache_creation_input_tokens\": 120}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 102}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 3}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000004",
+              "parentSpanId": "1000000000000003",
+              "name": "Workflow agent: verify-claims/r1",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800812000000000",
+              "endTimeUnixNano": "1784800890000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Verify claim A.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.agent_type",
+                  "value": {
+                    "stringValue": "workflow-subagent"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "agent-r1.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 15}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_run_id",
+                  "value": {
+                    "stringValue": "wf_test001"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_agent_id",
+                  "value": {
+                    "stringValue": "r1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_name",
+                  "value": {
+                    "stringValue": "verify-claims"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_agent_result",
+                  "value": {
+                    "stringValue": "{\"verdict\": \"claim A holds\", \"confidence\": \"high\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Claim A holds.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000005",
+              "parentSpanId": "1000000000000004",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800812000000000",
+              "endTimeUnixNano": "1784800845000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Verify claim A.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Examining claim A against the sources.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 210, \"cache_creation_input_tokens\": 260}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 38}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000007",
+              "parentSpanId": "1000000000000003",
+              "name": "Workflow agent: verify-claims/r2",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800813000000000",
+              "endTimeUnixNano": "1784800915000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Verify claim B.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.agent_type",
+                  "value": {
+                    "stringValue": "workflow-subagent"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "agent-r2.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 15}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_run_id",
+                  "value": {
+                    "stringValue": "wf_test001"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_agent_id",
+                  "value": {
+                    "stringValue": "r2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_name",
+                  "value": {
+                    "stringValue": "verify-claims"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.workflow_agent_result",
+                  "value": {
+                    "stringValue": "{\"verdict\": \"claim B holds\", \"confidence\": \"high\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"{\\\"verdict\\\": \\\"claim B holds\\\", \\\"confidence\\\": \\\"high\\\"}\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000008",
+              "parentSpanId": "1000000000000007",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800813000000000",
+              "endTimeUnixNano": "1784800905000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Verify claim B.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Claim B checks out against the sources; recording the structured verdict.\", \"tool_calls\": [{\"id\": \"toolu_wf_r2_so_1\", \"type\": \"function\", \"function\": {\"name\": \"StructuredOutput\"}}]}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 316, \"cache_read_input_tokens\": 2800, \"input_cache_creation_5m\": 300}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 73}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.speed",
+                  "value": {
+                    "stringValue": "standard"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000006",
+              "parentSpanId": "1000000000000004",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800845000000000",
+              "endTimeUnixNano": "1784800890000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Verify claim A.\"}, {\"role\": \"assistant\", \"content\": \"Examining claim A against the sources.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Claim A holds.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 340, \"cache_read_input_tokens\": 3200, \"cache_creation_input_tokens\": 180}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 14}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 2}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "1000000000000009",
+              "parentSpanId": "1000000000000007",
+              "name": "Tool: StructuredOutput",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800905000000000",
+              "endTimeUnixNano": "1784800907000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.level",
+                  "value": {
+                    "stringValue": "ERROR"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.status_message",
+                  "value": {
+                    "stringValue": "Output does not match required schema: root: must have required property 'verdict'"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"input\": \"{\\\"claim\\\": \\\"B\\\", \\\"verdict\\\": \\\"holds\\\"}\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_name",
+                  "value": {
+                    "stringValue": "StructuredOutput"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_id",
+                  "value": {
+                    "stringValue": "toolu_wf_r2_so_1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.output_meta",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 82}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "Output does not match required schema: root: must have required property 'verdict'"
+                  }
+                }
+              ],
+              "status": {
+                "message": "Output does not match required schema: root: must have required property 'verdict'",
+                "code": "STATUS_CODE_ERROR"
+              },
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "100000000000000a",
+              "parentSpanId": "1000000000000007",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800907000000000",
+              "endTimeUnixNano": "1784800912000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Verify claim B.\"}, {\"role\": \"assistant\", \"content\": \"Claim B checks out against the sources; recording the structured verdict.\", \"tool_calls\": [{\"id\": \"toolu_wf_r2_so_1\", \"type\": \"function\", \"function\": {\"name\": \"StructuredOutput\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_wf_r2_so_1\", \"tool_name\": \"StructuredOutput\", \"output\": \"Output does not match required schema: root: must have required property 'verdict'\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_wf_r2_so_2\", \"type\": \"function\", \"function\": {\"name\": \"StructuredOutput\"}}]}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 273, \"cache_read_input_tokens\": 3100, \"input_cache_creation_5m\": 180}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 0}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.speed",
+                  "value": {
+                    "stringValue": "standard"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 3}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "100000000000000b",
+              "parentSpanId": "1000000000000007",
+              "name": "Tool: StructuredOutput",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800912000000000",
+              "endTimeUnixNano": "1784800915000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"verdict\": \"claim B holds\", \"confidence\": \"high\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_name",
+                  "value": {
+                    "stringValue": "StructuredOutput"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_id",
+                  "value": {
+                    "stringValue": "toolu_wf_r2_so_2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.output_meta",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 39}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "Structured output provided successfully"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "b11c2c665c82a912c0a83800153902ee",
+              "spanId": "100000000000000d",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1784800940100000000",
+              "endTimeUnixNano": "1784800955000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-workflow"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Run the two-agent verification workflow.\"}, {\"role\": \"assistant\", \"content\": \"Launching the verification workflow.\", \"tool_calls\": [{\"id\": \"toolu_workflow_launch\", \"type\": \"function\", \"function\": {\"name\": \"Workflow\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_workflow_launch\", \"tool_name\": \"Workflow\", \"output\": \"Workflow launched in background. Task ID: wtest001\\nSummary: Two-agent verification workflow\\nRun ID: wf_test001\\n\\nYou will be notified when it completes. Use /workflows to watch live progress.\"}]}, {\"role\": \"assistant\", \"content\": \"The verification workflow is running in the background; I'll summarize the findings when it completes.\"}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_workflow_launch\", \"tool_name\": \"Workflow\", \"output\": \"{\\\"findings\\\":[{\\\"verdict\\\":\\\"claim A holds\\\"},{\\\"verdict\\\":\\\"claim B holds\\\"}]}\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Both workflow agents completed; claims A and B hold.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 2, \"output\": 240, \"cache_read_input_tokens\": 13500, \"cache_creation_input_tokens\": 510}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 52}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.speed",
+                  "value": {
+                    "stringValue": "standard"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 5}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

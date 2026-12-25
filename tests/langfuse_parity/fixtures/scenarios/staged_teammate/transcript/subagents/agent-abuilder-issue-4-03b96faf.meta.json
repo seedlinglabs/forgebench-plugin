@@ -1,0 +1,1 @@
+{"agentType": "builder-issue-4", "description": "Build issue 4", "name": "builder-issue-4", "spawnDepth": 0, "model": "sonnet", "taskKind": "in_process_teammate", "teamName": "session-test", "color": "blue", "planModeRequired": false, "permissionMode": "default"}

@@ -1,0 +1,300 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.46.2"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "<random uuid4 per process>"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "unknown_service:python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "langfuse-sdk",
+            "version": "4.18.0",
+            "attributes": [
+              {
+                "key": "public_key",
+                "value": {
+                  "stringValue": "pk-lf-golden"
+                }
+              }
+            ]
+          },
+          "spans": [
+            {
+              "traceId": "f458345ff9f85522a7d5cba73f1a2ebd",
+              "spanId": "1000000000000001",
+              "parentSpanId": "8c3d3f6420c2109f",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225600000000000",
+              "endTimeUnixNano": "1767225602000000000",
+              "attributes": [
+                {
+                  "key": "user.id",
+                  "value": {
+                    "stringValue": "golden-user@example.test"
+                  }
+                },
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-simple"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "team-a"
+                        },
+                        {
+                          "stringValue": "ci"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Say hello.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-simple"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 10}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.cwd",
+                  "value": {
+                    "stringValue": "/repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.project",
+                  "value": {
+                    "stringValue": "repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.git_branch",
+                  "value": {
+                    "stringValue": "feature/test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Hello\\nfrom Claude Code.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "f458345ff9f85522a7d5cba73f1a2ebd",
+              "spanId": "1000000000000002",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1767225600000000000",
+              "endTimeUnixNano": "1767225602000000000",
+              "attributes": [
+                {
+                  "key": "user.id",
+                  "value": {
+                    "stringValue": "golden-user@example.test"
+                  }
+                },
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-simple"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "team-a"
+                        },
+                        {
+                          "stringValue": "ci"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Say hello.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Hello\\nfrom Claude Code.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 10, \"output\": 5}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 23}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

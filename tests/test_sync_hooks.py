@@ -53,7 +53,10 @@ WAIT_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgeb
              "args": ["wait-sign-in"], "asyncRewake": True, "timeout": 360}
 ANNOUNCE_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_otel.py",
                  "args": ["announce"], "timeout": 10}
-TELEMETRY_HOOKS = (SETTING_HOOK, WAIT_HOOK, ANNOUNCE_HOOK)
+# FB-2166: each turn's trace, sent from the transcript on Stop and SessionEnd (detached).
+TRACES_HOOK = {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/scripts/forgebench_traces.py",
+               "args": ["hook"], "timeout": 10}
+TELEMETRY_HOOKS = (SETTING_HOOK, WAIT_HOOK, ANNOUNCE_HOOK, TRACES_HOOK)
 
 
 
@@ -84,12 +87,21 @@ def test_session_start_applies_the_telemetry_setting():
     assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
 
 
+def test_traces_hook_runs_on_stop_and_session_end_only():
+    groups = _json("hooks/hooks.json")["hooks"]
+    where = sorted(event for event, gs in groups.items() for g in gs for hook in g["hooks"] if hook == TRACES_HOOK)
+    assert where == ["SessionEnd", "Stop"]
+    assert [h for g in groups["Stop"] for h in g["hooks"]] == [TRACES_HOOK]  # no sync on Stop
+    script = PLUGIN / "scripts" / "forgebench_traces.py"
+    assert os.access(script, os.X_OK) and script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
+
+
 # --- manifests -----------------------------------------------------------------------------------
 
 
 def test_only_the_three_default_sync_hooks():
     entries = _hook_entries()
-    assert set(entries) == {"SessionStart", "SessionEnd", "PostToolUse"}  # no Stop (--on-stop) etc.
+    assert set(entries) == {"SessionStart", "SessionEnd", "PostToolUse"}  # no sync on Stop (--on-stop) etc.
     for event, [entry] in entries.items():
         assert entry["matcher"] == ("Skill" if event == "PostToolUse" else None), event
     flat = json.dumps(_json("hooks/hooks.json"))
@@ -114,11 +126,14 @@ def test_hooks_are_exec_form_and_call_the_launcher():
 def test_install_dialog_asks_only_sync_and_url_defaults_live_beside_the_manifest():
     plugin = _json(".claude-plugin/plugin.json")
     config = plugin["userConfig"]
-    assert set(config) == {"sync", "telemetry"}  # on/off rows only; URLs are not install questions
+    assert set(config) == {"sync", "telemetry", "transcript_traces"}  # on/off rows only; URLs are not install questions
     assert config["telemetry"]["type"] == "boolean" and config["telemetry"]["default"] is False  # opt-in
+    # FB-2166: full-transcript traces are a separate opt-in on top of telemetry
+    assert config["transcript_traces"]["type"] == "boolean" and config["transcript_traces"]["default"] is False
     assert config["sync"]["type"] == "boolean" and config["sync"]["default"] is True  # D15: on for compatibility
     defaults = _json(".claude-plugin/defaults.json")
-    assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp"}
+    assert defaults == {"forgebench_url": PROD_URL, "forgebench_cli_path": "forgebench", "mcp_url": f"{PROD_URL}/mcp",
+                        "marketplace": "forgebench"}
     for key, option in config.items():
         assert option["type"] in {"string", "boolean"} and option["title"] and option["description"], key
         assert option.get("required") is False, key

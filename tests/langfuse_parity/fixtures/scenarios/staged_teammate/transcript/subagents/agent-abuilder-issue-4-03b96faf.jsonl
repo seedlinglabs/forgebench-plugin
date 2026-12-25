@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "builder-user-1", "timestamp": "2026-01-01T00:00:03.000Z", "message": {"role": "user", "content": "Build the fix."}}
+{"type": "assistant", "uuid": "builder-assistant-1", "timestamp": "2026-01-01T00:00:06.000Z", "message": {"id": "msg-builder-1", "role": "assistant", "model": "claude-test", "content": [{"type": "text", "text": "Patch ready."}], "usage": {"input_tokens": 12, "output_tokens": 34}}}

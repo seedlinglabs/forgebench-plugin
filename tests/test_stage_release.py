@@ -115,9 +115,11 @@ def test_dev_and_staging_editions_point_at_their_environment(tmp_path):
         assert manifest["version"].endswith(f"-{edition}.7")
         marketplace = json.loads((staged / ".claude-plugin/marketplace.json").read_text())
         assert marketplace["name"] == f"forgebench-{edition}"
+        assert defaults["marketplace"] == marketplace["name"]  # its hooks read forgebench@forgebench-<edition>
     assert json.loads((PLUGIN_DIR / ".mcp.json").read_text())["mcpServers"]["forgebench"]["url"] == "https://api.forgebench.ai/mcp"
     source = json.loads((PLUGIN_DIR / ".claude-plugin/defaults.json").read_text())
     assert source["forgebench_url"] == "https://api.forgebench.ai"
+    assert source["marketplace"] == "forgebench"
 
 
 def test_non_prod_edition_requires_a_build_number(tmp_path):

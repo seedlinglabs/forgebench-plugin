@@ -1,0 +1,688 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.46.2"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "<random uuid4 per process>"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "unknown_service:python"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "langfuse-sdk",
+            "version": "4.18.0",
+            "attributes": [
+              {
+                "key": "public_key",
+                "value": {
+                  "stringValue": "pk-lf-golden"
+                }
+              }
+            ]
+          },
+          "spans": [
+            {
+              "traceId": "7ea7040dcc9cdf7a35859f7691becbf7",
+              "spanId": "1000000000000001",
+              "parentSpanId": "8c3d3f6420c2109f",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1770026400000000000",
+              "endTimeUnixNano": "1770026404000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "skill:pdf"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"Make a PDF of the report.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 25}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.cwd",
+                  "value": {
+                    "stringValue": "/repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.project",
+                  "value": {
+                    "stringValue": "repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.git_branch",
+                  "value": {
+                    "stringValue": "feature/golden"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"PDF written.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "7ea7040dcc9cdf7a35859f7691becbf7",
+              "spanId": "1000000000000002",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1770026400000000000",
+              "endTimeUnixNano": "1770026401000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "skill:pdf"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Make a PDF of the report.\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_skill\", \"type\": \"function\", \"function\": {\"name\": \"Skill\"}}]}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 3, \"output\": 4}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 0}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 1}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "7ea7040dcc9cdf7a35859f7691becbf7",
+              "spanId": "1000000000000003",
+              "parentSpanId": "1000000000000001",
+              "name": "Tool: Skill",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1770026401000000000",
+              "endTimeUnixNano": "1770026402000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "skill:pdf"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"skill\": \"pdf\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_name",
+                  "value": {
+                    "stringValue": "Skill"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_id",
+                  "value": {
+                    "stringValue": "toolu_skill"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.output_meta",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 20}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "tool"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "Launching skill: pdf"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "7ea7040dcc9cdf7a35859f7691becbf7",
+              "spanId": "1000000000000004",
+              "parentSpanId": "1000000000000001",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1770026402000000000",
+              "endTimeUnixNano": "1770026404000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "skill:pdf"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Make a PDF of the report.\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_skill\", \"type\": \"function\", \"function\": {\"name\": \"Skill\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_skill\", \"tool_name\": \"Skill\", \"output\": \"Launching skill: pdf\"}]}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"PDF written.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 3, \"output\": 4}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 12}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 3}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "8f4ac3e1f68ea2cda82022fd3e7bd37d",
+              "spanId": "1000000000000005",
+              "parentSpanId": "93e130321e5a1019",
+              "name": "Conversational Turn",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1770026460000000000",
+              "endTimeUnixNano": "1770026462000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "skill:review"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.internal.as_root",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "{\"role\": \"user\", \"content\": \"<command-name>/review</command-name>\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.source",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.session_id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.turn_number",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.transcript_path",
+                  "value": {
+                    "stringValue": "transcript.jsonl"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.user_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 36}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_message_count",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.cwd",
+                  "value": {
+                    "stringValue": "/repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.project",
+                  "value": {
+                    "stringValue": "repo"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.git_branch",
+                  "value": {
+                    "stringValue": "feature/golden"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "span"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Diff looks fine.\"}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            },
+            {
+              "traceId": "8f4ac3e1f68ea2cda82022fd3e7bd37d",
+              "spanId": "1000000000000006",
+              "parentSpanId": "1000000000000005",
+              "name": "LLM Call",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1770026460000000000",
+              "endTimeUnixNano": "1770026462000000000",
+              "attributes": [
+                {
+                  "key": "session.id",
+                  "value": {
+                    "stringValue": "session-skill"
+                  }
+                },
+                {
+                  "key": "langfuse.trace.tags",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "claude-code"
+                        },
+                        {
+                          "stringValue": "skill:review"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "langfuse.trace.name",
+                  "value": {
+                    "stringValue": "Claude Code Turn"
+                  }
+                },
+                {
+                  "key": "langfuse.internal.is_app_root",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "langfuse.observation.type",
+                  "value": {
+                    "stringValue": "generation"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.input",
+                  "value": {
+                    "stringValue": "[{\"role\": \"user\", \"content\": \"Make a PDF of the report.\"}, {\"role\": \"assistant\", \"tool_calls\": [{\"id\": \"toolu_skill\", \"type\": \"function\", \"function\": {\"name\": \"Skill\"}}]}, {\"role\": \"tool\", \"tool_results\": [{\"tool_use_id\": \"toolu_skill\", \"tool_name\": \"Skill\", \"output\": \"Launching skill: pdf\"}]}, {\"role\": \"assistant\", \"content\": \"PDF written.\"}, {\"role\": \"user\", \"content\": \"<command-name>/review</command-name>\"}]"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.output",
+                  "value": {
+                    "stringValue": "{\"role\": \"assistant\", \"content\": \"Diff looks fine.\"}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.model.name",
+                  "value": {
+                    "stringValue": "claude-test"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.usage_details",
+                  "value": {
+                    "stringValue": "{\"input\": 3, \"output\": 4}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_index",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.assistant_text",
+                  "value": {
+                    "stringValue": "{\"truncated\": false, \"orig_len\": 16}"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.tool_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "langfuse.observation.metadata.history",
+                  "value": {
+                    "stringValue": "{\"messages\": 5}"
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

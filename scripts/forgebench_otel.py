@@ -52,7 +52,7 @@ import urllib.request
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
+from pathlib import Path, PurePath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forgebench_otel_headers as rules  # noqa: E402  (which address gets what)
@@ -78,8 +78,20 @@ OTEL_ENV_KEYS = (
     "OTEL_METRICS_INCLUDE_VERSION",
     "OTEL_LOGS_EXPORT_INTERVAL",
 )
+# Trace capture on, two ways (FB-2166; never both at once):
+# - default: Claude Code's own trace export (FB-911), exactly what develop and
+#   `forgebench setup --traces on` write: OTEL_TRACES_EXPORTER=otlp, TRACE_BETA_KEY and CONTENT_ON;
+# - the plugin's Full-transcript traces setting (`transcript_traces`, default off) on: Claude
+#   Code's own trace export off (OTEL_TRACES_EXPORTER=none, no TRACE_BETA_KEY, no TOOL_CONTENT_KEY)
+#   and the plugin's Stop/SessionEnd hook (forgebench_traces.py) sends each turn as
+#   Langfuse-shaped spans; the logs keep the prompt and tool details (HOOK_CONTENT_ON).
 CONTENT_ON = {"OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1", TOOL_CONTENT_KEY: "1"}
 CONTENT_OFF = {"OTEL_LOG_USER_PROMPTS": "false", "OTEL_LOG_TOOL_DETAILS": "false"}
+NATIVE_TRACES_ON = {TRACE_BETA_KEY: "1", "OTEL_TRACES_EXPORTER": "otlp"}
+HOOK_CONTENT_ON = {"OTEL_LOG_USER_PROMPTS": "1", "OTEL_LOG_TOOL_DETAILS": "1"}
+# Keys only Claude Code's own trace export uses.
+NATIVE_TRACE_KEYS = (TRACE_BETA_KEY, TOOL_CONTENT_KEY)
+TRANSCRIPT_OPTION = "transcript_traces"  # the plugin's Full-transcript traces setting
 # Keys whose presence in managed settings means the organisation controls telemetry.
 MANAGED_TELEMETRY_KEYS = (*OTEL_ENV_KEYS, TRACE_BETA_KEY, *CONTENT_ON, RESOURCE_KEY)
 OWNED_KEY = "capture_owned_otel_signatures"  # the CLI's ownership record
@@ -110,6 +122,15 @@ FIELDS_SENT = (
     " output. Secrets are removed before storage; the workspace's PII policy applies.",
     "Model requests still go straight to Anthropic under your own subscription;"
     " Forgebench only receives this telemetry.",
+)
+# Instead of FIELDS_SENT[1] when the Full-transcript traces setting is on.
+TRANSCRIPT_FIELDS = (
+    "Traces (--traces on, Full-transcript traces on): one trace per turn, as the Langfuse Claude"
+    " Code plugin shows it: your prompt, each model request with its full input history, reply,"
+    " thinking and tokens, each tool call's input and its full output, subagents and skills;"
+    " never images. Sent by the plugin's Stop and SessionEnd hook from the session transcript"
+    " (Claude Code's own trace export stays off). Secrets are removed before storage; the"
+    " workspace's PII policy applies."
 )
 
 
@@ -275,20 +296,166 @@ def otel_env(url: str, key: str) -> dict:
     }
 
 
-def apply_env(env: dict, url: str, key: str, email: str | None, device: str, traces: bool) -> dict:
+def apply_env(env: dict, url: str, key: str, email: str | None, device: str, traces: bool,
+              transcript: bool = False) -> dict:
+    """``env`` with Forgebench's exporter. ``traces`` on: Claude Code's own trace export (as
+    develop and the CLI write it), or with ``transcript`` (the Full-transcript traces setting)
+    the plugin's hook instead, with Claude Code's own trace export off. Never both."""
     out = dict(env)
     out.update(otel_env(url, key))
-    if traces:
-        out.update({TRACE_BETA_KEY: "1", "OTEL_TRACES_EXPORTER": "otlp", **CONTENT_ON})
+    if traces and not transcript:
+        out.update({**NATIVE_TRACES_ON, **CONTENT_ON})
     else:
-        out.pop(TRACE_BETA_KEY, None)
-        out.pop(TOOL_CONTENT_KEY, None)
-        out.update(CONTENT_OFF)
+        for name in NATIVE_TRACE_KEYS:
+            out.pop(name, None)
+        out.update(HOOK_CONTENT_ON if traces else CONTENT_OFF)
     attrs = with_attr(out.get(RESOURCE_KEY), IDENTITY_ATTR, email)
     attrs = with_attr(attrs, DEVICE_ATTR, device)
     if attrs:
         out[RESOURCE_KEY] = attrs
     return out
+
+
+def trace_exporters(env: dict) -> set[str]:
+    """``OTEL_TRACES_EXPORTER`` is a comma-separated list (e.g. ``console,otlp``)."""
+    return {p.strip().lower() for p in str(env.get("OTEL_TRACES_EXPORTER") or "").split(",") if p.strip()}
+
+
+def has_native_traces(env: dict) -> bool:
+    """Claude Code's own trace export is (partly) on in ``env``."""
+    return any(k in env for k in NATIVE_TRACE_KEYS) or "otlp" in trace_exporters(env)
+
+
+def traces_on(env: dict) -> bool:
+    """Trace capture is on, either way: Claude Code's own trace export, or the plugin's hook
+    (prompt content on with Claude Code's trace export off; the plugin writes both together)."""
+    native = env.get(TRACE_BETA_KEY) == "1" and "otlp" in trace_exporters(env)
+    return native or env.get("OTEL_LOG_USER_PROMPTS") == "1"
+
+
+def hook_traces(env: dict) -> bool:
+    """Traces on through the plugin's hook (Full-transcript traces), not Claude Code's export."""
+    return traces_on(env) and not has_native_traces(env)
+
+
+def with_trace_mode(env: dict, transcript: bool) -> dict:
+    """``env`` (traces on) switched to the plugin's hook (``transcript``) or back to Claude
+    Code's own trace export. Only the trace keys the plugin owns change; the rest is kept."""
+    out = {k: v for k, v in env.items() if k not in NATIVE_TRACE_KEYS}
+    if transcript:
+        out.update({"OTEL_TRACES_EXPORTER": "none", **HOOK_CONTENT_ON})
+    else:
+        out.update({**NATIVE_TRACES_ON, **CONTENT_ON})
+    return out
+
+
+def saved_option_flag(settings: dict, name: str) -> bool | None:
+    """A Boolean plugin option saved in these settings (/config or `switch`): False if any
+    ``forgebench@*`` entry saves it off (prod and dev editions install side by side), True if
+    one saves it on, None if none saves it."""
+    found = None
+    configs = settings.get("pluginConfigs")
+    for entry_name, entry in (configs.items() if isinstance(configs, dict) else ()):
+        options = (entry.get("options") if isinstance(entry, dict) and entry_name.split("@", 1)[0] == "forgebench"
+                   else None)
+        if isinstance(options, dict) and name in options:
+            if str(options[name]).strip().strip("'\"").lower() not in launcher.SYNC_ON:
+                return False
+            found = True
+    return found
+
+
+# Every edition's marketplace name (``stage_release.marketplace_name``): prod, dev, staging.
+EDITION_MARKETPLACES = ("forgebench", "forgebench-dev", "forgebench-staging")
+
+
+def plugin_root() -> Path:
+    """This copy's plugin folder (what ``CLAUDE_PLUGIN_ROOT`` names for its hooks: they run
+    ``${CLAUDE_PLUGIN_ROOT}/scripts/...``). Read from this file's own location, so an inherited
+    or foreign ``CLAUDE_PLUGIN_ROOT`` can never point it at another copy."""
+    return Path(__file__).resolve().parent.parent
+
+
+def install_marketplace(root: PurePath | None = None) -> str | None:
+    """The marketplace this copy was installed from: Claude Code installs a plugin in
+    ``<config>/plugins/cache/<marketplace>/<plugin>/<version>/`` and keys its ``pluginConfigs``
+    entry by that marketplace. Without ``root``: this file's path as it was run first (symlinks
+    kept, so a version folder that is a symlink still names its marketplace), then
+    ``plugin_root()`` (symlinks resolved). None when neither is such a folder: ``--plugin-dir``,
+    a checkout, a version folder symlinked from elsewhere and run through its target, or an
+    organisation-synced copy (``plugins/synced/<bucket>/...``); the caller then uses
+    ``defaults.json``."""
+    roots = (root,) if root is not None else (Path(os.path.abspath(__file__)).parent.parent, plugin_root())
+    for candidate in roots:
+        parts = candidate.parts
+        if len(parts) >= 6 and parts[-5] == "plugins" and parts[-4] == "cache" and parts[-2] == "forgebench" and parts[-3]:
+            return parts[-3]
+    return None
+
+
+def own_plugin_entry() -> str:
+    """This copy's ``pluginConfigs`` key, ``forgebench@<its marketplace>``: the marketplace it
+    was installed from (``install_marketplace``), else the one release staging writes into
+    ``defaults.json`` (prod ``forgebench``, dev ``forgebench-dev``, staging ``forgebench-staging``)."""
+    return "forgebench@" + (install_marketplace() or launcher.manifest_default("marketplace") or "forgebench")
+
+
+def own_option_flag(settings: dict, name: str) -> bool | None:
+    """Like ``saved_option_flag``, but read from this copy's own entry (``own_plugin_entry``):
+    another edition's saved value says nothing about this one. When the own entry does not save
+    the option, fail closed: False if any other ``forgebench@*`` entry that is not a known other
+    edition's (``EDITION_MARKETPLACES`` but this edition's) saves it off, else None."""
+    configs = settings.get("pluginConfigs")
+    if not isinstance(configs, dict):
+        return None
+    own = own_plugin_entry()
+    entry = configs.get(own)
+    options = entry.get("options") if isinstance(entry, dict) else None
+    if isinstance(options, dict) and name in options:
+        return str(options[name]).strip().strip("'\"").lower() in launcher.SYNC_ON
+    edition = launcher.manifest_default("marketplace") or "forgebench"
+    others = {f"forgebench@{m}" for m in EDITION_MARKETPLACES if m != edition}
+    rest = {k: v for k, v in configs.items() if k != own and k not in others}
+    return False if saved_option_flag({"pluginConfigs": rest}, name) is False else None
+
+
+TRANSCRIPT_ENV = "CLAUDE_PLUGIN_OPTION_" + TRANSCRIPT_OPTION.upper()  # in rules.SWITCH_ENV: a repository may switch it off, never on
+
+
+def transcript_traces(settings: dict) -> bool:
+    """The Full-transcript traces setting (opt-in, default off). Hooks get it as
+    ``CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES`` (its value when the process started); a skill's
+    Bash command does not, so the saved value is read too. Saved off in the settings file wins."""
+    saved = saved_option_flag(settings, TRANSCRIPT_OPTION)
+    if saved is False:
+        return False
+    value = os.environ.get(TRANSCRIPT_ENV, "")
+    if not launcher.is_unset(value):
+        return switch_word_on(value)
+    return saved is True
+
+
+def switch_word_on(value: object) -> bool:
+    """A switch option's value (``CLAUDE_PLUGIN_OPTION_<NAME>``, in ``rules.SWITCH_ENV``) read as
+    on exactly as ``rules.drop_project_env`` reads it: whitespace, every surrounding quote,
+    whitespace again, then case. So a value the drop keeps from a repository's settings, because
+    it reads as off there, is never read as on here."""
+    return str(value).strip().strip("'\"").strip().lower() in rules.ON
+
+
+def trace_hook_switched(before: dict, after: dict) -> None:
+    """Traces go through the plugin's hook from now on (``after``) and did not before: only
+    turns that start from now on may be sent. When the hook stops (``after`` not hook mode,
+    ``before`` was), its stored batches and transcript state are deleted. Best effort: the hook
+    itself also falls back to "from now on" and deletes on its next firing."""
+    try:
+        import forgebench_traces as hook  # same directory; imported late (it imports this module)
+        if hook_traces(after) and not hook_traces(before):
+            hook.bump_watermark()
+        elif hook_traces(before) and not hook_traces(after):
+            hook.close_machine()
+    except Exception:  # noqa: BLE001 - never fails the command that changed the settings
+        pass
 
 
 def remove_env(env: dict) -> dict:
@@ -362,15 +529,7 @@ def saved_telemetry(settings: dict) -> bool | None:
     CLAUDE_PLUGIN_OPTION_TELEMETRY is the value when the process started. False if any
     ``forgebench@*`` entry is off (prod and dev editions install side by side; the headers helper
     reads it the same way), True if one is on, None if none saves it."""
-    found = None
-    configs = settings.get("pluginConfigs")
-    for name, entry in (configs.items() if isinstance(configs, dict) else ()):
-        options = entry.get("options") if isinstance(entry, dict) and name.split("@", 1)[0] == "forgebench" else None
-        if isinstance(options, dict) and "telemetry" in options:
-            if str(options["telemetry"]).strip().strip("'\"").lower() not in launcher.SYNC_ON:
-                return False
-            found = True
-    return found
+    return saved_option_flag(settings, "telemetry")
 
 
 def telemetry_switched_off(settings: dict) -> bool:
@@ -445,9 +604,10 @@ def refresh_helper() -> None:
 
 
 def exporter_settings(settings: dict, url: str, key: str, email: str | None, device: str, traces: bool,
-                      helper: bool) -> dict:
-    """Settings with Forgebench's exporter: the key via the helper, or (no helper) a static header."""
-    env = apply_env(env_of(settings), url, key, email, device, traces)
+                      helper: bool, transcript: bool = False) -> dict:
+    """Settings with Forgebench's exporter: the key via the helper, or (no helper) a static header.
+    ``transcript``: traces through the plugin's hook instead of Claude Code's own export."""
+    env = apply_env(env_of(settings), url, key, email, device, traces, transcript)
     out = dict(settings)
     if helper:
         env.pop("OTEL_EXPORTER_OTLP_HEADERS", None)
@@ -640,38 +800,52 @@ def sign_in(url: str, echo=print) -> str:
     return key
 
 
-def capture_policy(url: str, key: str, mode: str, device: str) -> tuple[int, dict]:
+def capture_policy(url: str, key: str, mode: str, device: str, transcript: bool = False) -> tuple[int, dict]:
     """Ask the server for ``mode`` on this device, as ``forgebench setup --capture`` does.
-    Returns (revision, envelope); refuses when workspace policy overrides it."""
+    Returns (revision, envelope); refuses when workspace policy overrides it.
+    ``transcript``: the plugin's Full-transcript traces opt-in, the person's consent for hook
+    turns (Samar Verma, FB-2166, 2026-12-24). Sent only when true: an older server forbids
+    unknown keys (422), so with it off the request is the same as before. Missing in the answer
+    counts as false."""
     base = f"{url}/v1/sessions/capture-policy"
     query = urllib.parse.urlencode({"source": SOURCE, "device_id": device})
     try:
         before = http(f"{base}?{query}", token=key)
         effective = before.get("effective") or {}
-        if effective.get("mode") == mode and isinstance(effective.get("revision"), int):
+        if (effective.get("mode") == mode and (effective.get("transcript") is True) == transcript
+                and isinstance(effective.get("revision"), int)):
             return effective["revision"], before
         changed = http(f"{base}?{query}", "PATCH", {
             "expected_revision": before.get("revision", 0), "scope": "me", "source": SOURCE,
-            "device_id": device, "mode": mode}, token=key)
+            "device_id": device, "mode": mode, **({"transcript": True} if transcript else {})}, token=key)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return 0, {}  # an older server without capture policy
+        if exc.code == 422 and transcript:
+            raise Refused("this server doesn't support transcript traces yet; nothing was changed") from None
         raise Refused(f"the capture policy was not changed (HTTP {exc.code})") from None
     except (OSError, ValueError) as exc:
         raise Refused(f"could not reach {rules.shown(url)}: {exc}") from None
-    if (changed.get("effective") or {}).get("mode") != mode:
-        ack(url, key, changed.get("revision") or 0, mode, device, "conflict")
+    applied = changed.get("effective") or {}
+    if applied.get("mode") != mode or (applied.get("transcript") is True) != transcript:
+        ack(url, key, changed.get("revision") or 0, mode, device, "conflict", transcript)
         raise Refused("your workspace's capture policy overrides this choice; nothing was changed locally")
     return changed["revision"], before
 
 
-def ack(url: str, key: str, revision: int, mode: str, device: str, status: str) -> None:
+def transcript_arg(on: bool) -> dict:
+    """``capture_policy``'s ``transcript`` argument, given only when true: with it off the call
+    is the four-argument one it always was."""
+    return {"transcript": True} if on else {}
+
+
+def ack(url: str, key: str, revision: int, mode: str, device: str, status: str, transcript: bool = False) -> None:
     if not revision:
         return
     try:
         http(f"{url}/v1/sessions/capture-policy/ack", "POST", {
-            "revision": revision, "source": SOURCE, "device_id": device, "mode": mode, "status": status},
-            token=key)
+            "revision": revision, "source": SOURCE, "device_id": device, "mode": mode, "status": status,
+            **({"transcript": True} if transcript else {})}, token=key)
     except (OSError, ValueError):
         pass  # the server re-asks on the next change; the local result stands
 
@@ -688,9 +862,21 @@ def received(url: str, key: str | None) -> dict:
 # --------------------------------------------------------------------------- plan
 
 
-def plan_code(url: str, traces: bool, path: Path, target: str | None = None) -> str:
+def fields_sent(traces: bool, transcript: bool) -> tuple[str, ...]:
+    if not traces:
+        return FIELDS_SENT[::2]
+    return (FIELDS_SENT[0], TRANSCRIPT_FIELDS, FIELDS_SENT[2]) if transcript else FIELDS_SENT
+
+
+def plan_code(url: str, traces: bool, path: Path, target: str | None = None, transcript: bool = False) -> str:
+    """The confirmation code for what ``plan`` showed. The review covers where data goes
+    (``target``, when it differs from ``url``). Full-transcript traces send more, so the code
+    changes with that setting (only when traces are on; unchanged otherwise)."""
     split = [target] if target and target != url else []  # the review covers where data goes
-    raw = json.dumps([url, traces, str(path), OTEL_ENV_KEYS, sorted(CONTENT_ON), *split], sort_keys=True)
+    parts = [url, traces, str(path), OTEL_ENV_KEYS, sorted(CONTENT_ON), *split]
+    if traces and transcript:
+        parts.append(TRANSCRIPT_OPTION)
+    raw = json.dumps(parts, sort_keys=True)
     return hashlib.sha256(raw.encode()).hexdigest()[:8]
 
 
@@ -904,9 +1090,10 @@ def cmd_status(args) -> int:
     elif status == "other":
         print(f"Configured: another exporter ({rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}), not Forgebench")
     else:
-        traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+        traces = ("on (full transcript, sent by the plugin's hook)" if hook_traces(env)
+                  else "on" if traces_on(env) else "off")
         print(f"Configured: yes, to {rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; usage on, traces "
-              + ("on" if traces else "off") + ". Applies to Claude Code sessions started after the change.")
+              + traces + ". Applies to Claude Code sessions started after the change.")
     if status == "ours" and (moved := exporter_moved(settings)):
         print(f"Held: {moved[1]}" if our_helper(settings) else f"Warning: {static_warning(settings, moved)}")
     managed = managed_telemetry()
@@ -938,9 +1125,10 @@ def cmd_plan(args) -> int:
     env = env_of(settings)
     preflight(settings)
     traces = args.traces != "off"
+    transcript = transcript_traces(settings)
     helper = helper_mode()
     preview = env_of(exporter_settings(settings, target, "sk_…(after sign-in)", "<your email>", "<this device>",
-                                       traces, helper))
+                                       traces, helper, transcript))
     changed = {k: v for k, v in preview.items() if env.get(k) != v}
     removed = [k for k in env if k not in preview]
     print(f"Will update {settings_path()} (other settings are kept):")
@@ -951,11 +1139,11 @@ def cmd_plan(args) -> int:
     if helper:
         print(f"  set    {HELPER_SETTING}={helper_command()} (the key stays in the plugin's data folder)")
     print(f"Telemetry goes to {target}{OTEL_SUFFIX}. What Claude Code will send:")
-    for line in FIELDS_SENT if traces else FIELDS_SENT[::2]:
+    for line in fields_sent(traces, transcript):
         print(f"  - {line}")
     if target != url:
         print(f"Sign-in and settings stay with {url}.")
-    code = plan_code(url, traces, settings_path(), target)
+    code = plan_code(url, traces, settings_path(), target, transcript)
     save_plan(code)
     print(f"Confirmation code: {code} (valid 15 minutes). Restart Claude Code after enabling.")
     return 0
@@ -991,7 +1179,8 @@ def cmd_enable(args) -> int:
     env = env_of(settings)
     preflight(settings)
     traces = args.traces != "off"
-    check_plan(args.confirm, plan_code(url, traces, path, target))
+    transcript = transcript_traces(settings)
+    check_plan(args.confirm, plan_code(url, traces, path, target, transcript))
     helper = helper_mode()
     key = current_key(settings) if exporter_status(env) == "ours" else None
     if not key and helper:  # a key kept from an earlier sign-in (plugin disabled, then enabled again)
@@ -1018,41 +1207,54 @@ def cmd_enable(args) -> int:
     target = check_workspace(url, who)
     settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
     device = device_id()
-    previous = None
+    previous, previous_transcript = None, False
     try:
         before = http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
             {"source": SOURCE, "device_id": device}), token=key)
         previous = (before.get("effective") or {}).get("mode")
+        previous_transcript = (before.get("effective") or {}).get("transcript") is True
     except (OSError, ValueError):
         pass
     mode = "both" if previous in ("local", "both") else "otel"  # keep local sync where it already runs
-    revision, _ = capture_policy(url, key, mode, device)
+    hook = traces and transcript  # the trace hook sends only with traces on
+    revision, _ = capture_policy(url, key, mode, device, **transcript_arg(hook))
+    if hook and not revision:  # no capture policy there (404): nothing holds the consent, as `traces on`
+        raise Refused(f"{UNSUPPORTED}; nothing was changed")
     try:
         with settings_lock():  # `switch off` saves under it: no lost update between check and write
             settings = fresh_settings(path)  # and once more after the capture-policy calls
             if helper:
                 install_helper(key, url if target != url else None)
-            new_settings = exporter_settings(settings, target, key, who.get("email"), device, traces, helper)
+            new_settings = exporter_settings(settings, target, key, who.get("email"), device, traces, helper,
+                                             transcript)
             write_json(path, with_saved_url(new_settings, args.url and url))
             record(new_settings["env"])
+            trace_hook_switched(env_of(settings), new_settings["env"])
     except StayedOff:
-        ack(url, key, revision, mode, device, "error")
-        if revision and previous != mode:  # the off landed after the capture-policy change: undo it
+        ack(url, key, revision, mode, device, "error", hook)
+        if revision and (previous != mode or previous_transcript != hook):  # the off landed after the change: undo it
             back = previous or "off"
+            back_transcript = previous_transcript and back in ("otel", "both")
             try:
-                undo, _ = capture_policy(url, key, back, device)
-                ack(url, key, undo, back, device, "applied")
+                undo, _ = capture_policy(url, key, back, device, **transcript_arg(back_transcript))
+                ack(url, key, undo, back, device, "applied", back_transcript)
+                if undo:
+                    note_transcript(url, device, back_transcript)
             except Refused:
                 pass
         raise
     except (OSError, Refused):
-        ack(url, key, revision, mode, device, "error")
+        ack(url, key, revision, mode, device, "error", hook)
         raise
-    ack(url, key, revision, mode, device, "applied")
+    ack(url, key, revision, mode, device, "applied", hook)
+    if revision:  # what the server holds now: the session start compares the setting with it
+        note_transcript(url, device, hook)
     plan_file().unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # only the status line reads it: never fail a finished enable
         write_json(status_file(), {"workspace": who.get("slug") or None, **({KEY_SOURCE: FROM_CLI} if from_cli else {})})
-    print(f"{CONFIGURED} usage{' and traces' if traces else ''} to {target} as {who.get('email')}.")
+    what = (" and full-transcript traces (sent by the plugin's hook)" if traces and transcript
+            else " and traces" if traces else "")
+    print(f"{CONFIGURED} usage{what} to {target} as {who.get('email')}.")
     print("Restart Claude Code, send one prompt, then run `status` to see whether Forgebench received it.")
     return 0
 
@@ -1068,19 +1270,32 @@ def cmd_traces(args) -> int:
     preflight(settings)
     base = endpoint_base(env)
     on = args.state == "on"
+    transcript = transcript_traces(settings)
     if on:  # turning content on is a consent step: same review as enable
         if moved := exporter_moved(settings):
             raise Refused(f"{moved[1]}; run /forgebench:telemetry off, then on" if our_helper(settings)
                           else static_warning(settings, moved))
-        check_plan(args.confirm, plan_code(export_control(settings), True, path, base))
+        check_plan(args.confirm, plan_code(export_control(settings), True, path, base, transcript))
+    hook = on and transcript  # the trace hook sends only with traces on
+    ours = transcript_ours(settings)
+    if hook and ours and transcript_sync_needed(settings, True, hook_traces(env)):
+        sync_transcript(settings, True)  # consent on the server first: refused, nothing is written
     attrs = env.get(RESOURCE_KEY) or ""
     email = next((urllib.parse.unquote(p.split("=", 1)[1]) for p in attrs.split(",")
                   if p.split("=", 1)[0].strip() == IDENTITY_ATTR), None)
     new_settings = exporter_settings(settings, base, current_key(settings) or "", email, device_id(), on,
-                                     our_helper(settings))
+                                     our_helper(settings), transcript)
     write_json(path, new_settings)
     record(new_settings["env"])
+    trace_hook_switched(env, new_settings["env"])
     print("Traces " + ("on" if on else "off: usage reporting continues") + ". Restart Claude Code to apply.")
+    if not hook and ours and transcript_sync_needed(settings, False, hook_traces(env)):
+        try:  # hook mode is already off here; the server is told after
+            sync_transcript(settings, False)
+        except Refused as exc:
+            note_transcript_failed(False, reason(exc))
+            print(f"Warning: the server was not told that Full-transcript traces are off: {reason(exc)}. "
+                  "It is tried again at the next session start.")
     return 0
 
 
@@ -1110,6 +1325,7 @@ def cmd_disable(args) -> int:
     if not lost:  # the default directory's record may be another setup's
         record(None)
         status_file().unlink(missing_ok=True)
+    trace_hook_switched(env, new_settings.get("env") or {})  # opt-out: the hook's stored data goes
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
         try:
             current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
@@ -1120,6 +1336,8 @@ def cmd_disable(args) -> int:
         try:
             revision, _ = capture_policy(url, key, target, device_id())
             ack(url, key, revision, target, device_id(), "applied")
+            if revision:
+                note_transcript(url, device_id(), False)
         except Refused as exc:
             print(f"Local settings removed; the server's capture mode was not changed: {exc}")
     data_dir = plugin_data()
@@ -1328,7 +1546,8 @@ def cmd_background_enable(args) -> int:
     result = {"ok": False, "message": "forgebench: telemetry was not set up; run /forgebench:telemetry on to try again."}
     try:
         url = resolve_url(args.url)
-        code = plan_code(url, True, settings_path(), data_address(url)[0])
+        code = plan_code(url, True, settings_path(), data_address(url)[0],
+                         transcript_traces(read_json(settings_path())))
         save_plan(code)
         status = cmd_enable(argparse.Namespace(url=None, address=args.url, traces="on", confirm=code))
         if status == 0:
@@ -1378,7 +1597,15 @@ def cmd_wait_sign_in(args) -> int:
 
 def cmd_announce(args) -> int:
     """UserPromptSubmit hook: a sign-in outcome nobody has been told yet (one started by
-    `/forgebench:telemetry on`, or a session that ended first), shown once. No network."""
+    `/forgebench:telemetry on`, or a session that ended first), shown once. No network. Also
+    records a turn that starts while the trace hook is off for this configuration (the hook then
+    never sends it, even if traces are saved on before its Stop), and when they are on again
+    after that (consent dates from the save that turned them on)."""
+    try:
+        import forgebench_traces  # same directory; imported late (it imports this module)
+        forgebench_traces.note_turn_start()  # a turn starting while traces are saved off
+    except Exception:  # noqa: BLE001 - a hook must never break the session
+        pass
     try:
         message = take_result()
     except Exception:  # noqa: BLE001 - a hook must never break the session
@@ -1434,14 +1661,15 @@ def status_line(settings: dict, on: bool) -> str | None:
     except Refused:
         workspace = None
     suffix = f" · {workspace}" if isinstance(workspace, str) and workspace else ""
-    traces = env.get(TRACE_BETA_KEY) == "1" and env.get("OTEL_TRACES_EXPORTER") == "otlp"
+    traces = traces_on(env)
     if not on:  # the forgebench CLI's own setup (the hook leaves it alone): report it, no advice
         return (f"forgebench · telemetry on → {host} · traces {'on' if traces else 'off'}{suffix}"
                 " (set up by the forgebench CLI)")
     if on and key_source() == FROM_CLI:
         suffix += KEY_FROM_CLI
     if traces:
-        return f"forgebench · telemetry on → {host} · traces on{suffix}"
+        mode = " (full transcript)" if hook_traces(env) else ""
+        return f"forgebench · telemetry on → {host} · traces on{mode}{suffix}"
     return (f"forgebench · warning: traces off, usage only → {host}{suffix}; "
             "run /forgebench:telemetry off, then on, to send traces")
 
@@ -1491,7 +1719,379 @@ def warnings(hook: bool = False) -> list[str | None]:
     held = sync_held()
     notes = (rules.unused_note(held is not None) if on else None,
              rules.exported_note(held or "") if on and hook else None, forgebench_tls.bundle_problem())
-    return [held, *(f"forgebench · warning: {note}" for note in notes if note)]
+    try:
+        transcript = transcript_warning(read_json(settings_path())) if transcript_state_file().exists() else None
+    except Refused:
+        transcript = None
+    return [held, transcript, *(f"forgebench · warning: {note}" for note in notes if note)]
+
+
+def reconcile_trace_mode(path: Path, transcript: bool) -> bool:
+    """Session start: put the plugin's own exporter (traces on) in the trace mode the
+    Full-transcript traces setting asks for. On: Claude Code's own trace export off, the hook
+    sends (also the upgrade from develop). Off: Claude Code's own trace export back exactly as
+    develop writes it (also the downgrade from the hook-only build). Only the plugin's recorded
+    exporter and only its trace keys change, so a turn is never sent twice. True if it wrote.
+    On is checked against the setting once more under the lock (the background transcript job
+    calls this after a network round trip): a setting switched off meanwhile is never undone."""
+    with settings_lock():
+        settings = read_json(path)
+        env = env_of(settings)
+        if exporter_status(env) != "ours" or not owned(env) or not traces_on(env):
+            return False
+        if has_native_traces(env) != transcript:
+            return False  # already in the mode asked for
+        if managed_telemetry():
+            return False  # the organisation's managed settings own telemetry: never rewritten
+        if transcript and not transcript_traces(settings):
+            return False  # switched off since it was asked for: privacy first
+        new_env = with_trace_mode(env, transcript)
+        write_json(path, {**settings, "env": new_env})
+        record(new_env)
+        trace_hook_switched(env, new_env)
+    return True
+
+
+# --------------------------------------------------------------------------- transcript flag on the server
+#
+# The Full-transcript traces setting is the person's consent for hook turns, and the server keeps
+# it in the capture policy (`transcript`, Samar Verma, FB-2166): it refuses hook spans without it.
+# Switching the setting with telemetry already on updates it here, outside `enable`: in the
+# background at session start, in the foreground with `traces on|off`. On: the exporter goes to
+# hook mode only once the server confirmed the flag. Off: the exporter leaves hook mode first,
+# then the server is told. What the server last confirmed is kept in TRANSCRIPT_STATE, so the
+# session start makes no network call while it matches.
+
+TRANSCRIPT_STATE = "otel-transcript.json"
+UNSUPPORTED = "this server doesn't support transcript traces yet"
+OVERRIDDEN = "your workspace's capture policy overrides this choice"
+MODE_ELSEWHERE = "this device's capture mode on the server was changed outside the plugin"
+TRANSCRIPT_MODES = ("otel", "both")  # the capture modes that carry traces, as the control plane's
+# A confirmed "on" is read from the server again after this long: the flag can be cleared outside
+# the plugin (a `forgebench setup --capture` PATCH without it, the console, a workspace rule).
+TRANSCRIPT_RECHECK = 24 * 3600
+# An "on" the server refused for good (an older server, a workspace policy) is not asked again
+# before this long, unless the setting, the address or the key changes.
+TRANSCRIPT_BACKOFF = 24 * 3600
+TRANSCRIPT_LOCK_WAIT = 30.0  # `traces on|off` waits this long for a running background job
+_transcript_lock_held = False  # this process holds the transcript lock (the background job)
+
+
+def transcript_state_file() -> Path:
+    return state_dir() / TRANSCRIPT_STATE
+
+
+def transcript_state() -> dict:
+    try:
+        return read_json(transcript_state_file())
+    except Refused:
+        return {}
+
+
+def key_tag(key: str | None) -> str:
+    """Which reporting key a record is for, without the key: a short one-way digest."""
+    return hashlib.sha256(f"forgebench-transcript\0{key or ''}".encode()).hexdigest()[:16]
+
+
+def transcript_owner(settings: dict) -> dict:
+    """Whose flag a record is: this exporter's control plane, this device and its reporting key
+    (a workspace switched through another key is another flag)."""
+    return {"control": export_control(settings), "device": device_id(), "key": key_tag(current_key(settings))}
+
+
+def _recent(at: object, within: float) -> bool:
+    return isinstance(at, (int, float)) and 0 <= time.time() - at < within
+
+
+def recorded_transcript(settings: dict) -> bool | None:
+    """The transcript flag the server last confirmed for this exporter's control plane, this
+    device and its key, None when nothing is recorded for them. Local files only; the state file
+    is read first, so with nothing recorded nothing else is looked up."""
+    saved = transcript_state()
+    if not isinstance(saved.get("transcript"), bool):
+        return None
+    if {name: saved.get(name) for name in ("control", "device", "key")} != transcript_owner(settings):
+        return None
+    return saved["transcript"]
+
+
+def transcript_confirmed(settings: dict, want: bool) -> bool:
+    """The server last confirmed ``want``; an "on" only for TRANSCRIPT_RECHECK, then it is read again."""
+    if recorded_transcript(settings) is not want:
+        return False
+    return not want or _recent(transcript_state().get("at"), TRANSCRIPT_RECHECK)
+
+
+def note_transcript(control: str, device: str, value: bool, key: str | None = None) -> None:
+    """The server confirmed ``value``: recorded, and an earlier failure is gone. ``key``: the
+    reporting key it was asked with, else the one the settings hold now."""
+    with contextlib.suppress(OSError, Refused):
+        if key is None:
+            key = current_key(read_json(settings_path()))
+        write_json(transcript_state_file(), {"control": control, "device": device, "key": key_tag(key),
+                                             "transcript": value, "at": time.time()})
+
+
+def forget_transcript() -> None:
+    """What the server confirmed no longer counts (it refused hook spans, or a re-check was
+    refused): the record is made stale, not dropped. A stale "on" is not confirmed
+    (``transcript_confirmed``), so no hook mode on it and the next session start asks again;
+    but it still says the server may hold the flag, so a later opt-out tells the server
+    (``transcript_sync_needed``). A noted failure stays."""
+    state = transcript_state()
+    if "transcript" in state:
+        with contextlib.suppress(OSError):
+            write_json(transcript_state_file(), {**state, "at": 0})
+
+
+def settled(why: str) -> bool:
+    """A refusal that the next session start would only get again: an older server or a
+    workspace policy (not a network error, a 409 or a 5xx)."""
+    return why.startswith((UNSUPPORTED, OVERRIDDEN))
+
+
+def note_transcript_failed(want: bool, why: str, settings: dict | None = None) -> None:
+    """The server was not changed: kept for the session-start warning. What it last confirmed
+    stays. With ``settings``: for whom, so a settled refusal backs off (``transcript_backoff``)."""
+    with contextlib.suppress(OSError, Refused):
+        owner = transcript_owner(settings) if settings is not None else {}
+        write_json(transcript_state_file(), {**transcript_state(), "failed": {
+            "want": want, "why": why, "at": time.time(), "settled": settled(why), **owner}})
+
+
+def transcript_backoff(settings: dict, want: bool) -> bool:
+    """An "on" the server refused for good less than TRANSCRIPT_BACKOFF ago, for this same
+    setting, address, device and key: the session start does not ask again yet."""
+    failed = transcript_state().get("failed")
+    if not want or not isinstance(failed, dict) or failed.get("want") is not True or failed.get("settled") is not True:
+        return False
+    if not _recent(failed.get("at"), TRANSCRIPT_BACKOFF):
+        return False
+    return {name: failed.get(name) for name in ("control", "device", "key")} == transcript_owner(settings)
+
+
+def transcript_ours(settings: dict) -> bool:
+    """The exporter is the plugin's to switch between trace modes (as in ``reconcile_trace_mode``)."""
+    env = env_of(settings)
+    return exporter_status(env) == "ours" and owned(env) and not managed_telemetry()
+
+
+def wanted_transcript(settings: dict) -> bool:
+    """The flag the server should hold: the setting on and traces on (the hook sends only then)."""
+    return transcript_traces(settings) and traces_on(env_of(settings))
+
+
+def transcript_sync_needed(settings: dict, want: bool, hook_before: bool) -> bool:
+    """The server may hold another flag than ``want``. Nothing recorded counts as off, unless the
+    exporter was in hook mode just before (it was switched on outside this record)."""
+    if want:
+        return not transcript_confirmed(settings, True)  # an old "on" is read again
+    recorded = recorded_transcript(settings)
+    return recorded is True or (recorded is None and hook_before)
+
+
+def sync_transcript(settings: dict, want: bool, chosen: bool = True) -> None:
+    """Ask the control plane for the transcript flag ``want`` for this device, keeping its capture
+    mode (on: the mode `enable` picks). Refused when it is not confirmed. One at a time with the
+    background job (the same lock): two PATCHes with one expected revision would make one fail.
+    ``chosen``: the person ran it (`traces on`), so an "on" may change the mode. The background job
+    passes False: it never changes the mode, so a mode other than otel or both, picked outside the
+    plugin (``off``, ``local``, no rule), is refused and left as it is (Samar Verma, 2026-12-25)."""
+    if _transcript_lock_held:
+        return _sync_transcript(settings, want, chosen)
+    handle = transcript_job_lock(TRANSCRIPT_LOCK_WAIT)
+    if handle is None:
+        raise Refused("a background update of the transcript flag is still running; try again in a minute")
+    try:
+        return _sync_transcript(settings, want, chosen)
+    finally:
+        handle.close()
+
+
+def _sync_transcript(settings: dict, want: bool, chosen: bool = True) -> None:
+    control = export_control(settings)
+    key = current_key(settings)
+    if not key:
+        raise Refused("the reporting key is missing; run /forgebench:telemetry off, then on")
+    device = device_id()
+    try:
+        effective = http(f"{control}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
+            {"source": SOURCE, "device_id": device}), token=key).get("effective") or {}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and want:
+            raise Refused(UNSUPPORTED) from None
+        if exc.code == 404:  # no capture policy at all: there is no flag to clear
+            note_transcript(control, device, False, key)
+            return
+        raise Refused(f"the capture policy could not be read (HTTP {exc.code})") from None
+    except (OSError, ValueError) as exc:
+        raise Refused(f"could not reach {rules.shown(control)}: {exc}") from None
+    current = effective.get("mode")
+    if want and not chosen and current not in TRANSCRIPT_MODES:
+        shown_mode = current if current in ("off", "local") else "none set"
+        raise Refused(f"{MODE_ELSEWHERE} (now {shown_mode}); "
+                      "run /forgebench:telemetry off, then on, to use them here")
+    if want:
+        mode = "both" if current in ("local", "both") else "otel"
+    elif effective.get("transcript") is not True:
+        note_transcript(control, device, False, key)  # already off there
+        return
+    else:
+        mode = current if current in ("off", "local", "otel", "both") else "otel"
+    revision, _ = capture_policy(control, key, mode, device, **transcript_arg(want))
+    if not revision and want:
+        raise Refused(UNSUPPORTED)
+    ack(control, key, revision, mode, device, "applied", want)
+    note_transcript(control, device, want, key)
+
+
+def reason(exc: Refused) -> str:
+    """A refusal without its "nothing was changed" tail, for a one-line warning."""
+    return str(exc).split("; nothing was changed")[0]
+
+
+def transcript_warning(settings: dict) -> str | None:
+    """The last failed attempt, while the setting still asks for what it failed to set."""
+    failed = transcript_state().get("failed")
+    if not isinstance(failed, dict) or not transcript_ours(settings):
+        return None
+    want = wanted_transcript(settings)
+    if failed.get("want") is not want or transcript_confirmed(settings, want):
+        return None  # a later success (another session, `traces on`) already confirmed it
+    if want:
+        again = ("it is tried again in a day, or at the next session start once the setting, the address or "
+                 "the key changes" if failed.get("settled") is True else "it is tried again at the next session start")
+        return (f"forgebench · warning: Full-transcript traces are not on: {failed.get('why')}. "
+                f"Traces still go through Claude Code's own export; {again}.")
+    return (f"forgebench · warning: Full-transcript traces are off here, but the server was not told yet: "
+            f"{failed.get('why')}. It is tried again at the next session start.")
+
+
+def transcript_job_lock(wait: float = 0.0):
+    """Held by the running transcript job and by `traces on|off` while they ask the server (POSIX
+    ``flock``, released if the holder dies). None when another holds it after ``wait`` seconds.
+    Without ``fcntl`` (Windows) nothing is locked: two of them ask for the same flag."""
+    state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = open(state_dir() / "otel-transcript.lock", "a")  # noqa: SIM115 - held by the caller
+    try:
+        import fcntl
+    except ImportError:
+        return handle
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except OSError:
+            if time.monotonic() >= deadline:
+                handle.close()
+                return None
+            time.sleep(0.2)
+
+
+def start_background_transcript() -> None:
+    """Start `background-transcript` detached, unless one is running: the session start never
+    waits on the network."""
+    handle = transcript_job_lock()
+    if handle is None:
+        return  # one is running; it re-reads the setting before it ends
+    handle.close()
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "background-transcript", *data_args()],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
+
+
+def cmd_background_transcript(args) -> int:
+    """Bring the server's transcript flag in line with the setting, then (on) put the exporter in
+    hook mode. One at a time; the setting is read again after each round trip, so a switch made
+    meanwhile is followed (at most three rounds). A failure is kept for the session-start warning."""
+    global _transcript_lock_held
+    handle = transcript_job_lock()
+    if handle is None:
+        return 0
+    _transcript_lock_held = True
+    try:
+        for _ in range(3):
+            settings = read_json(settings_path())
+            if not transcript_ours(settings) or rules.state_lost():
+                return 0
+            want = wanted_transcript(settings)
+            if transcript_confirmed(settings, want):
+                break
+            try:
+                sync_transcript(settings, want, chosen=False)
+            except Refused as exc:
+                transcript_refused(settings, want, reason(exc))
+                return 0
+        settings = read_json(settings_path())
+        if transcript_ours(settings) and wanted_transcript(settings) and transcript_confirmed(settings, True):
+            reconcile_trace_mode(settings_path(), True)  # not on a record the trace hook made stale meanwhile
+    except Refused:
+        return 0
+    finally:
+        _transcript_lock_held = False
+        handle.close()
+    return 0
+
+
+TRANSIENT_STATUSES = (408, 425, 429)  # as forgebench_traces.RETRY_STATUSES: try again, not a refusal
+
+
+def transient(why: str) -> bool:
+    """No answer, a server error or a "try again later" (408, 425, 429): the server may well still
+    hold what it last confirmed."""
+    return (why.startswith("could not reach") or "(HTTP 5" in why
+            or any(f"(HTTP {code})" in why for code in TRANSIENT_STATUSES))
+
+
+def transcript_refused(settings: dict, want: bool, why: str) -> None:
+    """The background job's ask was not confirmed. On, with the exporter in hook mode: what was
+    recorded no longer counts and the exporter goes back to Claude Code's own trace export (no
+    transcript content goes that way), so the warning that says so is true. Only a transient
+    answer (``transient``) while the hook already sends under a confirmed "on" being read again
+    leaves it as it is, with no warning: a flag really cleared there makes the server refuse the
+    hook's spans, and the trace hook then does the same (``forgebench_traces.transcript_refused``).
+    An "on" the hook's refusal made stale (``forget_transcript``) is not such an "on"."""
+    if want and hook_traces(env_of(settings)):
+        if transient(why) and recorded_transcript(settings) is True and transcript_state().get("at") != 0:
+            return
+        forget_transcript()
+        reconcile_trace_mode(settings_path(), False)
+    note_transcript_failed(want, why, settings)
+
+
+def reconcile_transcript(settings: dict) -> bool:
+    """Session start: the trace mode and the server's transcript flag follow the Full-transcript
+    traces setting. Off: hook mode is left at once, then the server is told in the background. On:
+    hook mode once the server holds the flag (recorded), else the background job asks for it and
+    the exporter stays as it is meanwhile. Nothing recorded and nothing to switch: no call at all.
+    True if the settings were written."""
+    if not transcript_ours(settings):
+        return False
+    want = wanted_transcript(settings)
+    hook_before = hook_traces(env_of(settings))
+    wrote = False
+    if not want:
+        wrote = reconcile_trace_mode(settings_path(), False)  # privacy first
+    if not want and not hook_before and not transcript_state_file().exists():
+        return wrote  # never switched on here: as before, no network and nothing more read
+    if rules.state_lost():
+        return wrote  # whose setup this is can't be told: the server is not asked (the line says held)
+    failed = transcript_state().get("failed")
+    if isinstance(failed, dict) and failed.get("want") is not want:
+        note_transcript_changed()  # the setting changed since: a backoff for the other one ends
+    if transcript_sync_needed(settings, want, hook_before):
+        if not transcript_backoff(settings, want):
+            start_background_transcript()
+    elif want:
+        wrote = reconcile_trace_mode(settings_path(), True)
+    return wrote
+
+
+def note_transcript_changed() -> None:
+    """The noted failure was for the other value of the setting: dropped."""
+    with contextlib.suppress(OSError):
+        write_json(transcript_state_file(), {k: v for k, v in transcript_state().items() if k != "failed"})
 
 
 def cmd_setting(args) -> int:
@@ -1523,6 +2123,9 @@ def cmd_setting(args) -> int:
         legacy = static and not lost and not cli_key(key)
         if mine and not lost:
             refresh_helper()  # this plugin version's helper
+        if on and (mine or legacy) and reconcile_transcript(settings):
+            settings = read_json(settings_path())  # Full-transcript traces switched on or off
+            env = env_of(settings)
         if not on and saved_telemetry(settings) is not True:
             cancel_sign_in()
         if not on and legacy and not owned(env):
@@ -1678,6 +2281,7 @@ def main(argv: list[str] | None = None) -> int:
     be.add_argument("--url", default=None)
     be.add_argument("--data", default=None)
     sub.add_parser("background-repoint").add_argument("--data", default=None)
+    sub.add_parser("background-transcript").add_argument("--data", default=None)
     ws = sub.add_parser("wait-sign-in")
     ws.add_argument("--start-wait", type=float, default=8.0)
     sub.add_parser("announce")
@@ -1695,6 +2299,7 @@ def main(argv: list[str] | None = None) -> int:
                 "traces": cmd_traces, "disable": cmd_disable,
                 "finish-sign-in": cmd_finish_sign_in, "setting": cmd_setting,
                 "background-enable": cmd_background_enable, "background-repoint": cmd_background_repoint,
+                "background-transcript": cmd_background_transcript,
                 "switch": cmd_switch,
                 "wait-sign-in": cmd_wait_sign_in, "announce": cmd_announce}[args.command](args)
     except Refused as exc:

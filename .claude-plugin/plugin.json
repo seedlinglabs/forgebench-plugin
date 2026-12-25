@@ -29,7 +29,14 @@
     "telemetry": {
       "type": "boolean",
       "title": "Export Claude Code sessions to Forgebench",
-      "description": "Opt in to send this machine's Claude Code usage and traces (your prompts, model calls, tool calls and their output) to Forgebench. On: the next session start opens a Forgebench sign-in; export runs from the session after. Off (default): nothing is sent, and an existing export is removed at the next session start.",
+      "description": "Opt in to send this machine's Claude Code usage and traces (your prompts, model calls, tool calls and their output) to Forgebench. On: the next session start opens a Forgebench sign-in; export runs from the session after. Off (default): nothing is sent, and an existing export is removed at the next session start. Full transcripts per turn need the Full-transcript traces setting too.",
+      "default": false,
+      "required": false
+    },
+    "transcript_traces": {
+      "type": "boolean",
+      "title": "Full-transcript traces",
+      "description": "Needs Telemetry on with traces on. Sends each turn's full transcript instead of Claude Code's own traces: your prompts, every model call's full input history, replies and thinking, every tool call's input and output (each text up to 20,000 characters), subagents and skills (never images), as the Langfuse Claude Code plugin shows it, from the plugin's Stop/SessionEnd hook. Off (default): Claude Code's own, thinner traces as before. Applies from the next session start.",
       "default": false,
       "required": false
     }
