@@ -1765,6 +1765,8 @@ def reconcile_trace_mode(path: Path, transcript: bool) -> bool:
 TRANSCRIPT_STATE = "otel-transcript.json"
 UNSUPPORTED = "this server doesn't support transcript traces yet"
 OVERRIDDEN = "your workspace's capture policy overrides this choice"
+MODE_ELSEWHERE = "this device's capture mode on the server was changed outside the plugin"
+TRANSCRIPT_MODES = ("otel", "both")  # the capture modes that carry traces, as the control plane's
 # A confirmed "on" is read from the server again after this long: the flag can be cleared outside
 # the plugin (a `forgebench setup --capture` PATCH without it, the console, a workspace rule).
 TRANSCRIPT_RECHECK = 24 * 3600
@@ -1888,22 +1890,25 @@ def transcript_sync_needed(settings: dict, want: bool, hook_before: bool) -> boo
     return recorded is True or (recorded is None and hook_before)
 
 
-def sync_transcript(settings: dict, want: bool) -> None:
+def sync_transcript(settings: dict, want: bool, chosen: bool = True) -> None:
     """Ask the control plane for the transcript flag ``want`` for this device, keeping its capture
     mode (on: the mode `enable` picks). Refused when it is not confirmed. One at a time with the
-    background job (the same lock): two PATCHes with one expected revision would make one fail."""
+    background job (the same lock): two PATCHes with one expected revision would make one fail.
+    ``chosen``: the person ran it (`traces on`), so an "on" may change the mode. The background job
+    passes False: it never changes the mode, so a mode other than otel or both, picked outside the
+    plugin (``off``, ``local``, no rule), is refused and left as it is (Samar Verma, 2026-12-25)."""
     if _transcript_lock_held:
-        return _sync_transcript(settings, want)
+        return _sync_transcript(settings, want, chosen)
     handle = transcript_job_lock(TRANSCRIPT_LOCK_WAIT)
     if handle is None:
         raise Refused("a background update of the transcript flag is still running; try again in a minute")
     try:
-        return _sync_transcript(settings, want)
+        return _sync_transcript(settings, want, chosen)
     finally:
         handle.close()
 
 
-def _sync_transcript(settings: dict, want: bool) -> None:
+def _sync_transcript(settings: dict, want: bool, chosen: bool = True) -> None:
     control = export_control(settings)
     key = current_key(settings)
     if not key:
@@ -1922,6 +1927,10 @@ def _sync_transcript(settings: dict, want: bool) -> None:
     except (OSError, ValueError) as exc:
         raise Refused(f"could not reach {rules.shown(control)}: {exc}") from None
     current = effective.get("mode")
+    if want and not chosen and current not in TRANSCRIPT_MODES:
+        shown_mode = current if current in ("off", "local") else "none set"
+        raise Refused(f"{MODE_ELSEWHERE} (now {shown_mode}); "
+                      "run /forgebench:telemetry off, then on, to use them here")
     if want:
         mode = "both" if current in ("local", "both") else "otel"
     elif effective.get("transcript") is not True:
@@ -2010,7 +2019,7 @@ def cmd_background_transcript(args) -> int:
             if transcript_confirmed(settings, want):
                 break
             try:
-                sync_transcript(settings, want)
+                sync_transcript(settings, want, chosen=False)
             except Refused as exc:
                 transcript_refused(settings, want, reason(exc))
                 return 0

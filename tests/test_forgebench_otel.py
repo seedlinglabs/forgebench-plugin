@@ -1684,6 +1684,7 @@ def test_session_start_switches_an_older_plugins_static_exporter(home, transcrip
     env = otel.apply_env({"FOO": "1"}, server.url, "sk_good", "dev@example.com", "dev-1", True)
     write_settings(home, {"env": env})
     otel.record(env)  # plugin 0.3.1: static header with its own key (not the CLI's)
+    server.mode = "otel"  # what its enable set; a mode picked elsewhere is kept (test_transcript_mode_kept)
     _transcript(monkeypatch, "true")
     _setting(monkeypatch, capsys, "true")
     assert settings(home)["env"] == env  # until the server holds the transcript flag

@@ -177,8 +177,8 @@ def test_option_switched_off_while_the_server_was_asked_is_followed(home, data, 
     _setting(monkeypatch, capsys, "true")
     real = otel.sync_transcript
 
-    def sync_then_off(current, want):
-        real(current, want)
+    def sync_then_off(current, want, **kw):
+        real(current, want, **kw)
         if want:
             _option(home, False)  # saved in /config while the PATCH was on its way
 
