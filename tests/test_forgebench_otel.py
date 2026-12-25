@@ -634,6 +634,45 @@ def test_disable_keeps_a_mode_without_otel_as_it_is(home, server, capsys, picked
     assert [c for c in server.calls if c[0] == "PATCH"] == patches  # nothing asked of the server
 
 
+def _policy_reads_fail(monkeypatch, failures: int) -> None:
+    """The next ``failures`` capture-policy GETs fail as if the network dropped."""
+    real, left = otel.http, [failures]
+
+    def flaky(url, *a, **k):
+        if "capture-policy?" in url and left[0] > 0:
+            left[0] -= 1
+            raise OSError("connection reset")
+        return real(url, *a, **k)
+
+    monkeypatch.setattr(otel, "http", flaky)
+
+
+def test_disable_writes_nothing_when_the_mode_cannot_be_read(home, server, capsys, monkeypatch):
+    """FB-2429 review F1: "off" written blind would stop a local device's session sync."""
+    assert enable(server, capsys) == 0
+    server.mode = "local"
+    patches = [c for c in server.calls if c[0] == "PATCH"]
+    _policy_reads_fail(monkeypatch, 2)
+    capsys.readouterr()
+    assert otel.main(["disable"]) == 0
+    assert server.mode == "local" and [c for c in server.calls if c[0] == "PATCH"] == patches
+    assert "capture mode was not changed: it could not be read" in capsys.readouterr().out
+
+
+def test_disable_reads_the_mode_again_once(home, server, capsys, monkeypatch):
+    assert enable(server, capsys) == 0
+    server.mode = "local"
+    _policy_reads_fail(monkeypatch, 1)
+    assert otel.main(["disable"]) == 0
+    assert server.mode == "local"
+    server.mode = "both"  # and a read that works on the retry still maps both -> local
+    assert enable(server, capsys) == 0
+    server.mode = "both"
+    _policy_reads_fail(monkeypatch, 1)
+    assert otel.main(["disable"]) == 0
+    assert server.mode == "local"
+
+
 @pytest.mark.parametrize("before, after", [("both", "local"), ("otel", "off")])
 def test_disable_stops_otel_and_keeps_session_sync(home, server, capsys, before, after):
     assert enable(server, capsys) == 0

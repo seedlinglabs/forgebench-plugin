@@ -1327,14 +1327,25 @@ def cmd_disable(args) -> int:
         status_file().unlink(missing_ok=True)
     trace_hook_switched(env, new_settings.get("env") or {})  # opt-out: the hook's stored data goes
     if key:  # the server stops expecting OTel from this device: both -> local, otel -> off
-        try:
-            current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
-                {"source": SOURCE, "device_id": device_id()}), token=key).get("effective") or {}).get("mode")
-        except (OSError, ValueError):
-            current = None
-        if current in ("local", "off"):
+        unread, current = True, None
+        for _ in range(2):  # one retry: a mode written blind could stop a local device's sync
+            try:
+                current = (http(f"{url}/v1/sessions/capture-policy?" + urllib.parse.urlencode(
+                    {"source": SOURCE, "device_id": device_id()}), token=key).get("effective") or {}).get("mode")
+                unread = False
+                break
+            except (OSError, ValueError):
+                continue
+        if unread:
+            # Not knowing the mode, no change (FB-2429 review): "off" written blind would also
+            # stop a local device's session sync. The server keeps expecting OTel that no
+            # longer comes, which stores nothing.
+            print("Local settings removed; the server's capture mode was not changed: it could not be read. "
+                  "Change this device's capture mode in the console if needed.")
+        elif current in ("local", "off"):
             # No OTel from this device already: local keeps its session sync, which turning
-            # telemetry off is not about (FB-2429), and neither mode holds the transcript flag.
+            # telemetry off is not about (FB-2429). Neither mode holds the transcript flag:
+            # the control plane refuses it with them, and a PATCH without it stores false.
             note_transcript(url, device_id(), False)
         else:
             target = "local" if current == "both" else "off"
