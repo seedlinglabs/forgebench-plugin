@@ -622,6 +622,26 @@ def test_disable_turns_otel_only_off(home, server, capsys):
     assert server.mode == "off"
 
 
+@pytest.mark.parametrize("picked", ["local", "off"])
+def test_disable_keeps_a_mode_without_otel_as_it_is(home, server, capsys, picked):
+    """FB-2429: a device whose mode was set to local (session sync only) or off elsewhere after
+    enable keeps it: turning telemetry off is not a reason to stop session sync."""
+    assert enable(server, capsys) == 0
+    server.mode = picked  # chosen in the console or the CLI meanwhile
+    patches = [c for c in server.calls if c[0] == "PATCH"]
+    assert otel.main(["disable"]) == 0
+    assert server.mode == picked
+    assert [c for c in server.calls if c[0] == "PATCH"] == patches  # nothing asked of the server
+
+
+@pytest.mark.parametrize("before, after", [("both", "local"), ("otel", "off")])
+def test_disable_stops_otel_and_keeps_session_sync(home, server, capsys, before, after):
+    assert enable(server, capsys) == 0
+    server.mode = before
+    assert otel.main(["disable"]) == 0
+    assert server.mode == after
+
+
 def test_url_comes_from_plugin_config_in_settings(home, server, capsys):
     write_settings(home, {"pluginConfigs": {"forgebench@forgebench": {"options": {"forgebench_url": server.url}}}})
     assert otel.main(["plan"]) == 0

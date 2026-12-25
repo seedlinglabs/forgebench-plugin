@@ -1332,14 +1332,19 @@ def cmd_disable(args) -> int:
                 {"source": SOURCE, "device_id": device_id()}), token=key).get("effective") or {}).get("mode")
         except (OSError, ValueError):
             current = None
-        target = "local" if current == "both" else "off"
-        try:
-            revision, _ = capture_policy(url, key, target, device_id())
-            ack(url, key, revision, target, device_id(), "applied")
-            if revision:
-                note_transcript(url, device_id(), False)
-        except Refused as exc:
-            print(f"Local settings removed; the server's capture mode was not changed: {exc}")
+        if current in ("local", "off"):
+            # No OTel from this device already: local keeps its session sync, which turning
+            # telemetry off is not about (FB-2429), and neither mode holds the transcript flag.
+            note_transcript(url, device_id(), False)
+        else:
+            target = "local" if current == "both" else "off"
+            try:
+                revision, _ = capture_policy(url, key, target, device_id())
+                ack(url, key, revision, target, device_id(), "applied")
+                if revision:
+                    note_transcript(url, device_id(), False)
+            except Refused as exc:
+                print(f"Local settings removed; the server's capture mode was not changed: {exc}")
     data_dir = plugin_data()
     key_file = helper_key_file() or (data_dir / KEY_FILE if lost and data_dir else None)
     if key_file:  # signed out: the next `on` signs in again
