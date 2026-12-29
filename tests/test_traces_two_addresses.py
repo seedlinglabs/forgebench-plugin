@@ -61,7 +61,8 @@ def test_foreign_installation_cannot_move_the_trace_destination(home, server, tm
     settings = traces.read_settings()
     configs = [
         ("forgebench@forgebench", {"options": {"forgebench_url": CONTROL}}),
-        ("forgebench@forgebench-dev", {"options": {"data_plane_url": "https://foreign.test"}}),
+        ("forgebench@forgebench-dev", {"options": {"forgebench_url": "https://dev-control.test",
+                                                 "data_plane_url": "https://foreign.test"}}),
     ]
     settings["pluginConfigs"] = dict(reversed(configs) if reverse else configs)
     (home / "claude" / "settings.json").write_text(json.dumps(settings))

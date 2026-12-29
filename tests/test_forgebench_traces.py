@@ -358,9 +358,11 @@ def test_gate(home, server, monkeypatch):
     assert traces.traces_target() is None  # Full-transcript traces saved off
     write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}}})
     assert traces.traces_target() is None  # no own entry: an unknown marketplace's off counts (fail closed)
-    write_settings(home, server.url, pluginConfigs={"forgebench@x": {"options": {"transcript_traces": False}},
-                                                    "forgebench@forgebench": {"options": {"transcript_traces": True}}})
-    assert traces.traces_target() is not None  # this copy's own entry says on: another entry says nothing
+    write_settings(home, server.url, pluginConfigs={
+        "forgebench@x": {"options": {"forgebench_url": "https://other.example.test", "transcript_traces": False}},
+        "forgebench@forgebench": {"options": {"forgebench_url": server.url, "transcript_traces": True}},
+    })
+    assert traces.traces_target() is not None  # this copy owns the exporter and opts in
     write_settings(home, server.url)
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES", "false")
     assert traces.traces_target() is None  # Full-transcript traces off: FB-911 native traces only
@@ -1866,7 +1868,7 @@ def test_a_configuration_reached_through_a_symlink_is_one_profile(home, tmp_path
 @pytest.mark.parametrize("owner", ["forgebench", "forgebench-dev"])
 def test_the_owning_edition_reads_only_its_own_saved_options(home, server, tmp_path, monkeypatch, owner):
     """Sonnet M1 (round 4): the owning edition has Full-transcript traces saved on; the other
-    edition, installed beside it with its defaults, has them saved off. The owner's hook neither
+    edition has a distinct control URL and has them saved off. The owner's hook neither
     deletes its outbox nor moves its watermark, and still sends; its own saved off still closes."""
     other = "forgebench-dev" if owner == "forgebench" else "forgebench"
     monkeypatch.setattr(traces.launcher, "manifest_default",
@@ -1875,8 +1877,10 @@ def test_the_owning_edition_reads_only_its_own_saved_options(home, server, tmp_p
     transcript, before = _stashed_and_watermark(home, server, tmp_path)
     server.requests.clear()
     write_settings(home, server.url, pluginConfigs={
-        f"forgebench@{owner}": {"options": {"transcript_traces": True, "telemetry": True}},
-        f"forgebench@{other}": {"options": {"transcript_traces": False, "telemetry": False}}})
+        f"forgebench@{owner}": {"options": {"forgebench_url": server.url,
+                                             "transcript_traces": True, "telemetry": True}},
+        f"forgebench@{other}": {"options": {"forgebench_url": "https://other.example.test",
+                                             "transcript_traces": False, "telemetry": False}}})
     monkeypatch.setattr(traces.launcher, "can_detach", lambda: False)  # hook_main: the cheap path only
     assert traces.cheap_state() == traces.ON
     assert traces.hook_main() == 0
@@ -1889,8 +1893,9 @@ def test_the_owning_edition_reads_only_its_own_saved_options(home, server, tmp_p
     assert traces._batch_files(traces.outbox_dir(server.endpoint, "sk_good"))
     assert (traces.traces_dir() / "state").exists()
     write_settings(home, server.url, pluginConfigs={
-        f"forgebench@{owner}": {"options": {"transcript_traces": False}},
-        f"forgebench@{other}": {"options": {"transcript_traces": True}}})
+        f"forgebench@{owner}": {"options": {"forgebench_url": server.url, "transcript_traces": False}},
+        f"forgebench@{other}": {"options": {"forgebench_url": "https://other.example.test",
+                                             "transcript_traces": True}}})
     assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
 
 
