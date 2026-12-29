@@ -780,10 +780,19 @@ def test_real_claude_mcp_is_not_redirected_by_options(tmp_path, listener):
     """Options never redirect the hard-coded MCP URL."""
     base, hits = listener
     home = tmp_path / "home"
+    # Keep Claude's profile and its macOS keychain operations in the fixture.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    security = bin_dir / "security"
+    security.write_text('#!/bin/sh\n[ "$1" = find-generic-password ] && exit 44\nexit 0\n')
+    security.chmod(0o755)
     redirects = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CONFIG_DIR", "FORGEBENCH_")
     env = {
         **{k: v for k, v in os.environ.items() if not k.startswith(redirects)},
         "HOME": str(home),
+        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "HTTPS_PROXY": "http://127.0.0.1:1",
+        "NO_PROXY": "127.0.0.1,localhost",
         "CLAUDE_CONFIG_DIR": str(home / ".claude"),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "DISABLE_AUTOUPDATER": "1",
@@ -794,6 +803,7 @@ def test_real_claude_mcp_is_not_redirected_by_options(tmp_path, listener):
         result = subprocess.run(
             ["claude", *args], input=stdin, capture_output=True, text=True, env=env, timeout=120, check=False
         )
+        assert result.returncode == 0, result.stderr
         return result.stdout + result.stderr
 
     def options() -> dict:
@@ -809,11 +819,18 @@ def test_real_claude_mcp_is_not_redirected_by_options(tmp_path, listener):
         return claude("mcp", "get", "plugin:forgebench:forgebench")
 
     claude("plugin", "marketplace", "add", str(PLUGIN))
-    claude("plugin", "install", "forgebench@forgebench", "--config", f"forgebench_url={base}")
+    claude("plugin", "install", "forgebench@forgebench")
+    # The URL is a settings-only option. Claude rejects it as an install flag.
+    settings_file = home / ".claude" / "settings.json"
+    settings = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert settings["enabledPlugins"]["forgebench@forgebench"] is True
+    entry = settings.setdefault("pluginConfigs", {}).setdefault("forgebench@forgebench", {})
+    entry.setdefault("options", {})["forgebench_url"] = base
+    settings_file.write_text(json.dumps(settings), encoding="utf-8")
     assert "mcp_url" not in options()
 
     # MCP is hard-coded to production: no option redirects it to the loopback listener.
-    mcp_status()
+    assert PROD_URL + "/mcp" in mcp_status()
     assert hits == [], hits
 
     configure({"sync": "false"})

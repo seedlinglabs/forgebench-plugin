@@ -653,6 +653,7 @@ def build_payload(root: Path, args: argparse.Namespace, findings: Findings, tool
         "agents": sorted(agents.values(), key=lambda a: (a["path"], a["declared_name"], a["framework"])),
         "agent_mcp_servers": links,
         "agent_base_tools": base,
+        "workflows": [],  # The control plane normalizes this field even when no workflows were discovered.
         "unresolved": unresolved[:1000],
         "gaps": gaps[:1000],
     }

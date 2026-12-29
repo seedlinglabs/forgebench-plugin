@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, run_helper, save_option,  # noqa: F401
+from test_forgebench_otel import (FakeServer, _setting, data as data, enable, home as home, otel, run_helper, save_option,
                                   settings, write_settings)
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
 

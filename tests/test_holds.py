@@ -11,19 +11,18 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, plan_code,  # noqa: F401
+from test_forgebench_otel import (_setting, data as data, enable, home as home, otel, plan_code,
                                   run_helper, save_option, settings, write_settings)
 from test_repo_settings import _cli, _options, _repo, _url, _user_settings  # noqa: F401
 from test_repo_settings import _run as _hook_run
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
-from test_two_addresses import (CONFIRMED, CONTROL, PLANE, _confirm, _env, _exported, _pin, _profile,  # noqa: F401
-                                planes)
+from test_two_addresses import (CONFIRMED, CONTROL, PLANE, _confirm, _env, _pin, _profile,
+                                planes as planes)
 
 MINE = "https://selfhosted.corp.test"
 OTHER = "https://other.test"
