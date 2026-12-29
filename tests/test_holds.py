@@ -11,19 +11,18 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, plan_code,  # noqa: F401
+from test_forgebench_otel import (_setting, data as data, enable, home as home, otel, plan_code,
                                   run_helper, save_option, settings, write_settings)
 from test_repo_settings import _cli, _options, _repo, _url, _user_settings  # noqa: F401
 from test_repo_settings import _run as _hook_run
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
-from test_two_addresses import (CONFIRMED, CONTROL, PLANE, _confirm, _env, _exported, _pin, _profile,  # noqa: F401
-                                planes)
+from test_two_addresses import (CONFIRMED, CONTROL, PLANE, _confirm, _env, _pin, _profile,
+                                planes as planes)
 
 MINE = "https://selfhosted.corp.test"
 OTHER = "https://other.test"
@@ -381,7 +380,8 @@ def test_the_managed_plugin_option_beats_the_users(home):
     managed.parent.mkdir()
     managed.write_text(_options(data_plane_url=PLANE))
     user = json.loads(_options(data_plane_url=OTHER))
-    assert rules.plugin_option(user, [managed], "data_plane_url") == PLANE
+    _, options = rules.plugin_options(user, [managed], "forgebench@forgebench")
+    assert options["data_plane_url"] == PLANE
 
 
 def test_a_deployment_asked_directly_answers_for_itself(home):

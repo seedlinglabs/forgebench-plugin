@@ -7,7 +7,8 @@ Usage (what ``hooks/hooks.json`` runs, exec form, no shell)::
 
 ``sync`` is read from the ``CLAUDE_PLUGIN_OPTION_SYNC`` environment Claude Code exports to
 hooks; when it is empty or unsubstituted (the Claude desktop app skips ``userConfig``
-defaults), from the saved settings, then the staged manifest's default. ``forgebench_cli_path``,
+defaults), from the installation's saved settings, then the staged manifest's default. A saved
+off applies even if a running session still exports on. ``forgebench_cli_path``,
 ``forgebench_url`` and ``data_plane_url`` are read from the user and managed settings files; the
 first two also from ``CLAUDE_PLUGIN_OPTION_*`` (Claude Code exports the user's own saved options,
 and 0.3.7 read them there). Variables a repository's settings put in the
@@ -56,7 +57,7 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
 sys.path.append(str(Path(__file__).resolve().parent))  # when loaded from its path, not run as a script
@@ -121,41 +122,35 @@ def user_settings_path() -> Path:
     return rules.user_settings_path()
 
 
-def settings_lookup_order(managed: list[Path] | None = None, user: Path | None = None) -> list[Path]:
-    """First match wins: managed drop-ins (the last-sorted, most specific, first), then the base
-    managed file, then the user settings. Managed always beats user."""
-    managed = managed_settings_paths() if managed is None else managed
-    return [*reversed(managed), user_settings_path() if user is None else user]
+def install_marketplace(root: PurePath | None = None) -> str | None:
+    script = Path(__file__)
+    # Keep the invocation path first so a symlinked cache entry still identifies the installation.
+    roots = (root,) if root is not None else (script.absolute().parent.parent, script.resolve().parent.parent)
+    return rules.install_marketplace(*roots)
 
 
-def saved_option(key: str, paths: list[Path] | None = None) -> str | None:
-    """``pluginConfigs["forgebench@<any>"].options[key]``, in ``settings_lookup_order``.
-
-    URL and CLI path are not install-dialog options: a value a rollout kit or ``claude plugin
-    configure`` saved is read here, so a self-hosted deployment keeps syncing to itself."""
-    for path in settings_lookup_order() if paths is None else paths:
+def installation(paths: list[Path], settings: dict | None = None,
+                 marketplace: str | None = None) -> tuple[str, dict[str, str]]:
+    if settings is None:
+        path = user_settings_path()
         try:
-            configs = rules.read_object(path).get("pluginConfigs")
+            settings = rules.read_object(path)
         except (OSError, ValueError):
-            continue  # ``rules.refusal`` holds everything while it can't be read
-        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
-            options = entry.get("options") if isinstance(entry, dict) else None
-            value = options.get(key) if isinstance(options, dict) else None
-            if isinstance(value, bool):  # a saved ``false`` is an answer, not an unset option
-                value = str(value).lower()
-            if name.split("@", 1)[0] == "forgebench" and isinstance(value, str) and not is_unset(value):
-                return unquote(value)
-    return None
+            raise rules.Held(f"the Claude settings file cannot be read ({path})") from None
+    return rules.plugin_options(settings, paths, "forgebench@" + marketplace if marketplace else None,
+                                manifest_default("marketplace") or "forgebench")
 
 
-def option(key: str, env: dict | None = None) -> str | None:
-    """Option ``key`` from ``CLAUDE_PLUGIN_OPTION_<KEY>`` (``DECLARED`` and ``ALSO_READ``), else a saved
-    ``pluginConfigs`` value, else the edition default (None if unreadable). ``env`` stands in for
-    the environment and the settings: the legacy form's arguments."""
-    value = (os.environ if env is None else env).get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    if not is_unset(value) and (env is not None or key in DECLARED | ALSO_READ):
+def option(key: str, saved: dict[str, str] | None = None) -> str | None:
+    """Read a hook option, this installation's saved value, or its edition default."""
+    if saved is None:
+        _, saved = installation(managed_settings_paths(), marketplace=install_marketplace())
+    if key == "sync" and key in saved and not sync_enabled(saved[key]):
+        return "false"
+    value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
+    if key in DECLARED | ALSO_READ and not is_unset(value):
         return unquote(value)
-    return (saved_option(key) if env is None else None) or manifest_default(key)
+    return saved.get(key) or manifest_default(key)
 
 
 def read_payload() -> bytes:
@@ -349,17 +344,42 @@ def recorded_hold(executable: str) -> str | None:
     return CLI_HOLDS.get(str(value.get("why"))) if same_cli else None
 
 
-def route(args: list[str], executable: str) -> list[str] | None:
+def route(args: list[str], executable: str, settings: tuple[str, dict[str, str]] | None = None,
+          paths: list[Path] | None = None) -> list[str] | None:
     """The CLI's arguments, or None to send nothing. Without a plane they are what they were,
     and the CLI is not asked anything."""
+    paths = managed_settings_paths() if paths is None else paths
+    try:
+        scope = installation(paths, marketplace=install_marketplace())
+    except rules.Held:
+        return None
+    entry, saved = scope
+    if (settings is not None and settings != scope) or ("sync" in saved and not sync_enabled(saved["sync"])):
+        return None  # the saved options changed while the hook detached, or sync is disabled
+    # A plane is only forwarded after this installation's settings have confirmed it.
+    flags = (arg.partition("=")[0] for arg in args)
+    if any(flag.startswith("--da") and "--data-plane-url".startswith(flag) for flag in flags):
+        return None
     found = url_argument(args)
     if found is None:
-        return None if rules.LOST else args
+        saved_url = option("forgebench_url", saved)
+        if saved_url is None:
+            return None
+        url = sync_url(with_pinned_control(saved_url), os.environ.get(MCP_URL_ENV, ""))
+        if url is None:
+            return None
+        args = [*args, "--url", url]
+        found = len(args) - 1, "", url
     index, prefix, url = found
-    paths = managed_settings_paths()
     control = rules.control_of(url, paths)
-    plane = option(rules.PLANE_OPTION)
-    if rules.refusal(control, plane, paths):
+    try:
+        rules.check_control_scope(control, entry, saved, paths)
+        plane = rules.scoped_plane(control, saved)
+        if plane:
+            rules.destination(control, plane, paths)
+    except rules.Held:
+        return None
+    if rules.refusal(control, plane, paths, entry) or rules.unscoped_cli_key(control, paths):
         return None  # the SessionStart hook says why
     if not (plane or rules.pin(paths)[1] or os.environ.get(rules.PLANE_ENV, "").strip()
             or rules.state_of(rules.profile(control)) not in (None, "none")):
@@ -398,13 +418,19 @@ def can_detach() -> bool:
 def main(argv: list[str]) -> int:
     if not can_detach():
         return 0
-    rules.drop_project_env()
+    paths = managed_settings_paths()
+    try:
+        settings = installation(paths, marketplace=install_marketplace())
+    except rules.Held:
+        return 0  # the SessionStart hook says why
+    entry, saved = settings
+    rules.drop_project_env(plugin_entry=entry)
     if not argv:  # host ignored the exec-form args: behave as the hook form
         argv = ["sync", "--quiet"]
     if argv[0] == "sync":
         # Hook form: options come from CLAUDE_PLUGIN_OPTION_* env vars, so a dropped empty
         # argument cannot shift anything. Defaults come from the staged manifest.
-        sync, cli, url = option("sync"), option("forgebench_cli_path"), option("forgebench_url")
+        sync, cli, url = (option(key, saved) for key in ("sync", "forgebench_cli_path", "forgebench_url"))
         if None in (sync, cli, url):
             return 0  # manifest missing or corrupt: never guess (a broken dev edition must not hit prod)
         if sync_enabled(sync):
@@ -414,9 +440,9 @@ def main(argv: list[str]) -> int:
         sync, cli, *rest = argv  # legacy positional form: <sync> <cli> sync ...
     else:
         return 0
-    if not sync_enabled(sync):
+    if not rest or rest[0] != "sync" or not sync_enabled(sync) or ("sync" in saved and not sync_enabled(saved["sync"])):
         return 0
-    cli = option("forgebench_cli_path", {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": cli})
+    cli = manifest_default("forgebench_cli_path") if is_unset(cli) else unquote(cli)
     if cli is None:
         return 0
     checked = with_url(rest, os.environ.get(MCP_URL_ENV, ""))
@@ -430,7 +456,7 @@ def main(argv: list[str]) -> int:
     try:
         payload = read_payload()
         executable = resolve(cli)
-        routed = route(rest, executable) if executable is not None else None
+        routed = route(rest, executable, settings, paths) if executable is not None else None
         if routed is not None:
             subprocess.run(
                 [executable, *routed],

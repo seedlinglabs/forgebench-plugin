@@ -404,6 +404,24 @@ def test_background_enable_turns_telemetry_on_without_a_typed_code(home, server,
     assert not otel.signin_state_file().exists()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("saved", [None, True, False])
+def test_background_enable_scopes_transcript_consent(home, transcript_server, monkeypatch, reverse, saved):
+    server = transcript_server
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+    own = {"telemetry": True, "forgebench_url": server.url}
+    if saved is not None:
+        own["transcript_traces"] = saved
+    entries = [
+        ("forgebench@forgebench", {"options": own}),
+        ("forgebench@forgebench-dev", {"options": {"telemetry": False, "transcript_traces": not saved}}),
+    ]
+    write_settings(home, {"pluginConfigs": dict(reversed(entries) if reverse else entries)})
+    assert otel.main(["background-enable"]) == 0
+    assert server.transcript is (saved is True)
+    assert otel.hook_traces(settings(home)["env"]) is (saved is True)
+
+
 def test_setting_on_when_already_set_up_shows_one_status_line(home, data, server, capsys, monkeypatch):
     """Set up: no sign-in, one line naming the host, traces and workspace (whoami's slug, saved
     at enable). Local files only: SessionStart makes no network call for it."""
@@ -971,6 +989,61 @@ def test_helper_removes_the_same_keys_as_disable():
     assert module.without_export({"env": full}) == {"env": otel.remove_env(full)}
 
 
+@pytest.mark.parametrize("same_profile", [True, False])
+def test_ambiguous_legacy_helper_upgrade_holds_only_the_matching_profile(
+        home, data, server, monkeypatch, capsys, same_profile):
+    env = otel.apply_env({}, "https://api.forgebench.ai", "fake", None, "test", True)
+    env.pop("OTEL_EXPORTER_OTLP_HEADERS")
+    local = {"env": env, otel.HELPER_SETTING: otel.helper_command(), "pluginConfigs": {
+        "forgebench@forgebench": {"options": {"telemetry": True}},
+        "forgebench@forgebench-dev": {"options": {"telemetry": False}},
+    }}
+    write_settings(home, local)
+    otel.record(env)
+    key_path = data / otel.KEY_FILE
+    data.mkdir(exist_ok=True)
+    key_path.write_text("fake")
+    record = {"settings": str(otel.settings_path() if same_profile else home / "other.json"),
+              "key_file": str(key_path), "control": server.url}
+    record_path = otel.state_dir() / otel.HELPER_CONFIG
+    otel.write_json(record_path, record)
+    sentinel = b"# legacy executable sentinel"
+    otel.helper_path().write_bytes(sentinel)
+    assert otel.main(["setting"]) == 0
+    message = capsys.readouterr().out
+    assert settings(home) == local and key_path.read_text() == "fake"
+    if not same_profile:
+        assert otel.helper_path().read_bytes() == sentinel
+        return
+    assert otel.helper_path().read_bytes() == otel.HELPER_SOURCE.read_bytes()
+    assert "ambiguous" in message and "Remove" in message
+    with monkeypatch.context() as helper_context:
+        helper_context.setattr(otel.rules, "__file__", str(otel.helper_path()))
+        assert otel.rules.main() == 1
+    helper = capsys.readouterr()
+    assert "ambiguous" in helper.err and not helper.out
+    assert settings(home) == local and key_path.read_text() == "fake"
+    assert otel.read_json(record_path) == {**record, otel.rules.LEGACY_OWNER_UNRESOLVED: True}
+    # Removing an edition does not assign its legacy key to the remaining edition.
+    write_settings(home, {**local, "pluginConfigs": {"forgebench@forgebench": local["pluginConfigs"]["forgebench@forgebench"]}})
+    with monkeypatch.context() as helper_context:
+        helper_context.setattr(otel.rules, "__file__", str(otel.helper_path()))
+        assert otel.rules.main() == 1 and not capsys.readouterr().out
+    assert otel.main(["disable"]) == 2
+    assert "Remove its otelHeadersHelper" in capsys.readouterr().err
+
+    # Follow the local recovery instructions. Keep the plugin settings and key.
+    write_settings(home, {"pluginConfigs": local["pluginConfigs"]})
+    original_key = key_path.read_text()
+    assert enable(server, capsys) == 0
+    updated = otel.read_json(record_path)
+    assert updated["plugin_entry"] == "forgebench@forgebench"
+    assert otel.rules.LEGACY_OWNER_UNRESOLVED not in updated
+    assert updated["control"] == server.url
+    assert original_key == "fake" and otel.current_key(settings(home)) == "sk_good"
+    assert [p for m, p, _ in server.calls if m == "GET" and p == "/v1/auth/whoami"] == ["/v1/auth/whoami"]
+
+
 def test_preflight_refuses_another_headers_helper(home, server, capsys):
     write_settings(home, {"otelHeadersHelper": "/opt/vendor/headers.sh"})
     assert otel.main(["plan", "--url", server.url]) == 2
@@ -1167,13 +1240,14 @@ def test_alive_never_signals_on_windows(monkeypatch):
     assert otel._alive(12345) is False
 
 
-def test_telemetry_is_off_when_any_edition_saves_it_off():
-    """Prod and dev editions install side by side; the headers helper stops on any entry off."""
+def test_telemetry_switch_is_scoped_to_the_installation(monkeypatch):
     configs = {"forgebench@forgebench": {"options": {"telemetry": True}},
                "forgebench@forgebench-dev": {"options": {"telemetry": "false"}}}
-    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is True
+    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is False
     assert otel.telemetry_switched_off({"pluginConfigs": {"forgebench@forgebench": {"options": {"telemetry": True}}}}) is False
     assert otel.telemetry_switched_off({}) is False
+    monkeypatch.setattr(otel, "install_marketplace", lambda: "forgebench-dev")
+    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is True
 
 
 def test_off_during_the_capture_policy_call_puts_the_server_mode_back(home, data, server, capsys, monkeypatch):
@@ -1673,6 +1747,63 @@ def test_enable_with_transcript_on_writes_the_hook_env(home, transcript_server, 
     assert otel.owned(env)
     assert otel.main(["status", "--url", server.url]) == 0
     assert "traces on (full transcript, sent by the plugin's hook)" in capsys.readouterr().out
+
+
+def test_foreign_static_exporter_keeps_its_transcript_mode(home, server, monkeypatch, capsys):
+    monkeypatch.setattr(otel, "install_marketplace", lambda: "forgebench")
+    monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
+    env = otel.apply_env({}, server.url, "sk_good", None, "test", True, transcript=True)
+    local = {"env": env, "pluginConfigs": {
+        "forgebench@forgebench": {"options": {
+            "telemetry": True, "transcript_traces": False, "forgebench_url": "https://other.example.test",
+        }},
+        "forgebench@forgebench-dev": {"options": {
+            "telemetry": True, "transcript_traces": True, "forgebench_url": server.url,
+        }},
+    }}
+    write_settings(home, local)
+    otel.record(env)
+    assert otel.main(["setting"]) == 0
+    assert otel.main(["background-transcript"]) == 0
+    assert settings(home) == local and not server.calls and not TRANSCRIPT_JOBS
+    assert otel.main(["disable"]) == 2
+    assert "another plugin installation" in capsys.readouterr().err
+    assert settings(home) == local
+    monkeypatch.setattr(otel, "install_marketplace", lambda: "forgebench-dev")
+    assert otel.transcript_ours(settings(home))
+
+
+def test_managed_transcript_off_holds_status_and_reconciles(home, transcript_server, capsys, monkeypatch):
+    server = transcript_server
+    _transcript(monkeypatch, "true")
+    assert enable(server, capsys) == 0 and server.transcript is True
+    capsys.readouterr()
+    otel.write_json(home / "managed" / "managed-settings.json", {"pluginConfigs": {
+        "forgebench@forgebench": {"options": {"transcript_traces": False}},
+    }})
+    assert otel.main(["status", "--url", server.url]) == 0
+    assert "traces held (Full-transcript traces is off)" in capsys.readouterr().out
+    assert otel.reconcile_transcript(settings(home))
+    assert otel.has_native_traces(settings(home)["env"])
+    assert run_transcript_jobs() == 1 and server.transcript is False
+
+
+def test_opt_out_during_enable_rolls_back_transcript_request(home, transcript_server, capsys, monkeypatch):
+    server = transcript_server
+    _transcript(monkeypatch, "true")
+    real = otel.capture_policy
+
+    def opt_out_after_request(url, key, mode, device, **fields):
+        result = real(url, key, mode, device, **fields)
+        if fields.get("transcript") is True:
+            save_option(home, "transcript_traces", False)
+        return result
+
+    monkeypatch.setattr(otel, "capture_policy", opt_out_after_request)
+    assert enable(server, capsys) == 2
+    assert "Full-transcript traces changed while enabling" in capsys.readouterr().err
+    assert server.transcript is False
+    assert "env" not in settings(home)
 
 
 def test_session_start_switches_develop_native_traces_to_the_hook_and_back(home, data, transcript_server, capsys,

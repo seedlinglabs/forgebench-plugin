@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from test_forgebench_otel import (FakeServer, _setting, data, enable, home, otel, run_helper, save_option,  # noqa: F401
+from test_forgebench_otel import (FakeServer, _setting, data as data, enable, home as home, otel, run_helper, save_option,
                                   settings, write_settings)
 from test_sync_hooks import PROD_URL, _run_hook, _wait_for, posix_only
 
@@ -108,6 +108,107 @@ def test_the_plane_option_saved_by_a_rollout_kit_is_read(tmp_path):
     (tmp_path / "managed" / "managed-settings.json").write_text(json.dumps(
         {"pluginConfigs": {"forgebench@forgebench": {"options": {"data_plane_url": PLANE}}}}))
     assert _sync(tmp_path, _env(tmp_path, _cli(tmp_path, planes=True))) == (CONTROL, PLANE)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_routes_only_use_options_from_the_same_installation(home, monkeypatch, reverse):
+    foreign = "https://foreign-plane.test"
+    configs = [
+        ("forgebench@forgebench", {"options": {"sync": True, "forgebench_url": CONTROL}}),
+        ("forgebench@forgebench-dev", {"options": {"sync": False, "data_plane_url": foreign}}),
+    ]
+    doc = {"pluginConfigs": dict(reversed(configs) if reverse else configs)}
+    write_settings(home, doc)
+    _profile(home / "state", CONFIRMED)
+    monkeypatch.setattr(otel.launcher, "knows_planes", lambda _: True)
+    args = ["sync", "--url", CONTROL]
+    assert otel.launcher.route(args, "/synthetic-cli") == args
+    assert otel.resolve_url(None) == CONTROL
+    assert otel.data_address(CONTROL) == (PLANE, "saved")
+    exporter = {**doc, "env": {"OTEL_EXPORTER_OTLP_ENDPOINT": PLANE + otel.OTEL_SUFFIX}}
+    assert otel.rules.hold_reason(exporter, CONTROL) is not None  # legacy helper has no owner
+
+
+def test_saved_sync_off_is_not_overridden_by_the_hook_environment(home, monkeypatch):
+    write_settings(home, {"pluginConfigs": {"forgebench@forgebench": {"options": {"sync": False}}}})
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_SYNC", "true")
+    assert otel.launcher.option("sync") == "false"
+    monkeypatch.setattr(otel.launcher, "detach", lambda: pytest.fail("disabled sync detached"))
+    assert otel.launcher.main(["sync", "--quiet"]) == 0
+    assert otel.launcher.main(["true", "/synthetic-cli", "sync", "--url", CONTROL]) == 0
+
+
+def test_ambiguous_installation_holds_sync_and_telemetry(home, capsys):
+    write_settings(home, {"pluginConfigs": {
+        "forgebench@corp-one": {"options": {"forgebench_url": CONTROL}},
+        "forgebench@corp-two": {"options": {"data_plane_url": PLANE}},
+    }})
+    assert otel.launcher.route(["sync", "--url", CONTROL], "/synthetic-cli") is None
+    assert otel.main(["plan"]) == 2
+    assert "ambiguous" in capsys.readouterr().err
+
+
+def test_renamed_installation_reads_the_same_entry_in_managed_and_user_settings(home, monkeypatch):
+    entry = "forgebench@corp-market"
+    monkeypatch.setattr(otel.launcher, "install_marketplace", lambda: "corp-market")
+    monkeypatch.setattr(otel, "install_marketplace", lambda: "corp-market")
+    monkeypatch.setattr(otel.launcher, "knows_planes", lambda _: True)
+    write_settings(home, {"pluginConfigs": {entry: {"options": {"forgebench_url": CONTROL}},
+                                          "forgebench@forgebench": {"options": {"sync": False}}}})
+    path = home / "managed" / "managed-settings.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"pluginConfigs": {
+        "forgebench@forgebench": {"options": {"data_plane_url": "https://foreign.test"}},
+        entry: {"options": {"data_plane_url": PLANE}},
+    }}))
+    args = ["sync", "--url", CONTROL]
+    assert otel.launcher.option("sync") == "true"
+    assert otel.launcher.route(args, "/synthetic-cli") == [*args, "--data-plane-url", PLANE]
+    assert otel.launcher.route(["sync"], "/synthetic-cli") == [*args, "--data-plane-url", PLANE]
+    assert otel.launcher.route([*args, "--data-plane-url", "https://unscoped.test"], "/synthetic-cli") is None
+    assert otel.data_address(CONTROL) == (PLANE, "option")
+    assert otel.launcher.route(["sync", "--url", "https://another-control.test"], "/synthetic-cli") is None
+
+
+def test_cli_environment_credential_is_held_for_the_wrong_installation(home, monkeypatch):
+    foreign = "https://other-control.test"
+    write_settings(home, {"pluginConfigs": {
+        "forgebench@forgebench": {"options": {"forgebench_url": CONTROL}},
+        "forgebench@forgebench-dev": {"options": {"forgebench_url": foreign}},
+    }})
+    state = home / "state"
+    state.mkdir(exist_ok=True)
+    (state / "credentials.json").write_text(json.dumps({CONTROL: "synthetic-own", foreign: "synthetic-foreign"}))
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "synthetic-foreign")
+    args = ["sync", "--url", CONTROL]
+    assert otel.launcher.route(args, "/synthetic-cli") is None
+    assert otel.cli_credential(CONTROL) == "synthetic-own"
+    monkeypatch.setenv("FORGEBENCH_API_KEY", "synthetic-own")
+    assert otel.launcher.route(args, "/synthetic-cli") == args
+    monkeypatch.delenv("FORGEBENCH_API_KEY")
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", foreign)
+    assert otel.launcher.route(["sync", "--url", foreign], "/synthetic-cli") is None
+    with pytest.raises(otel.Refused, match="different ForgeBench plugin installation"):
+        otel.resolve_url(None)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_headers_helper_uses_its_recorded_installation(home, data, planes, capsys, monkeypatch, reverse):
+    control, plane = planes
+    _confirm(home, control, plane)
+    assert enable(control, capsys) == 0
+    doc = settings(home)
+    configs = [
+        ("forgebench@forgebench", {"options": {"forgebench_url": control.url, "data_plane_url": plane.url}}),
+        ("forgebench@forgebench-dev", {"options": {"telemetry": False, "data_plane_url": "https://foreign.test"}}),
+    ]
+    doc["pluginConfigs"] = dict(reversed(configs) if reverse else configs)
+    write_settings(home, doc)
+    assert run_helper(home).returncode == 0
+    monkeypatch.setattr(otel, "install_marketplace", lambda: "forgebench-dev")
+    assert otel.current_key(doc) is None
+    assert otel.main(["status", "--url", "https://foreign.test"]) == 0
+    assert not any("/usage/telemetry/status" in path for _, path, _ in control.calls)
 
 
 @posix_only
@@ -254,12 +355,14 @@ def test_the_administrators_pin_beats_the_option(home, data, planes, capsys, mon
     assert "administrator pinned" in capsys.readouterr().err
 
 
-def test_a_workspace_without_a_plane_writes_the_same_files_and_makes_the_same_requests(home, data, capsys, planes):
+def test_a_workspace_without_a_plane_records_the_sign_in_and_makes_the_same_requests(home, data, capsys, planes):
     control, other = planes
     control.who = {"tenant_id": "t-1", "own_data_plane": False, "data_plane": None}
     assert enable(control, capsys) == 0
     assert _exported(home) == control.url + "/v1/telemetry/otlp"
-    assert set(json.loads((home / "state" / "otel-helper.json").read_text())) == {"settings", "key_file"}
+    helper = json.loads((home / "state" / "otel-helper.json").read_text())
+    assert helper["control"] == helper["endpoint"] == control.url
+    assert helper["plugin_entry"] == "forgebench@forgebench"
     assert set(json.loads((home / "state" / "otel-status.json").read_text())) == {"workspace"}
     assert [(m, p.split("?")[0]) for m, p, _ in control.calls] == [
         ("GET", "/v1/auth/whoami"), ("GET", "/v1/sessions/capture-policy"), ("GET", "/v1/sessions/capture-policy"),

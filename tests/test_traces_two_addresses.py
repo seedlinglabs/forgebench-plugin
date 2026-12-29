@@ -15,8 +15,8 @@ import time
 
 import pytest
 
-from test_forgebench_traces import (_saved_transcript_option, append_turn, home, no_sleep, payload,  # noqa: F401
-                                    sent_prompts, server, simple_transcript, traces, write_settings)
+from test_forgebench_traces import (_saved_transcript_option, append_turn, home as home, no_sleep as no_sleep, payload,
+                                    sent_prompts, server as server, simple_transcript, traces, write_settings)
 
 CONTROL = "https://cp.test"
 
@@ -53,6 +53,21 @@ def test_split_planes_send_to_the_data_plane_as_the_owning_edition(home, server,
     assert target[0] == server.url + traces.otel.OTEL_SUFFIX + traces.TRACES_SUFFIX
     assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 1
     assert server.requests and server.requests[0]["path"].endswith("/v1/telemetry/otlp/v1/traces")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_foreign_installation_cannot_move_the_trace_destination(home, server, tmp_path, reverse):
+    _split(home, server)
+    settings = traces.read_settings()
+    configs = [
+        ("forgebench@forgebench", {"options": {"forgebench_url": CONTROL}}),
+        ("forgebench@forgebench-dev", {"options": {"forgebench_url": "https://dev-control.test",
+                                                 "data_plane_url": "https://foreign.test"}}),
+    ]
+    settings["pluginConfigs"] = dict(reversed(configs) if reverse else configs)
+    (home / "claude" / "settings.json").write_text(json.dumps(settings))
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 1
+    assert len(server.requests) == 1
 
 
 def test_another_editions_control_plane_is_still_foreign(home, server):

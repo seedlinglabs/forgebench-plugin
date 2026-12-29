@@ -32,14 +32,16 @@ import os
 import platform
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePath
 from urllib.parse import urlsplit, urlunsplit
 
 CONFIG_NAME = "otel-helper.json"  # {"settings": <settings.json>, "key_file": <path>}
+LEGACY_OWNER_UNRESOLVED = "legacy_owner_unresolved"
 HELPER_SETTING = "otelHeadersHelper"
 OWNED_KEY = "capture_owned_otel_signatures"
 SOURCE = "claude_code"
 PLUGIN_PREFIX = "forgebench@"
+EDITION_MARKETPLACES = ("forgebench", "forgebench-dev", "forgebench-staging")
 ON = frozenset({"true", "1", "yes", "y", "on", "t", "enabled"})
 # The keys forgebench_otel.py writes (tests hold the two lists equal).
 REMOVED_ENV = (
@@ -210,14 +212,14 @@ def _address_saved(trusted: set, own: object) -> bool:
             os.environ[STATE_ENV] = theirs
 
 
-def _as_without(name: str, value: str) -> bool:
+def _as_without(name: str, value: str, plugin_entry: str | None) -> bool:
     """Whether ignoring an address or state directory would change nothing."""
     if name == STATE_ENV:
         return os.path.realpath(value) == os.path.realpath(Path.home() / ".forgebench-session-reviewer")
     if name in CERTIFICATES:
         return False
     if name in OPTIONS:
-        return name == "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL" and _changes_nothing(name, value)
+        return name == "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL" and _changes_nothing(name, value, plugin_entry)
     address = value.strip().rstrip("/").removesuffix("/mcp")
     return same(address, saved_address() or PRODUCTION_URL)
 
@@ -232,7 +234,7 @@ def _other_than_saved(key: str, command: bool) -> bool:
     return key.strip() not in saved if saved else command
 
 
-def drop_project_env(*, command: bool = False) -> None:
+def drop_project_env(*, command: bool = False, plugin_entry: str | None = None) -> None:
     """Remove every variable a project's settings name, whatever they give it, unless the user or
     managed settings set exactly what this process has; their value, if they set one, takes its
     place. A project settings file that can't be read names them all.
@@ -274,7 +276,7 @@ def drop_project_env(*, command: bool = False) -> None:
             continue
         named = unknown or _named(name) in project
         exported = strict and not named and (
-            (name in CLAUDE_STRICT or (command and name in OPTIONS)) and not _as_without(name, value)
+            (name in CLAUDE_STRICT or (command and name in OPTIONS)) and not _as_without(name, value, plugin_entry)
             or name == "FORGEBENCH_API_KEY" and _other_than_saved(value, command)
             or command and name in DATA_DIR_ENV and value)
         if not (named or exported):
@@ -300,7 +302,8 @@ def drop_project_env(*, command: bool = False) -> None:
         else:
             if name == STATE_ENV or name in ADDRESS_ENV:
                 LOST.add(name)
-            if name in NAMED_WHEN_DROPPED or (name in NAMED_UNLESS_HELD and not _changes_nothing(name, value)):
+            if name in NAMED_WHEN_DROPPED or (name in NAMED_UNLESS_HELD
+                                             and not _changes_nothing(name, value, plugin_entry)):
                 UNUSED.add(name)
     if hosted_named and _uses_another():  # after the loop: the state directory and key are settled
         LOST.add(HOSTED_OVER)
@@ -343,7 +346,7 @@ def _is_production(mcp_url: str) -> bool:
     return same(mcp_url.strip().rstrip("/").removesuffix("/mcp"), PRODUCTION_URL)
 
 
-def _changes_nothing(name: str, value: str) -> bool:
+def _changes_nothing(name: str, value: str, plugin_entry: str | None = None) -> bool:
     """An address that is used anyway: the hosted default, or the user's own saved option, which
     Claude Code exports and a project file that can't be read makes look like the project's."""
     if _is_production(value):
@@ -351,10 +354,10 @@ def _changes_nothing(name: str, value: str) -> bool:
     if name != "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL":
         return False
     try:
-        user = read_object(user_settings_path())
-    except (OSError, ValueError):
+        _, options = plugin_options(read_object(user_settings_path()), managed_paths(), plugin_entry)
+    except (OSError, ValueError, Held):
         return False
-    saved = plugin_option(user, managed_paths(), "forgebench_url")
+    saved = options.get("forgebench_url")
     return bool(saved) and same(value, saved)
 
 
@@ -396,7 +399,7 @@ def unused_note(held: bool = False) -> str | None:
             "read; remove it there, or set it in your own ~/.claude/settings.json")
 
 
-def address_lost(url: str, uploads: bool = False) -> str | None:
+def address_lost(url: str, uploads: bool = False, plugin_entry: str | None = None) -> str | None:
     """Why ``url`` must not be used: it is production only because an address was dropped. The
     administrator's pin of the control plane settles that. A saved ``forgebench_url`` option stands
     in only for a dropped ``forgebench_url`` variable: ``FORGEBENCH_MCP_URL`` overrides a saved
@@ -412,10 +415,10 @@ def address_lost(url: str, uploads: bool = False) -> str | None:
     if pin(paths)[0]:
         return None
     try:
-        user = read_object(user_settings_path())
-    except (OSError, ValueError):
-        user = {}
-    if plugin_option(user, paths, "forgebench_url"):
+        _, options = plugin_options(read_object(user_settings_path()), paths, plugin_entry)
+    except (OSError, ValueError, Held):
+        options = {}
+    if options.get("forgebench_url"):
         taken = [name for name in taken if name != "CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"]
     return _lost(taken[0]) if taken else None
 
@@ -642,11 +645,11 @@ def _unreadable_reason(broken: list[str]) -> str:
     return f"a settings file can't be read ({', '.join(broken)}), so what it sets is unknown; fix it"
 
 
-def refusal(control: str, option: str | None, paths: list[Path]) -> str | None:
+def refusal(control: str, option: str | None, paths: list[Path], plugin_entry: str | None = None) -> str | None:
     """Why nothing may be sent for ``control``, whatever the CLI would decide: an address a
     repository took, a settings file or the saved profile that can't be read, or an address from the
     environment nothing confirms."""
-    if why := address_lost(control, uploads=True):
+    if why := address_lost(control, uploads=True, plugin_entry=plugin_entry):
         return why
     if broken := unreadable(paths):
         return _unreadable_reason(broken)
@@ -702,25 +705,99 @@ def destination(control: str, option: str | None, paths: list[Path]) -> tuple[st
     return address, source
 
 
-def plugin_option(settings: dict, paths: list[Path], key: str) -> str | None:
-    """``pluginConfigs["forgebench@…"].options[key]``, managed (last file first) before user."""
-    documents = []
-    for path in reversed(paths):
-        try:
-            documents.append(read_object(path))
-        except (OSError, ValueError):
-            continue
-    for document in (*documents, settings):
-        configs = document.get("pluginConfigs")
-        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
-            options = entry.get("options") if isinstance(entry, dict) and name.startswith(PLUGIN_PREFIX) else None
-            value = options.get(key) if isinstance(options, dict) else None
-            if isinstance(value, str) and value.strip() and not value.strip().startswith("${"):
-                return value.strip().strip("'\"").strip()
+def install_marketplace(*roots: PurePath) -> str | None:
+    """Claude Code's cache path identifies a copy, including a renamed marketplace."""
+    for root in roots:
+        parts = root.parts
+        if len(parts) >= 6 and parts[-5:-3] == ("plugins", "cache") and parts[-2] == "forgebench":
+            return parts[-3]
     return None
 
 
-def hold_reason(settings: dict, control: str | None) -> str | None:
+def plugin_entries(settings: dict, paths: list[Path]) -> dict[str, dict[str, str]]:
+    """Options grouped by installation, with managed settings overriding user settings."""
+    documents = [settings]
+    for path in paths:
+        try:
+            documents.append(read_object(path))
+        except (OSError, ValueError):
+            raise Held(_unreadable_reason([str(path)])) from None
+    entries: dict[str, dict[str, str]] = {}
+    for document in documents:
+        enabled = document.get("enabledPlugins")
+        for name in enabled if isinstance(enabled, dict) else ():
+            if name.startswith(PLUGIN_PREFIX):
+                entries.setdefault(name, {})
+        configs = document.get("pluginConfigs")
+        for name, entry in (configs.items() if isinstance(configs, dict) else ()):
+            if not name.startswith(PLUGIN_PREFIX):
+                continue
+            saved = entries.setdefault(name, {})
+            options = entry.get("options") if isinstance(entry, dict) else None
+            for key, value in options.items() if isinstance(options, dict) else ():
+                if isinstance(value, bool):
+                    value = str(value).lower()
+                if isinstance(value, str):
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                        value = value[1:-1].strip()
+                    if value and not value.startswith("${"):
+                        saved[key] = value
+    return entries
+
+
+def plugin_options(settings: dict, paths: list[Path], entry: str | None = None,
+                   edition: str | None = None) -> tuple[str | None, dict[str, str]]:
+    entries = plugin_entries(settings, paths)
+    default_entry = PLUGIN_PREFIX + edition if edition else None
+    if entry is None and default_entry in entries:
+        entry = default_entry
+    if entry is None:
+        others = {PLUGIN_PREFIX + name for name in EDITION_MARKETPLACES if edition and name != edition}
+        candidates = entries.keys() - others
+        if len(candidates) > 1:
+            raise Held("the ForgeBench plugin installation is ambiguous; check the enabled plugins and pluginConfigs")
+        entry = next(iter(candidates), default_entry)
+    return entry, entries.get(entry, {})
+
+
+def scoped_plane(control: str, options: dict[str, str]) -> str | None:
+    """The saved plane belongs to this installation's saved control address."""
+    plane, saved = options.get(PLANE_OPTION), options.get("forgebench_url")
+    if plane and saved and not same(saved, control):
+        raise Held("the selected control plane differs from the plugin installation that configured data_plane_url")
+    return plane
+
+
+def check_control_scope(control: str, entry: str, options: dict[str, str], paths: list[Path]) -> None:
+    """An environment override may not turn a hook into a different configured installation."""
+    if same(control, options.get("forgebench_url")):
+        return
+    try:
+        entries = plugin_entries(read_object(user_settings_path()), paths)
+    except (OSError, ValueError):
+        raise Held(_unreadable_reason([str(user_settings_path())])) from None
+    if any(name != entry and same(control, saved.get("forgebench_url")) for name, saved in entries.items()):
+        raise Held("the selected control plane is configured for a different ForgeBench plugin installation")
+
+
+def unscoped_cli_key(control: str, paths: list[Path]) -> bool:
+    """With several plugin installations, an environment key must be saved for this control URL."""
+    key = os.environ.get("FORGEBENCH_API_KEY", "").strip()
+    if not key:
+        return False
+    try:
+        entries = plugin_entries(read_object(user_settings_path()), paths)
+        if len(entries) < 2:
+            return False
+        saved = read_object(state_dir() / "credentials.json")
+    except (OSError, ValueError, Held):
+        return True
+    return saved.get(control) != key
+
+
+def hold_reason(settings: dict, control: str | None, entry: str | None = None,
+                expected_endpoint: str | None = None) -> str | None:
     """Why the configured exporter must get no key now, or None. ``control``: recorded at setup
     when it differs from the exporter's address."""
     env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
@@ -731,12 +808,19 @@ def hold_reason(settings: dict, control: str | None) -> str | None:
     paths = managed_paths()
     control = control or control_of(base, paths)
     try:
-        address, _ = destination(control, plugin_option(settings, paths, PLANE_OPTION), paths)
+        entry, options = plugin_options(settings, paths, entry)
+        check_control_scope(control, entry, options, paths)
+        plane = scoped_plane(control, options)
+        if why := refusal(control, plane, paths, entry):
+            return why
+        address, _ = destination(control, plane, paths)
     except Held as exc:
         return str(exc)
     if canonical(address) != canonical(base):
         return (f"this workspace's data now goes to {shown(address)}, not {shown(base)}; "
                 "run /forgebench:telemetry off, then on")
+    if expected_endpoint and (not isinstance(expected_endpoint, str) or not same(base, expected_endpoint)):
+        return "the telemetry exporter endpoint differs from the saved sign-in"
     return None
 
 
@@ -770,22 +854,17 @@ def _ours(settings: dict) -> bool:
     return isinstance(command, str) and Path(__file__).name in command
 
 
-def stop_reason(settings: dict, key_file: Path) -> str | None:
+def stop_reason(settings: dict, key_file: Path, entry: str | None, options: dict[str, str]) -> str | None:
     try:
         if not key_file.read_text().strip():
             return "the forgebench plugin is uninstalled (no reporting key)"
     except OSError:
         return "the forgebench plugin is uninstalled (no reporting key)"
     enabled = settings.get("enabledPlugins")
-    states = [v for k, v in enabled.items() if k.startswith(PLUGIN_PREFIX)] if isinstance(enabled, dict) else []
-    if states and not any(v is True for v in states):
+    if isinstance(enabled, dict) and entry in enabled and enabled[entry] is not True:
         return "the forgebench plugin is disabled"
-    configs = settings.get("pluginConfigs")
-    for name, entry in (configs.items() if isinstance(configs, dict) else ()):
-        options = entry.get("options") if isinstance(entry, dict) and name.startswith(PLUGIN_PREFIX) else None
-        if isinstance(options, dict) and "telemetry" in options:
-            if str(options["telemetry"]).strip().strip("'\"").lower() not in ON:
-                return "the forgebench plugin's Telemetry setting is off"
+    if "telemetry" in options and options["telemetry"].lower() not in ON:
+        return "the forgebench plugin's Telemetry setting is off"
     return None
 
 
@@ -831,12 +910,21 @@ def clean_up(settings_path: Path) -> None:
 
 
 def main() -> int:
-    drop_project_env()
+    # The helper lives outside the plugin and may be invoked after it has been uninstalled.
     try:
         config = _read(Path(__file__).resolve().parent / CONFIG_NAME)
         settings_path, key_file = Path(config["settings"]), Path(config["key_file"])
     except (OSError, ValueError, KeyError, TypeError):
         print("forgebench: telemetry helper is not configured", file=sys.stderr)
+        return 1
+    drop_project_env(plugin_entry=config.get("plugin_entry"))
+    if settings_path.resolve() != user_settings_path().resolve():
+        print("forgebench: telemetry is held, nothing is sent: the helper belongs to a different Claude configuration",
+              file=sys.stderr)
+        return 1
+    if config.get(LEGACY_OWNER_UNRESOLVED):
+        print("forgebench: telemetry is held, nothing is sent: the legacy helper's installation is ambiguous",
+              file=sys.stderr)
         return 1
     try:
         settings = read_object(settings_path)
@@ -844,7 +932,12 @@ def main() -> int:
         print(f"forgebench: telemetry is held, nothing is sent: {_unreadable_reason([str(settings_path)])}",
               file=sys.stderr)
         return 1
-    reason = stop_reason(settings, key_file)
+    try:
+        entry, options = plugin_options(settings, managed_paths(), config.get("plugin_entry"))
+    except Held as exc:
+        print(f"forgebench: telemetry is held, nothing is sent: {exc}", file=sys.stderr)
+        return 1
+    reason = stop_reason(settings, key_file, entry, options)
     if reason:
         try:
             clean_up(settings_path)
@@ -853,7 +946,13 @@ def main() -> int:
         print(f"forgebench: telemetry export stopped: {reason}; it was removed from {settings_path}",
               file=sys.stderr)
         return 1
-    held = hold_reason(settings, config.get("control"))
+    held = hold_reason(settings, config.get("control"), entry, config.get("endpoint"))
+    if expected := config.get("endpoint"):
+        env = settings.get("env")
+        endpoint = env.get("OTEL_EXPORTER_OTLP_ENDPOINT", "") if isinstance(env, dict) else ""
+        inherited = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)
+        if not isinstance(expected, str) or not isinstance(inherited, str) or not same(inherited, expected + OTEL_SUFFIX):
+            held = held or "the telemetry exporter endpoint differs from the saved sign-in"
     if held:  # temporary: the key is withheld, the exporter stays
         print(f"forgebench: telemetry is held, nothing is sent: {held}", file=sys.stderr)
         return 1

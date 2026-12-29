@@ -18,7 +18,7 @@ import contextlib
 import json
 import logging
 import os
-import random
+# FORGEBENCH PATCH: deterministic carrier IDs remove the need for random.
 import sys
 import threading
 import time
@@ -514,10 +514,12 @@ class FileLock:
 
 # ----------------- State file reading and writing -----------------
 def load_hook_state() -> Dict[str, Any]:
-    try:
-        if not STATE_FILE.exists():
-            return {}
+    try:  # FORGEBENCH PATCH: expose state read errors rather than interpreting them as empty state
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:  # FORGEBENCH PATCH: only a missing parser state file is initial state
+        return {}
+    except OSError:
+        raise
     except Exception:
         return {}
 
@@ -627,6 +629,8 @@ def save_hook_state(state: Dict[str, Any]) -> None:
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, STATE_FILE)
+    except OSError:  # FORGEBENCH PATCH: a failed commit must leave a deferred end eligible for retry
+        raise
     except Exception as e:
         debug(f"save_hook_state failed: {e}")
 
@@ -872,10 +876,7 @@ def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[
     Reads only new bytes since session_state.offset. Keeps session_state.buffer for partial last line.
     Returns parsed JSON lines and updated state.
     """
-    if not transcript_path.exists():
-        return [], session_state
-
-    try:
+    try:  # FORGEBENCH PATCH: propagate transcript stat and read errors to the replay worker
         file_size = transcript_path.stat().st_size
         if file_size < session_state.offset:
             # Transcript was rotated or truncated — restart from the beginning.
@@ -897,6 +898,8 @@ def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[
             f.seek(session_state.offset)
             chunk = f.read()
             new_offset = f.tell()
+    except OSError:  # FORGEBENCH PATCH: a failed read is not an empty transcript
+        raise
     except Exception as e:
         debug(f"read_new_jsonl failed: {e}")
         return [], session_state
@@ -2195,7 +2198,7 @@ def build_session_history(
     Reads from byte 0 on purpose: the emission offset only tracks what was
     exported, while a generation input needs every earlier message.
     """
-    rows = read_subagent_jsonl(transcript_path)
+    rows = read_subagent_jsonl(transcript_path, required=True)  # FORGEBENCH PATCH: retry missing history
     if not rows:
         return None
     history = SessionHistory()
@@ -2996,10 +2999,12 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
 
     return latest_end_timestamp
 
-def read_subagent_jsonl(path: Path) -> Optional[List[Dict[str, Any]]]:
+def read_subagent_jsonl(path: Path, *, required: bool = False) -> Optional[List[Dict[str, Any]]]:  # FORGEBENCH PATCH
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except Exception as e:
+        if required and isinstance(e, OSError):  # FORGEBENCH PATCH: defer when the main file cannot be read
+            raise
         info(f"transcript read failed ({path}): {type(e).__name__}: {e}")
         return None
 

@@ -222,7 +222,7 @@ def test_vendored_hook_is_upstream_plus_only_the_marked_patches():
     """``langfuse_parity/upstream/langfuse_hook.py.txt`` is upstream's file at the pinned commit
     (its sha256 is recorded in UPSTREAM.md). Every hunk where the vendored file differs from it
     carries a ``FORGEBENCH PATCH`` marker, and there are exactly as many hunks as UPSTREAM.md
-    had when it was vendored (10): an unmarked edit anywhere fails here."""
+    lists: an unmarked edit anywhere fails here."""
     upstream_bytes = (PARITY / "upstream" / "langfuse_hook.py.txt").read_bytes()
     assert hashlib.sha256(upstream_bytes).hexdigest() == UPSTREAM_SHA256
     notes = (SCRIPTS / "_vendor" / "langfuse_claude_code" / "UPSTREAM.md").read_text(encoding="utf-8")
@@ -234,4 +234,4 @@ def test_vendored_hook_is_upstream_plus_only_the_marked_patches():
     unmarked = [(i1 + 1, j1 + 1) for i1, i2, j1, j2 in hunks
                 if not any("FORGEBENCH PATCH" in line for line in vendored[j1:j2])]
     assert unmarked == [], f"unmarked changes at (upstream line, vendored line): {unmarked}"
-    assert len(hunks) == 10
+    assert len(hunks) == 19

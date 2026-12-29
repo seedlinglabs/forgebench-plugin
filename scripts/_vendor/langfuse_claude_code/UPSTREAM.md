@@ -15,15 +15,18 @@ official plugin does. `scripts/forgebench_traces.py` runs it.
 | Where | Change | Why |
 |---|---|---|
 | module docstring | provenance line | |
+| imports | remove unused `random` | the carrier ID is deterministic |
 | `_forgebench_options`, `_opt`, `_core_opt` | read options from `forgebench_langfuse_otlp.OPTIONS`, never `os.environ` | no `LANGFUSE_*` / `CC_LANGFUSE_*` reads; ForgeBench sets the options |
 | SDK import block | `Langfuse`, `propagate_attributes`, `otel_trace_api` from `forgebench_langfuse_otlp` | stdlib only: no Langfuse SDK, no OpenTelemetry |
 | `LangfuseMedia` | always `None` | images are never captured (text markers only) |
 | `create_langfuse_client` | no `LANGFUSE_MEDIA_UPLOAD_ENABLED` write | no SDK; never touch the environment |
 | `_forgebench_phantom_span_id`, `_build_forced_trace_context`, `remote_parent` | phantom carrier span id from `sha256(trace id)` instead of `random.getrandbits(64)` | resends must be byte-identical |
+| `load_hook_state`, `save_hook_state` | propagate state read and write errors (a missing state file still initializes an empty state) | only a successful parser commit clears a deferred SessionEnd |
+| `read_new_jsonl`, `read_subagent_jsonl`, `build_session_history` | propagate the main transcript's stat and read errors, including the reads for consent and history | retries keep the final turn and reproduce the same spans |
 
 Everything else is byte-for-byte upstream: `tests/test_langfuse_parity.py` diffs this file
 against the stored upstream copy (hash checked) and fails on any changed hunk without a
-`FORGEBENCH PATCH` marker, or if the number of hunks (10) changes. It also checks the output
+`FORGEBENCH PATCH` marker, or if the number of hunks (19) changes. It also checks the output
 against spans captured from the unmodified upstream hook on the real Langfuse SDK 4.18.0, and
 that no `langfuse`/`opentelemetry` import or `random.getrandbits(64)` is left.
 

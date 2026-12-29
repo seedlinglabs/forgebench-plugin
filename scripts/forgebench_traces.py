@@ -97,8 +97,8 @@ outbox belongs to one endpoint and one key (non-reversible fingerprints name it)
 stashed for this endpoint under another key are deleted, never sent with a different key;
 another endpoint's batches are kept (age and size bounds only) and never sent here. Redirects are never
 followed (a 3xx is a failure: the key never goes to another address). A batch counts as sent
-only on a 2xx with a JSON object answer. Network errors leave everything for a later firing.
-5xx, 429, 3xx, 404, 405, 408, 425 and a 2xx without a JSON object back that batch off
+only on a 2xx with an OTLP acknowledgment. Network errors leave everything for a later firing.
+5xx, 429, 3xx, 404, 405, 408, 425 and a 2xx without a valid acknowledgment back that batch off
 (``Retry-After`` honoured) while later batches go on. Such an answer counts as an attempt
 against the batch only when another batch was sent in the same drain; after MAX_ATTEMPTS it is
 dropped and logged. When nothing gets through (PROBE_FAILURES such answers in a row: an outage),
@@ -158,7 +158,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).absolute().parent  # keep Claude Code's installation path through sibling imports
 sys.path.insert(0, str(HERE))
 import forgebench_langfuse_otlp as otlp  # noqa: E402  (same directory)
 import forgebench_otel as otel  # noqa: E402  (settings, key, device id, state dir)
@@ -365,31 +365,15 @@ def log(message: str) -> None:
 # --------------------------------------------------------------------------- gate
 
 
-ON, SAVED_OFF, STALE_OFF = "on", "saved-off", "stale-off"  # option states
+ON, SAVED_OFF, STALE_OFF = otel.ON, otel.SAVED_OFF, otel.STALE_OFF
 
 
 def option_state(name: str, settings: dict) -> str:
-    """A Boolean plugin option of this edition as of now, read from its own entry
-    (``pluginConfigs["forgebench@<the marketplace it was installed from>"]``,
-    ``otel.own_option_flag``; with no value there, a saved off in any entry that is not a known
-    other edition's): another edition's saved values never close, purge or move anything here.
-    SAVED_OFF: saved off (that wins: the user's choice as of now). Else this process's
-    ``CLAUDE_PLUGIN_OPTION_<NAME>`` (its value when the session started), else a saved on, else
-    the edition default: ON, or STALE_OFF (no saved "off" says so; only this process's
-    environment or the default)."""
-    saved = otel.own_option_flag(settings, name)
-    if saved is False:
-        return SAVED_OFF
-    value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name.upper()}", "")
-    if not launcher.is_unset(value):
-        return ON if otel.switch_word_on(value) else STALE_OFF  # as the repository drop reads it
-    if saved is True:
-        return ON
-    return ON if otel.switch_word_on(launcher.manifest_default(name) or "false") else STALE_OFF
+    return otel.switch_state(name, otel.installation(settings)[1])
 
 
-def option_on(name: str, settings: dict) -> bool:
-    return option_state(name, settings) == ON
+def trace_switch_states(options: dict[str, str]) -> tuple[str, str]:
+    return otel.switch_state("telemetry", options), otel.switch_state(otel.TRANSCRIPT_OPTION, options)
 
 
 def read_settings() -> dict | None:
@@ -441,6 +425,14 @@ def own_exporter(env: dict, settings: dict | None = None) -> bool:
     (``otel.export_control``: recorded at setup, the CLI's profile or the administrator's pin) is
     compared too; this edition's URL is the pinned control plane when only the default is set
     (``launcher.with_pinned_control``)."""
+    if settings is not None:
+        try:
+            matches = (otel.exporter_helper_matches(settings) if otel.our_helper(settings)
+                       else otel.static_exporter_matches(settings))
+        except otel.Refused:
+            return False
+        if not matches:
+            return False
     configured = launcher.with_pinned_control(otel.configured_url() or "")
     own = launcher.sync_url(configured, os.environ.get(launcher.MCP_URL_ENV, ""))
     endpoint = str(env.get("OTEL_EXPORTER_OTLP_ENDPOINT") or "").rstrip("/").removesuffix(otel.OTEL_SUFFIX)
@@ -501,19 +493,10 @@ def hold_reason(settings: dict) -> str | None:
     file or the CLI's profile can't be read, or a repository's settings named an address or the
     state directory. A hold is temporary: nothing is deleted and no watermark moves."""
     try:
-        paths = otel.managed_paths()
-        recorded = None
-        if otel.our_helper(settings):
-            with contextlib.suppress(otel.Refused):
-                recorded = otel.read_json(otel.state_dir() / otel.HELPER_CONFIG).get("control")
         control = otel.export_control(settings)
-        option = otel.rules.plugin_option(settings, paths, otel.rules.PLANE_OPTION)
-        why = (otel.rules.refusal(control, option, paths)
-               or otel.rules.hold_reason(settings, recorded if isinstance(recorded, str) else None))
-        if why:
-            return why
-        moved = otel.exporter_moved(settings)
-        return moved[1] if moved else None
+        entry, _ = otel.installation(settings)
+        config = otel.read_json(otel.state_dir() / otel.HELPER_CONFIG) if otel.our_helper(settings) else {}
+        return otel.rules.hold_reason(settings, control, entry, config.get("endpoint"))
     except Exception as exc:  # noqa: BLE001 - unknown is a hold, never a send
         return f"the destination could not be checked ({type(exc).__name__})"
 
@@ -536,13 +519,18 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
     if settings is None:
         log("traces skipped: the settings file cannot be read right now; nothing changed")
         return None, UNKNOWN
+    try:
+        _, options = otel.installation(settings)
+    except otel.Refused:
+        log(HELD)
+        return None, UNKNOWN
     if foreign_exporter(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return None, FOREIGN
     if owner_held(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return None, UNKNOWN
-    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    states = trace_switch_states(options)
     if SAVED_OFF in states:
         return None, MACHINE
     if otel.managed_telemetry():
@@ -845,7 +833,7 @@ def _fold_edition_off(data: dict, clock: float) -> None:
     _set_closed(data, clock if at is None else min(at, clock), clock)
 
 
-def note_unowned_off(settings: dict, now: float | None = None) -> None:
+def note_unowned_off(options: dict[str, str], now: float | None = None) -> None:
     """The gate stopped before its saved-off check: the exporter is another edition's
     (FOREIGN) or whose it is can't be told (``owner_held``). Nothing of the machine's is moved
     or deleted then, but an option saved off in this edition's own entry is still the user's
@@ -857,7 +845,7 @@ def note_unowned_off(settings: dict, now: float | None = None) -> None:
     Never raises (it runs in the synchronous hook): a failure is logged."""
     if not traces_dir().exists():
         return
-    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    states = trace_switch_states(options)
     if SAVED_OFF not in states:
         return
     now = time.time() if now is None else now
@@ -1066,7 +1054,7 @@ def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
     the compaction: what it summarises is not here), or when its boundary names a
     ``logicalParentUuid`` (the last row it summarises) that is not in this file. A boundary
     without one (older Claude Code builds) is not checked for it."""
-    rows = hook.read_subagent_jsonl(transcript) or []
+    rows = hook.read_subagent_jsonl(transcript, required=True) or []
     out: dict[str, float | None] = {}
     earliest: float | None = math.inf
     seen: set = set()
@@ -1737,7 +1725,7 @@ def post_timeout(body: bytes) -> float:
 
 
 def post(endpoint: str, key: str, device: str, body: bytes, timeout: float | None = None) -> Result:
-    """One POST. ``sent``: 2xx with a JSON object answer (detail counts rejected spans, if any).
+    """One POST. ``sent``: 2xx with an OTLP acknowledgment (detail counts rejected spans, if any).
     ``hold``: 401 (the key may be valid again). ``drop``: other 4xx (resending the same bytes
     cannot help). ``retry``: 5xx, 429, a redirect, 404/405/408/425 (a server that does not
     have the route yet), or a 2xx that is not an OTLP answer. ``offline``: no HTTP answer."""
@@ -1752,7 +1740,7 @@ def post(endpoint: str, key: str, device: str, body: bytes, timeout: float | Non
     try:
         with _opener(endpoint).open(request, timeout=timeout or post_timeout(body)) as response:
             status = response.status
-            text = response.read(1 << 20)
+            text = response.read((1 << 20) + 1)
     except urllib.error.HTTPError as exc:
         code, wait = exc.code, retry_after(exc.headers)
         with contextlib.suppress(Exception):
@@ -1767,24 +1755,33 @@ def post(endpoint: str, key: str, device: str, body: bytes, timeout: float | Non
     if not 200 <= status < 300:
         return Result("retry", f"HTTP {status}", status)
     try:
-        answer = json.loads(text)
+        rejected, message = parse_ack(text)
     except ValueError:
-        answer = None
-    if not isinstance(answer, dict):
         return Result("retry", f"HTTP {status} without an OTLP answer", status)
-    partial = answer.get("partialSuccess")
-    if isinstance(partial, dict):
-        try:
-            rejected = int(partial.get("rejectedSpans") or 0)
-        except (TypeError, ValueError):
-            rejected = 0
-        if rejected:
-            message = partial.get("errorMessage")
-            if isinstance(message, str) and NO_CONSENT in message and rejected >= span_count(body) > 0:
-                return Result("sent", f"{rejected} span(s) rejected: no transcript consent on the server",
-                              status, no_consent=True)
-            return Result("sent", f"{rejected} span(s) rejected", status)
+    if rejected:
+        if NO_CONSENT in message and rejected >= span_count(body) > 0:
+            return Result("sent", f"{rejected} span(s) rejected: no transcript consent on the server",
+                          status, no_consent=True)
+        return Result("sent", f"{rejected} span(s) rejected", status)
     return Result("sent", "", status)
+
+
+def parse_ack(text: bytes) -> tuple[int, str]:
+    if len(text) > 1 << 20:
+        raise ValueError("OTLP acknowledgment is too large")
+    answer = json.loads(text)
+    if not isinstance(answer, dict) or answer.keys() - {"partialSuccess"}:
+        raise ValueError("expected ExportTraceServiceResponse")
+    partial = answer.get("partialSuccess", {})
+    if not isinstance(partial, dict) or partial.keys() - {"rejectedSpans", "errorMessage"}:
+        raise ValueError("invalid partialSuccess")
+    rejected = partial.get("rejectedSpans", 0)
+    if isinstance(rejected, str) and rejected.isascii() and rejected.isdecimal() and len(rejected) <= 19:
+        rejected = int(rejected)  # ProtoJSON serializes int64 as a decimal string
+    message = partial.get("errorMessage", "")
+    if type(rejected) is not int or not 0 <= rejected < 2**63 or not isinstance(message, str):
+        raise ValueError("invalid partialSuccess fields")
+    return rejected, message
 
 
 def _inline_retry(result: Result) -> bool:
@@ -1927,14 +1924,14 @@ def defer_session_end(session_id: str, transcript: Path) -> None:
 
 
 def process_session(hook: Any, target: tuple[str, str, str], session_id: str, transcript: Path,
-                    session_end: bool, timeout: float) -> int:
+                    session_end: bool, timeout: float) -> int | None:
     """Collect, stash, then commit the parser's state, under the session's lock. Returns the
-    number of spans stashed."""
+    number of spans stashed, or None if processing was skipped."""
     endpoint, key, device = target
     lock = traces_dir() / "locks" / f"session-{_session_tag(session_id)}.lock"
     with file_lock(lock, timeout), state_lock():
         if not still_on():
-            return 0
+            return None
         spans, commit = collect(hook, session_id, transcript, session_end, watermark(session_id))
         resource = resource_attributes(device, session_id)
         for body in batches(spans, resource):
@@ -1954,10 +1951,14 @@ def replay_deferred_ends(hook: Any, target: tuple[str, str, str], now: float | N
                     path.unlink()
                     continue
                 data = json.loads(path.read_text(encoding="utf-8"))
-                process_session(hook, target, str(data["session_id"]), Path(data["transcript_path"]), True,
-                                DEFERRED_LOCK_TIMEOUT)
+                if process_session(hook, target, str(data["session_id"]), Path(data["transcript_path"]), True,
+                                   DEFERRED_LOCK_TIMEOUT) is None:
+                    continue
             except TimeoutError:
                 continue  # still busy: next firing
+            except OSError as exc:
+                log(f"deferred session end kept for retry: {type(exc).__name__}")
+                continue
             except Exception as exc:  # noqa: BLE001
                 log(f"deferred session end dropped: {type(exc).__name__}")
             with contextlib.suppress(OSError):
@@ -2107,13 +2108,17 @@ def cheap_state() -> str:
     settings = read_settings()
     if settings is None:
         return UNKNOWN
+    try:
+        _, options = otel.installation(settings)
+    except otel.Refused:
+        return UNKNOWN
     if foreign_exporter(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return FOREIGN
     if owner_held(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return UNKNOWN  # held: nothing deleted, no watermark moves
-    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    states = trace_switch_states(options)
     return SAVED_OFF if SAVED_OFF in states else STALE_OFF if STALE_OFF in states else ON
 
 
@@ -2129,7 +2134,7 @@ def spawn_windows(payload: bytes) -> None:
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     try:
         subprocess.Popen(  # noqa: S603 - our own script, fixed arguments
-            [sys.executable, str(Path(__file__).resolve()), "worker", path],
+            [sys.executable, str(Path(__file__).absolute()), "worker", path],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=flags, close_fds=True,
         )
@@ -2187,7 +2192,10 @@ def hook_main() -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
-        otel.rules.drop_project_env()  # FB-2191: before anything reads the environment
+        entry = None
+        with contextlib.suppress(otel.Refused):
+            entry, _ = otel.installation()
+        otel.rules.drop_project_env(plugin_entry=entry)  # before anything reads the routing environment
         if not argv and os.environ.get("COPILOT_HOOK_DIR"):
             return 0  # Copilot's Claude hook adapter omits the declared arguments
         command = argv[0] if argv else "hook"

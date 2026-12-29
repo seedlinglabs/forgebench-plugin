@@ -107,6 +107,7 @@ def test_payload_from_the_fixture_repo(repo, home):
     payload, raw, proc = scan_to_file(repo, home)
 
     assert payload["schema"] == "forgebench.scan/v1"
+    assert payload["workflows"] == []
     assert payload["scanner"]["version"] == scan.SCANNER_VERSION
     assert len(payload["scanner"]["sha256"]) == 64
     assert payload["repo"] == {
