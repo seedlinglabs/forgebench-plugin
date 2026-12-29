@@ -55,6 +55,20 @@ def test_split_planes_send_to_the_data_plane_as_the_owning_edition(home, server,
     assert server.requests and server.requests[0]["path"].endswith("/v1/telemetry/otlp/v1/traces")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_foreign_installation_cannot_move_the_trace_destination(home, server, tmp_path, reverse):
+    _split(home, server)
+    settings = traces.read_settings()
+    configs = [
+        ("forgebench@forgebench", {"options": {"forgebench_url": CONTROL}}),
+        ("forgebench@forgebench-dev", {"options": {"data_plane_url": "https://foreign.test"}}),
+    ]
+    settings["pluginConfigs"] = dict(reversed(configs) if reverse else configs)
+    (home / "claude" / "settings.json").write_text(json.dumps(settings))
+    assert traces.run(payload(simple_transcript(tmp_path)), sleep=no_sleep) == 1
+    assert len(server.requests) == 1
+
+
 def test_another_editions_control_plane_is_still_foreign(home, server):
     _split(home, server)
     os.environ["CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL"] = "https://other-edition.test"

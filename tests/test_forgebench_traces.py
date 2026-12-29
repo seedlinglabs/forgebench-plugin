@@ -10,6 +10,7 @@ hook returning at once and detaching (POSIX, as a subprocess) and the Windows br
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -885,10 +886,73 @@ def test_redirects_are_never_followed(raw_server, status):
     assert len(raw_server.requests) == 1  # the key never went to the Location
 
 
-@pytest.mark.parametrize("body", [b"<html>login</html>", b"", b"[]"])
+@pytest.mark.parametrize("body", [
+    b"<html>login</html>", b"", b"[]", b'{"status":"maintenance"}', b'{"partialSuccess":null}',
+    b'{"partialSuccess":{"status":"maintenance"}}', b'{"partialSuccess":{"rejectedSpans":true}}',
+    b'{"partialSuccess":{"rejectedSpans":-1}}', b'{"partialSuccess":{"rejectedSpans":1.5}}',
+    b'{"partialSuccess":{"errorMessage":42}}',
+])
 def test_a_2xx_without_an_otlp_answer_is_not_sent(raw_server, body):
     _answer(raw_server, 200, body)
     assert traces.post(raw_server.endpoint, "k", "d", b"{}").outcome == "retry"
+
+
+def test_a_proxy_json_response_keeps_the_batch_until_a_valid_ack(home, raw_server):
+    endpoint = raw_server.endpoint
+    batch = traces.stash(traces.outbox_dir(endpoint, "k"), b"{}")
+    now = time.time()
+    _answer(raw_server, 200, b'{"status":"maintenance"}')
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now) == 0
+    assert batch.exists()
+    _answer(raw_server, 200, b'{"partialSuccess":{"rejectedSpans":"0","errorMessage":"warning"}}')
+    assert traces.drain(endpoint, "k", "d", sleep=no_sleep, now=now + traces.MAX_RETRY_AFTER + 1) == 1
+    assert not batch.exists()
+
+
+@pytest.mark.parametrize("stage", ["read", "stash", "commit"])
+def test_deferred_session_end_survives_transient_io(home, monkeypatch, stage):
+    target = ("https://plane.test/v1/traces", "k", "d")
+    traces.defer_session_end("s", home / "transcript.jsonl")
+    marker, = traces.deferred_dir().glob("*.json")
+    calls = []
+
+    def commit():
+        calls.append("commit")
+
+    def collect(*args):
+        calls.append(args[3])
+        return [{"name": "final span"}], commit
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO if stage == "read" else errno.ENOSPC, "synthetic failure")
+
+    monkeypatch.setattr(traces, "still_on", lambda: True)
+    monkeypatch.setattr(traces, "collect", collect)
+    with monkeypatch.context() as failing:
+        if stage == "read":
+            read_text = Path.read_text
+            failing.setattr(Path, "read_text", lambda path, **kw: fail() if path == marker else read_text(path, **kw))
+        elif stage == "stash":
+            failing.setattr(traces, "stash", fail)
+        else:
+            failing.setattr(traces, "collect", lambda *args: (collect(*args)[0], fail))
+        traces.replay_deferred_ends(None, target)
+        assert marker.exists()
+    traces.replay_deferred_ends(None, target)
+    assert calls[-2:] == [True, "commit"]
+    assert not marker.exists()
+    batches = traces._batch_files(traces.outbox_dir(*target[:2]))
+    assert len(batches) == (2 if stage == "commit" else 1)
+    assert len({batch.read_bytes() for batch in batches}) == 1  # a retry after stashing sends the same spans
+
+
+def test_a_deferred_session_end_expires_even_if_storage_still_fails(home, monkeypatch):
+    traces.defer_session_end("s", home / "transcript.jsonl")
+    marker, = traces.deferred_dir().glob("*.json")
+    monkeypatch.setattr(traces, "process_session", lambda *args: pytest.fail("replayed an expired marker"))
+    traces.replay_deferred_ends(None, ("https://plane.test/v1/traces", "k", "d"),
+                                now=marker.stat().st_mtime + traces.OUTBOX_MAX_AGE + 1)
+    assert not marker.exists()
 
 
 def test_retry_after_is_honoured(home, raw_server):

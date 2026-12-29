@@ -548,7 +548,8 @@ def test_a_saved_sync_switch_counts_when_the_hook_gets_no_option(tmp_path, monke
     m = _load_launcher()
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"pluginConfigs": {"forgebench@forgebench": {"options": {"sync": saved}}}}))
-    monkeypatch.setattr(m, "settings_lookup_order", lambda: [path])
+    monkeypatch.setattr(m, "user_settings_path", lambda: path)
+    monkeypatch.setattr(m, "managed_settings_paths", lambda: [])
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_SYNC", raising=False)
     assert m.sync_enabled(m.option("sync")) is enabled
 
@@ -567,11 +568,11 @@ def test_saved_option_a_managed_drop_in_beats_the_base_file_and_user(tmp_path, m
 
     monkeypatch.setattr(rules, "system_managed_dir", lambda: base.parent)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    assert m.saved_option("forgebench_url") == "https://team.test"
+    assert m.option("forgebench_url") == "https://team.test"
     (tmp_path / "managed" / "managed-settings.d" / "10-team.json").unlink()
-    assert m.saved_option("forgebench_url") == "https://base.test"
+    assert m.option("forgebench_url") == "https://base.test"
     base.unlink()
-    assert m.saved_option("forgebench_url") == "https://user.test"
+    assert m.option("forgebench_url") == "https://user.test"
 
 
 @posix_only
@@ -621,12 +622,13 @@ def test_sync_unset_takes_the_manifest_default(value):
     assert _load_launcher().sync_enabled(value)
 
 
-def test_option_strips_one_layer_of_quotes_for_url_and_cli():
+def test_option_strips_one_layer_of_quotes_for_url_and_cli(monkeypatch):
     m = _load_launcher()
-    env = {"CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL": '"https://own.test/"', "CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH": "'/opt/fb'"}
-    assert m.option("forgebench_url", env) == "https://own.test/"
-    assert m.sync_url(m.option("forgebench_url", env)) == "https://own.test"
-    assert m.option("forgebench_cli_path", env) == "/opt/fb"
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_URL", '"https://own.test/"')
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_FORGEBENCH_CLI_PATH", "'/opt/fb'")
+    assert m.option("forgebench_url", {}) == "https://own.test/"
+    assert m.sync_url(m.option("forgebench_url", {})) == "https://own.test"
+    assert m.option("forgebench_cli_path", {}) == "/opt/fb"
     assert m.unquote('""x""') == '"x"'
 
 

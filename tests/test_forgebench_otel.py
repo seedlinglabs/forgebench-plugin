@@ -1167,13 +1167,14 @@ def test_alive_never_signals_on_windows(monkeypatch):
     assert otel._alive(12345) is False
 
 
-def test_telemetry_is_off_when_any_edition_saves_it_off():
-    """Prod and dev editions install side by side; the headers helper stops on any entry off."""
+def test_telemetry_switch_is_scoped_to_the_installation(monkeypatch):
     configs = {"forgebench@forgebench": {"options": {"telemetry": True}},
                "forgebench@forgebench-dev": {"options": {"telemetry": "false"}}}
-    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is True
+    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is False
     assert otel.telemetry_switched_off({"pluginConfigs": {"forgebench@forgebench": {"options": {"telemetry": True}}}}) is False
     assert otel.telemetry_switched_off({}) is False
+    monkeypatch.setattr(otel, "install_marketplace", lambda: "forgebench-dev")
+    assert otel.telemetry_switched_off({"pluginConfigs": configs}) is True
 
 
 def test_off_during_the_capture_policy_call_puts_the_server_mode_back(home, data, server, capsys, monkeypatch):

@@ -54,7 +54,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path, PurePath
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).absolute().parent))
 import forgebench_otel_headers as rules  # noqa: E402  (which address gets what)
 import forgebench_sync_launcher as launcher  # noqa: E402  (same directory; URL rules)
 import forgebench_tls  # noqa: E402
@@ -366,7 +366,7 @@ def saved_option_flag(settings: dict, name: str) -> bool | None:
 
 
 # Every edition's marketplace name (``stage_release.marketplace_name``): prod, dev, staging.
-EDITION_MARKETPLACES = ("forgebench", "forgebench-dev", "forgebench-staging")
+EDITION_MARKETPLACES = rules.EDITION_MARKETPLACES
 
 
 def plugin_root() -> Path:
@@ -386,11 +386,7 @@ def install_marketplace(root: PurePath | None = None) -> str | None:
     organisation-synced copy (``plugins/synced/<bucket>/...``); the caller then uses
     ``defaults.json``."""
     roots = (root,) if root is not None else (Path(os.path.abspath(__file__)).parent.parent, plugin_root())
-    for candidate in roots:
-        parts = candidate.parts
-        if len(parts) >= 6 and parts[-5] == "plugins" and parts[-4] == "cache" and parts[-2] == "forgebench" and parts[-3]:
-            return parts[-3]
-    return None
+    return rules.install_marketplace(*roots)
 
 
 def own_plugin_entry() -> str:
@@ -398,6 +394,13 @@ def own_plugin_entry() -> str:
     was installed from (``install_marketplace``), else the one release staging writes into
     ``defaults.json`` (prod ``forgebench``, dev ``forgebench-dev``, staging ``forgebench-staging``)."""
     return "forgebench@" + (install_marketplace() or launcher.manifest_default("marketplace") or "forgebench")
+
+
+def installation(settings: dict | None = None) -> tuple[str, dict[str, str]]:
+    try:
+        return launcher.installation(managed_paths(), settings, install_marketplace())
+    except rules.Held as exc:
+        raise Refused(str(exc)) from None
 
 
 def own_option_flag(settings: dict, name: str) -> bool | None:
@@ -501,7 +504,7 @@ def cli_credential(url: str) -> str | None:
     stored for another host is never offered here). A missing or unreadable file is None. The key
     is only read: nothing here writes, rotates or deletes the CLI's credentials."""
     from_env = os.environ.get(CLI_ENV_KEY, "").strip()
-    if from_env:
+    if from_env and not rules.unscoped_cli_key(url, managed_paths()):
         return from_env
     try:
         stored = read_json(state_dir() / "credentials.json").get(url)
@@ -525,11 +528,9 @@ def cli_reporting_key(url: str) -> tuple[str, dict] | None:
 
 
 def saved_telemetry(settings: dict) -> bool | None:
-    """The Telemetry setting saved in these settings (/config or `switch`), read from the file:
-    CLAUDE_PLUGIN_OPTION_TELEMETRY is the value when the process started. False if any
-    ``forgebench@*`` entry is off (prod and dev editions install side by side; the headers helper
-    reads it the same way), True if one is on, None if none saves it."""
-    return saved_option_flag(settings, "telemetry")
+    """The Telemetry setting for this installation, as saved on disk."""
+    value = installation(settings)[1].get("telemetry")
+    return launcher.sync_enabled(value) if value is not None else None
 
 
 def telemetry_switched_off(settings: dict) -> bool:
@@ -556,7 +557,10 @@ def helper_key_file() -> Path | None:
     if rules.state_lost():
         return None  # the default directory's record may be another setup's
     try:
-        value = read_json(state_dir() / HELPER_CONFIG).get("key_file")
+        config = read_json(state_dir() / HELPER_CONFIG)
+        if not helper_matches(config):
+            return None
+        value = config.get("key_file")
     except Refused:
         return None
     return Path(value) if isinstance(value, str) and value else None
@@ -574,7 +578,27 @@ def current_key(settings: dict) -> str | None:
         return None
 
 
-def install_helper(key: str, control: str | None = None) -> None:
+def helper_matches(config: dict, settings: dict | None = None) -> bool:
+    """The shared helper record belongs to this Claude configuration and installation."""
+    path = config.get("settings")
+    if not isinstance(path, str) or Path(path).resolve() != settings_path().resolve():
+        return False
+    entry = config.get("plugin_entry")
+    if entry is None:  # an older helper record has no installation identity
+        document = read_json(settings_path()) if settings is None else settings
+        try:
+            entry, _ = rules.plugin_options(document, managed_paths())
+        except rules.Held:
+            return False
+    return entry is None or entry == installation(settings)[0]
+
+
+def exporter_helper_matches(settings: dict) -> bool:
+    config = read_json(state_dir() / HELPER_CONFIG)
+    return not config or helper_matches(config, settings)
+
+
+def install_helper(key: str, control: str, endpoint: str) -> None:
     """Key into the plugin data dir (0600); helper and its config into the state dir."""
     data = plugin_data()
     data.mkdir(parents=True, exist_ok=True)
@@ -585,7 +609,8 @@ def install_helper(key: str, control: str | None = None) -> None:
     os.chmod(key_file, 0o600)
     refresh_helper()
     write_json(state_dir() / HELPER_CONFIG, {"settings": str(settings_path()), "key_file": str(key_file),
-                                            **({"control": control} if control else {})})
+                                            "plugin_entry": installation()[0], "control": control,
+                                            "endpoint": endpoint})
 
 
 def refresh_helper() -> None:
@@ -898,17 +923,8 @@ def check_plan(code: str | None, expected: str) -> None:
 
 
 def configured(key: str) -> str | None:
-    """A plugin option. Claude Code exports options to hooks (``CLAUDE_PLUGIN_OPTION_*``) but none
-    to a skill's Bash commands, so fall back to ``pluginConfigs`` in the managed, then the user
-    settings (any ``forgebench@<marketplace>``), then the edition's default. The variable counts for
-    ``launcher.DECLARED`` and ``launcher.ALSO_READ``."""
-    env_value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{key.upper()}", "")
-    if key in launcher.DECLARED | launcher.ALSO_READ and not launcher.is_unset(env_value):
-        return launcher.unquote(env_value)
-    saved = launcher.saved_option(key, launcher.settings_lookup_order(managed_paths(), settings_path()))
-    if saved:
-        return saved
-    return launcher.manifest_default(key)
+    """A hook option, this installation's saved value, or its edition default."""
+    return launcher.option(key, installation()[1])
 
 
 def configured_url() -> str | None:
@@ -918,7 +934,8 @@ def configured_url() -> str | None:
 def resolve_url(value: str | None) -> str:
     """The control plane: sign-in, the capture policy and status (FB-2191)."""
     paths = managed_paths()
-    value = value or configured_url() or ""
+    entry, options = installation()
+    value = value or launcher.option("forgebench_url", options) or ""
     # Where an environment-only address was ignored and no option names another: the saved sign-in.
     if (rules.EXPORTED & {"FORGEBENCH_URL", "FORGEBENCH_MCP_URL"} and rules.saved_address()
             and launcher.unquote(value).rstrip("/") in ("", launcher.PRODUCTION_URL)):
@@ -929,15 +946,20 @@ def resolve_url(value: str | None) -> str:
     url = launcher.sync_url(value, os.environ.get(launcher.MCP_URL_ENV, ""))
     if not url:
         raise Refused("the Forgebench URL must be https (http only for localhost); set the plugin's forgebench_url")
-    if why := rules.address_lost(url):
+    if why := rules.address_lost(url, plugin_entry=entry):
         raise Refused(f"{why}; nothing was sent")
-    return rules.control_of(url, paths)
+    control = rules.control_of(url, paths)
+    try:
+        rules.check_control_scope(control, entry, options, paths)
+    except rules.Held as exc:
+        raise Refused(str(exc)) from None
+    return control
 
 
 def data_address(control: str) -> tuple[str, str]:
     """``(address, source)`` telemetry goes to; refused while that is unknown."""
     try:
-        return rules.destination(control, configured(rules.PLANE_OPTION), managed_paths())
+        return rules.destination(control, rules.scoped_plane(control, installation()[1]), managed_paths())
     except rules.Held as exc:
         raise Refused(f"{exc}; nothing was sent") from None
 
@@ -1012,8 +1034,10 @@ def exporter_moved(settings: dict) -> tuple[str | None, str] | None:
     ``(new address, why)``, the address None while it is unknown."""
     base = endpoint_base(env_of(settings))
     try:
-        target, _ = rules.destination(export_control(settings), configured(rules.PLANE_OPTION), managed_paths())
-    except rules.Held as exc:
+        control = export_control(settings)
+        plane = rules.scoped_plane(control, installation(settings)[1])
+        target, _ = rules.destination(control, plane, managed_paths())
+    except (rules.Held, Refused) as exc:
         return None, str(exc)
     if rules.canonical(target) == rules.canonical(base):
         return None
@@ -1049,7 +1073,7 @@ def repoint(settings: dict) -> str:
     with settings_lock():
         settings = fresh_settings(path)
         env = {**env_of(settings), "OTEL_EXPORTER_OTLP_ENDPOINT": target + OTEL_SUFFIX}
-        install_helper(key, control if target != control else None)
+        install_helper(key, control, target)
         write_json(path, {**settings, "env": env})
         record(env)
     return f"forgebench: telemetry now goes to {_host(target)}. Restart Claude Code to apply."
@@ -1068,6 +1092,8 @@ def preflight(settings: dict) -> None:
     if status == "ours" and not owned(env):
         raise Refused("the Forgebench exporter in your Claude Code settings was changed outside setup; "
                       "it was left untouched. Re-run `forgebench setup`, or remove it from settings.json by hand.")
+    if our_helper(settings) and not rules.state_lost() and not exporter_helper_matches(settings):
+        raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
     if HELPER_SETTING in settings and not our_helper(settings):
         raise Refused(f"your Claude Code settings already set {HELPER_SETTING} "
                       f"({settings.get(HELPER_SETTING)}); it was left untouched")
@@ -1102,7 +1128,8 @@ def cmd_status(args) -> int:
     if status == "ours" and our_helper(settings) and not rules.state_lost():
         print("Key: held by the forgebench plugin (" + ("present" if current_key(settings) else
               "missing: turn Telemetry off and on, or run /forgebench:telemetry on") + ")")
-    report = received(url, current_key(settings)) if status == "ours" and url else {}
+    report = (received(url, current_key(settings))
+              if status == "ours" and url and rules.same(url, export_control(settings)) else {})
     if not report:
         print("Received by Forgebench: unknown (not configured, or the server could not be asked)")
     else:
@@ -1155,7 +1182,7 @@ def with_saved_url(settings: dict, url: str | None) -> dict:
     if not url:
         return settings
     configs = dict(settings.get("pluginConfigs") or {})
-    name = next((n for n in configs if n.split("@", 1)[0] == "forgebench"), "forgebench@forgebench")
+    name, _ = installation(settings)
     entry = dict(configs.get(name) or {})
     entry["options"] = {**(entry.get("options") or {}), "forgebench_url": url}
     configs[name] = entry
@@ -1182,11 +1209,14 @@ def cmd_enable(args) -> int:
     transcript = transcript_traces(settings)
     check_plan(args.confirm, plan_code(url, traces, path, target, transcript))
     helper = helper_mode()
-    key = current_key(settings) if exporter_status(env) == "ours" else None
+    key = current_key(settings) if exporter_status(env) == "ours" and rules.same(export_control(settings), url) else None
     if not key and helper:  # a key kept from an earlier sign-in (plugin disabled, then enabled again)
         try:
-            key = (plugin_data() / KEY_FILE).read_text().strip() or None
-        except OSError:
+            config = read_json(state_dir() / HELPER_CONFIG)
+            path_for_key = helper_key_file()
+            if path_for_key == plugin_data() / KEY_FILE and rules.same(config.get("control"), url):
+                key = path_for_key.read_text().strip() or None
+        except (OSError, Refused):
             key = None
     who = whoami(url, key) if key else None
     from_cli = reporting_key_ok(who) and key_source() == FROM_CLI  # a kept key keeps its origin
@@ -1224,7 +1254,7 @@ def cmd_enable(args) -> int:
         with settings_lock():  # `switch off` saves under it: no lost update between check and write
             settings = fresh_settings(path)  # and once more after the capture-policy calls
             if helper:
-                install_helper(key, url if target != url else None)
+                install_helper(key, url, target)
             new_settings = exporter_settings(settings, target, key, who.get("email"), device, traces, helper,
                                              transcript)
             write_json(path, with_saved_url(new_settings, args.url and url))
@@ -1310,6 +1340,8 @@ def cmd_disable(args) -> int:
     if status == "other":
         raise Refused("the configured exporter is not Forgebench's; it was left untouched")
     lost = rules.state_lost()  # no setup record to go by: the helper setting still says it is ours
+    if our_helper(settings) and not lost and not exporter_helper_matches(settings):
+        raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
     if lost and not our_helper(settings):
         raise Refused(f"{lost}; nothing was changed")
     if not lost and not owned(env):
@@ -1430,7 +1462,7 @@ def cancel_sign_in() -> None:
 def start_background_sign_in(wait: float = 5.0) -> str:
     """Start `background-enable` detached (one at a time) and return the message for the user,
     with the sign-in link. Deterministic: the hook does this, not the model."""
-    script = Path(__file__).resolve()
+    script = Path(__file__).absolute()
     if os.name != "posix":
         return ("forgebench: Telemetry is on in the plugin settings but not set up yet. "
                 "Run: /forgebench:telemetry on")
@@ -1495,7 +1527,7 @@ def data_args() -> list[str]:
 def start_background_repoint(why: str) -> str:
     """Move the exporter outside the hook, so the session start never waits on the network. The
     helper withholds the key meanwhile; ``announce`` says how it went."""
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "background-repoint", *data_args()],
+    subprocess.Popen([sys.executable, str(Path(__file__).absolute()), "background-repoint", *data_args()],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True, close_fds=True)
     return (f"forgebench · warning: telemetry is held, nothing is sent: {why}. Moving it in the background; "
@@ -1692,37 +1724,47 @@ def status_line(settings: dict, on: bool) -> str | None:
 
 def sync_held() -> str | None:
     """Why this session's uploads are held. The sync hooks are silent, so this hook says it."""
-    if not launcher.sync_enabled(launcher.option("sync") or "false"):
-        return None
-    saved = launcher.option("forgebench_url")
-    if saved is None:
-        return None  # a broken manifest: the launcher starts nothing
-    url = launcher.sync_url(launcher.with_pinned_control(saved), os.environ.get(launcher.MCP_URL_ENV, ""))
-    why = uploads_refusal(url) if url else ("the ForgeBench URL (forgebench_url, or FORGEBENCH_MCP_URL) is not "
-                                            "a usable https address")
+    try:
+        scope = installation()
+        if not launcher.sync_enabled(launcher.option("sync", scope[1]) or "false"):
+            return None
+        saved = launcher.option("forgebench_url", scope[1])
+        if saved is None:
+            return None  # a broken manifest: the launcher starts nothing
+        url = launcher.sync_url(launcher.with_pinned_control(saved), os.environ.get(launcher.MCP_URL_ENV, ""))
+        why = uploads_refusal(url, scope) if url else ("the ForgeBench URL (forgebench_url, or FORGEBENCH_MCP_URL) is not "
+                                                      "a usable https address")
+    except Refused as exc:
+        why = str(exc)
     return f"forgebench · warning: coding sessions are not uploaded: {why}" if why else None
 
 
 def moved_by_a_drop() -> str | None:
     """Why a session start signs in nowhere: the address the environment named was dropped, and
     what is left is another server's. Somebody who runs `switch on` is told, and gets the last sign-in's."""
-    return rules.address_lost(configured_url() or launcher.PRODUCTION_URL, uploads=True)
+    entry, options = installation()
+    return rules.address_lost(launcher.option("forgebench_url", options) or launcher.PRODUCTION_URL,
+                              uploads=True, plugin_entry=entry)
 
 
-def uploads_refusal(url: str) -> str | None:
+def uploads_refusal(url: str, scope: tuple[str, dict[str, str]] | None = None) -> str | None:
     """What ``launcher.route``, or the CLI it starts, would hold ``url``'s uploads for."""
     paths = managed_paths()
-    option = launcher.option(rules.PLANE_OPTION)
+    entry, options = scope or installation()
     control = rules.control_of(url, paths)
-    if why := rules.refusal(control, option, paths):
-        return why
     try:
+        rules.check_control_scope(control, entry, options, paths)
+        option = rules.scoped_plane(control, options)
+        if why := rules.refusal(control, option, paths, entry):
+            return why
+        if rules.unscoped_cli_key(control, paths):
+            return "FORGEBENCH_API_KEY is not saved for this installation's control plane"
         _address, source = rules.destination(control, option, paths)
     except rules.Held as exc:
         return str(exc)
     if source != "none" and os.environ.get(CLI_ENV_KEY, "").strip():
         # An older CLI cannot tell whose workspace that key belongs to, so none is started.
-        cli = launcher.resolve(launcher.option("forgebench_cli_path") or "")
+        cli = launcher.resolve(launcher.option("forgebench_cli_path", options) or "")
         return launcher.recorded_hold(cli) if cli else None
     return None
 
@@ -1730,9 +1772,12 @@ def uploads_refusal(url: str) -> str | None:
 def warnings(hook: bool = False) -> list[str | None]:
     """What the session start and ``status`` add: held uploads, variables not used, the CA bundle.
     A *hook* names here what a command says on stderr, which nobody sees of a hook."""
-    on = (launcher.sync_enabled(launcher.option("sync") or "false")
-          or (launcher.option("telemetry") or "false").strip().lower() in launcher.SYNC_ON)
     held = sync_held()
+    try:
+        _, options = installation()
+        on = any(launcher.sync_enabled(launcher.option(key, options) or "false") for key in ("sync", "telemetry"))
+    except Refused:
+        on = False
     notes = (rules.unused_note(held is not None) if on else None,
              rules.exported_note(held or "") if on and hook else None, forgebench_tls.bundle_problem())
     try:
@@ -2012,7 +2057,7 @@ def start_background_transcript() -> None:
     if handle is None:
         return  # one is running; it re-reads the setting before it ends
     handle.close()
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "background-transcript", *data_args()],
+    subprocess.Popen([sys.executable, str(Path(__file__).absolute()), "background-transcript", *data_args()],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True, close_fds=True)
 
@@ -2125,11 +2170,13 @@ def cmd_setting(args) -> int:
     Otherwise: one status line (``status_line``) when something exports, from local files only.
     Held session uploads are reported here too (``sync_held``).
     Never fails the session: any problem is reported as a message and exit 0."""
-    value = launcher.option("telemetry")
-    on = (value or "false").strip().lower() in launcher.SYNC_ON  # opt-in: unset or unreadable is off
     message = None
     try:
         settings = read_json(settings_path())
+        _, options = installation(settings)
+        on = launcher.sync_enabled(launcher.option("telemetry", options) or "false")
+        if saved_telemetry(settings) is False:
+            on = False
         env = env_of(settings)
         status = exporter_status(env)
         mine = status == "ours" and our_helper(settings)
@@ -2137,6 +2184,8 @@ def cmd_setting(args) -> int:
         static = status == "ours" and not mine and bool(key)
         lost = rules.state_lost()  # whose key it is can't be told either
         legacy = static and not lost and not cli_key(key)
+        if mine and not lost and not exporter_helper_matches(settings):
+            raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
         if mine and not lost:
             refresh_helper()  # this plugin version's helper
         if on and (mine or legacy) and reconcile_transcript(settings):
@@ -2197,7 +2246,7 @@ def save_telemetry_setting(on: bool) -> None:
     with settings_lock():  # an enable mid-write finishes first; `switch off` then removes what it wrote
         settings = read_json(path)
         configs = dict(settings.get("pluginConfigs") or {})
-        name = next((n for n in configs if n.split("@", 1)[0] == "forgebench"), "forgebench@forgebench")
+        name, _ = installation(settings)
         entry = dict(configs.get(name) or {})
         entry["options"] = {**(entry.get("options") or {}), "telemetry": on}
         configs[name] = entry
@@ -2274,7 +2323,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     # Before anything reads the environment. The hooks' own forms are not commands somebody runs.
     command = bool(argv) and argv[0] not in HOOK_COMMANDS
-    rules.drop_project_env(command=command)
+    entry = None
+    with contextlib.suppress(Refused):
+        entry, _ = installation()
+    rules.drop_project_env(command=command, plugin_entry=entry)
     if command and (note := rules.exported_note()):
         print(f"forgebench: {note}", file=sys.stderr)
     if hasattr(sys.stdout, "reconfigure"):

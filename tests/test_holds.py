@@ -381,7 +381,8 @@ def test_the_managed_plugin_option_beats_the_users(home):
     managed.parent.mkdir()
     managed.write_text(_options(data_plane_url=PLANE))
     user = json.loads(_options(data_plane_url=OTHER))
-    assert rules.plugin_option(user, [managed], "data_plane_url") == PLANE
+    _, options = rules.plugin_options(user, [managed], "forgebench@forgebench")
+    assert options["data_plane_url"] == PLANE
 
 
 def test_a_deployment_asked_directly_answers_for_itself(home):
