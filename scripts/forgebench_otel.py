@@ -349,26 +349,6 @@ def with_trace_mode(env: dict, transcript: bool) -> dict:
     return out
 
 
-def saved_option_flag(settings: dict, name: str) -> bool | None:
-    """A Boolean plugin option saved in these settings (/config or `switch`): False if any
-    ``forgebench@*`` entry saves it off (prod and dev editions install side by side), True if
-    one saves it on, None if none saves it."""
-    found = None
-    configs = settings.get("pluginConfigs")
-    for entry_name, entry in (configs.items() if isinstance(configs, dict) else ()):
-        options = (entry.get("options") if isinstance(entry, dict) and entry_name.split("@", 1)[0] == "forgebench"
-                   else None)
-        if isinstance(options, dict) and name in options:
-            if str(options[name]).strip().strip("'\"").lower() not in launcher.SYNC_ON:
-                return False
-            found = True
-    return found
-
-
-# Every edition's marketplace name (``stage_release.marketplace_name``): prod, dev, staging.
-EDITION_MARKETPLACES = rules.EDITION_MARKETPLACES
-
-
 def plugin_root() -> Path:
     """This copy's plugin folder (what ``CLAUDE_PLUGIN_ROOT`` names for its hooks: they run
     ``${CLAUDE_PLUGIN_ROOT}/scripts/...``). Read from this file's own location, so an inherited
@@ -403,39 +383,27 @@ def installation(settings: dict | None = None) -> tuple[str, dict[str, str]]:
         raise Refused(str(exc)) from None
 
 
-def own_option_flag(settings: dict, name: str) -> bool | None:
-    """Like ``saved_option_flag``, but read from this copy's own entry (``own_plugin_entry``):
-    another edition's saved value says nothing about this one. When the own entry does not save
-    the option, fail closed: False if any other ``forgebench@*`` entry that is not a known other
-    edition's (``EDITION_MARKETPLACES`` but this edition's) saves it off, else None."""
-    configs = settings.get("pluginConfigs")
-    if not isinstance(configs, dict):
-        return None
-    own = own_plugin_entry()
-    entry = configs.get(own)
-    options = entry.get("options") if isinstance(entry, dict) else None
-    if isinstance(options, dict) and name in options:
-        return str(options[name]).strip().strip("'\"").lower() in launcher.SYNC_ON
-    edition = launcher.manifest_default("marketplace") or "forgebench"
-    others = {f"forgebench@{m}" for m in EDITION_MARKETPLACES if m != edition}
-    rest = {k: v for k, v in configs.items() if k != own and k not in others}
-    return False if saved_option_flag({"pluginConfigs": rest}, name) is False else None
-
-
 TRANSCRIPT_ENV = "CLAUDE_PLUGIN_OPTION_" + TRANSCRIPT_OPTION.upper()  # in rules.SWITCH_ENV: a repository may switch it off, never on
+ON, SAVED_OFF, STALE_OFF = "on", "saved-off", "stale-off"
+
+
+def switch_state(name: str, options: dict[str, str]) -> str:
+    """Effective switch for the resolved installation, including managed settings.
+    A saved off wins over stale hook environment. Off only in the environment or
+    edition default is session-scoped and must not purge the configuration's data.
+    """
+    saved = options.get(name)
+    if saved is not None and not switch_word_on(saved):
+        return SAVED_OFF
+    value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name.upper()}", "")
+    if not launcher.is_unset(value):
+        return ON if switch_word_on(value) else STALE_OFF
+    return ON if saved is not None or switch_word_on(launcher.manifest_default(name) or "false") else STALE_OFF
 
 
 def transcript_traces(settings: dict) -> bool:
-    """The Full-transcript traces setting (opt-in, default off). Hooks get it as
-    ``CLAUDE_PLUGIN_OPTION_TRANSCRIPT_TRACES`` (its value when the process started); a skill's
-    Bash command does not, so the saved value is read too. Saved off in the settings file wins."""
-    saved = saved_option_flag(settings, TRANSCRIPT_OPTION)
-    if saved is False:
-        return False
-    value = os.environ.get(TRANSCRIPT_ENV, "")
-    if not launcher.is_unset(value):
-        return switch_word_on(value)
-    return saved is True
+    """The Full-transcript traces opt-in for the resolved plugin installation."""
+    return switch_state(TRANSCRIPT_OPTION, installation(settings)[1]) == ON
 
 
 def switch_word_on(value: object) -> bool:
@@ -578,10 +546,14 @@ def current_key(settings: dict) -> str | None:
         return None
 
 
+def helper_settings_match(config: dict) -> bool:
+    path = config.get("settings")
+    return isinstance(path, str) and Path(path).resolve() == settings_path().resolve()
+
+
 def helper_matches(config: dict, settings: dict | None = None) -> bool:
     """The shared helper record belongs to this Claude configuration and installation."""
-    path = config.get("settings")
-    if not isinstance(path, str) or Path(path).resolve() != settings_path().resolve():
+    if not helper_settings_match(config) or config.get(rules.LEGACY_OWNER_UNRESOLVED):
         return False
     entry = config.get("plugin_entry")
     if entry is None:  # an older helper record has no installation identity
@@ -596,6 +568,49 @@ def helper_matches(config: dict, settings: dict | None = None) -> bool:
 def exporter_helper_matches(settings: dict) -> bool:
     config = read_json(state_dir() / HELPER_CONFIG)
     return not config or helper_matches(config, settings)
+
+
+def hold_ambiguous_legacy_helper(settings: dict) -> None:
+    """Upgrade the old helper for a proven local exporter without assigning it an owner."""
+    if (settings.get(HELPER_SETTING) != helper_command() or rules.state_lost()
+            or exporter_status(env_of(settings)) != "ours" or not owned(env_of(settings))):
+        return
+    config_path = state_dir() / HELPER_CONFIG
+    config = read_json(config_path)
+    if config.get("plugin_entry") is not None or not helper_settings_match(config):
+        return
+    with settings_lock():
+        settings = read_json(settings_path())
+        config = read_json(config_path)
+        if (settings.get(HELPER_SETTING) != helper_command() or not owned(env_of(settings))
+                or not helper_settings_match(config) or config.get("plugin_entry") is not None
+                or not isinstance(config.get("key_file"), str) or not config["key_file"]):
+            return
+        if not config.get(rules.LEGACY_OWNER_UNRESOLVED):
+            try:
+                ambiguous = len(rules.plugin_entries(settings, managed_paths())) > 1
+            except rules.Held:
+                return
+            if not ambiguous:
+                return
+            write_json(config_path, {**config, rules.LEGACY_OWNER_UNRESOLVED: True})
+        refresh_helper()
+        raise Refused(LEGACY_HELPER_RECOVERY)
+
+
+LEGACY_HELPER_RECOVERY = ("the legacy telemetry helper's installation is ambiguous; the helper is held. "
+                          "Remove its otelHeadersHelper and ForgeBench telemetry settings from this "
+                          "Claude profile's settings.json, restart Claude Code, and enable Telemetry "
+                          "in the intended plugin installation")
+
+
+def require_exporter_helper(settings: dict) -> None:
+    """Refuse to change settings owned by an unknown or different installation."""
+    config = read_json(state_dir() / HELPER_CONFIG)
+    if config and not helper_matches(config, settings):
+        if helper_settings_match(config) and config.get(rules.LEGACY_OWNER_UNRESOLVED):
+            raise Refused(LEGACY_HELPER_RECOVERY)
+        raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
 
 
 def install_helper(key: str, control: str, endpoint: str) -> None:
@@ -1029,6 +1044,22 @@ def export_control(settings: dict) -> str:
     return base
 
 
+def static_exporter_matches(settings: dict) -> bool:
+    """A static exporter has no installation record. With multiple installations its
+    control address must identify this installation before it may send or be changed."""
+    try:
+        entries = rules.plugin_entries(settings, managed_paths())
+        if len(entries) < 2:
+            return True
+        control = export_control(settings)
+        entry, _ = installation(settings)
+        return (rules.same(control, resolve_url(None))
+                and not any(name != entry and rules.same(control, options.get("forgebench_url"))
+                            for name, options in entries.items()))
+    except (rules.Held, Refused):
+        return False
+
+
 def exporter_moved(settings: dict) -> tuple[str | None, str] | None:
     """None while the exporter points where this workspace's data goes. Else
     ``(new address, why)``, the address None while it is unknown."""
@@ -1092,8 +1123,10 @@ def preflight(settings: dict) -> None:
     if status == "ours" and not owned(env):
         raise Refused("the Forgebench exporter in your Claude Code settings was changed outside setup; "
                       "it was left untouched. Re-run `forgebench setup`, or remove it from settings.json by hand.")
-    if our_helper(settings) and not rules.state_lost() and not exporter_helper_matches(settings):
-        raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
+    if our_helper(settings) and not rules.state_lost():
+        require_exporter_helper(settings)
+    if status == "ours" and not our_helper(settings) and not static_exporter_matches(settings):
+        raise Refused("the static exporter belongs to another plugin installation or its owner is unknown")
     if HELPER_SETTING in settings and not our_helper(settings):
         raise Refused(f"your Claude Code settings already set {HELPER_SETTING} "
                       f"({settings.get(HELPER_SETTING)}); it was left untouched")
@@ -1116,8 +1149,11 @@ def cmd_status(args) -> int:
     elif status == "other":
         print(f"Configured: another exporter ({rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}), not Forgebench")
     else:
-        traces = ("on (full transcript, sent by the plugin's hook)" if hook_traces(env)
-                  else "on" if traces_on(env) else "off")
+        if hook_traces(env):
+            traces = ("on (full transcript, sent by the plugin's hook)" if transcript_traces(settings)
+                      else "held (Full-transcript traces is off)")
+        else:
+            traces = "on" if traces_on(env) else "off"
         print(f"Configured: yes, to {rules.shown(env.get('OTEL_EXPORTER_OTLP_ENDPOINT'))}; usage on, traces "
               + traces + ". Applies to Claude Code sessions started after the change.")
     if status == "ours" and (moved := exporter_moved(settings)):
@@ -1189,11 +1225,13 @@ def with_saved_url(settings: dict, url: str | None) -> dict:
     return {**settings, "pluginConfigs": configs}
 
 
-def fresh_settings(path: Path) -> dict:
-    """Settings re-read before enable changes anything; refuses if Telemetry was switched off."""
+def fresh_settings(path: Path, *, transcript: bool | None = None) -> dict:
+    """Re-read consent before enable requests a capture policy or applies it locally."""
     settings = read_json(path)
     if telemetry_switched_off(settings):
         raise StayedOff("Telemetry was turned off in the plugin settings, so it stays off; nothing was changed")
+    if transcript is not None and transcript_traces(settings) != transcript:
+        raise StayedOff("Full-transcript traces changed while enabling; review a new telemetry plan")
     preflight(settings)
     return settings
 
@@ -1235,7 +1273,7 @@ def cmd_enable(args) -> int:
             if not reporting_key_ok(who):
                 raise Refused("this sign-in cannot report your own sessions (it needs a developer account); nothing was changed")
     target = check_workspace(url, who)
-    settings = fresh_settings(path)  # the sign-in can wait minutes: build on what is there now
+    settings = fresh_settings(path, transcript=transcript if traces else None)
     device = device_id()
     previous, previous_transcript = None, False
     try:
@@ -1252,7 +1290,7 @@ def cmd_enable(args) -> int:
         raise Refused(f"{UNSUPPORTED}; nothing was changed")
     try:
         with settings_lock():  # `switch off` saves under it: no lost update between check and write
-            settings = fresh_settings(path)  # and once more after the capture-policy calls
+            settings = fresh_settings(path, transcript=transcript if traces else None)
             if helper:
                 install_helper(key, url, target)
             new_settings = exporter_settings(settings, target, key, who.get("email"), device, traces, helper,
@@ -1340,10 +1378,13 @@ def cmd_disable(args) -> int:
     if status == "other":
         raise Refused("the configured exporter is not Forgebench's; it was left untouched")
     lost = rules.state_lost()  # no setup record to go by: the helper setting still says it is ours
-    if our_helper(settings) and not lost and not exporter_helper_matches(settings):
-        raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
-    if lost and not our_helper(settings):
-        raise Refused(f"{lost}; nothing was changed")
+    if our_helper(settings) and not lost:
+        require_exporter_helper(settings)
+    if not our_helper(settings):
+        if lost:
+            raise Refused(f"{lost}; nothing was changed")
+        if not static_exporter_matches(settings):
+            raise Refused("the static exporter belongs to another plugin installation or its owner is unknown")
     if not lost and not owned(env):
         raise Refused("the Forgebench exporter was changed outside setup; remove it from settings.json by hand")
     url = export_control(settings)  # the capture policy lives on the control plane
@@ -1716,6 +1757,8 @@ def status_line(settings: dict, on: bool) -> str | None:
     if on and key_source() == FROM_CLI:
         suffix += KEY_FROM_CLI
     if traces:
+        if hook_traces(env) and not transcript_traces(settings):
+            return f"forgebench · telemetry on → {host} · full-transcript traces held{suffix}"
         mode = " (full transcript)" if hook_traces(env) else ""
         return f"forgebench · telemetry on → {host} · traces on{mode}{suffix}"
     return (f"forgebench · warning: traces off, usage only → {host}{suffix}; "
@@ -1798,12 +1841,10 @@ def reconcile_trace_mode(path: Path, transcript: bool) -> bool:
     with settings_lock():
         settings = read_json(path)
         env = env_of(settings)
-        if exporter_status(env) != "ours" or not owned(env) or not traces_on(env):
+        if not transcript_ours(settings) or not traces_on(env):
             return False
         if has_native_traces(env) != transcript:
             return False  # already in the mode asked for
-        if managed_telemetry():
-            return False  # the organisation's managed settings own telemetry: never rewritten
         if transcript and not transcript_traces(settings):
             return False  # switched off since it was asked for: privacy first
         new_env = with_trace_mode(env, transcript)
@@ -1934,7 +1975,9 @@ def transcript_backoff(settings: dict, want: bool) -> bool:
 def transcript_ours(settings: dict) -> bool:
     """The exporter is the plugin's to switch between trace modes (as in ``reconcile_trace_mode``)."""
     env = env_of(settings)
-    return exporter_status(env) == "ours" and owned(env) and not managed_telemetry()
+    if exporter_status(env) != "ours" or not owned(env) or managed_telemetry():
+        return False
+    return exporter_helper_matches(settings) if our_helper(settings) else static_exporter_matches(settings)
 
 
 def wanted_transcript(settings: dict) -> bool:
@@ -2173,20 +2216,18 @@ def cmd_setting(args) -> int:
     message = None
     try:
         settings = read_json(settings_path())
+        hold_ambiguous_legacy_helper(settings)
         _, options = installation(settings)
-        on = launcher.sync_enabled(launcher.option("telemetry", options) or "false")
-        if saved_telemetry(settings) is False:
-            on = False
+        on = switch_state("telemetry", options) == ON
         env = env_of(settings)
         status = exporter_status(env)
         mine = status == "ours" and our_helper(settings)
         key = bearer(env)
         static = status == "ours" and not mine and bool(key)
         lost = rules.state_lost()  # whose key it is can't be told either
-        legacy = static and not lost and not cli_key(key)
-        if mine and not lost and not exporter_helper_matches(settings):
-            raise Refused("the telemetry helper belongs to a different or ambiguous plugin installation")
+        legacy = static and not lost and static_exporter_matches(settings) and not cli_key(key)
         if mine and not lost:
+            require_exporter_helper(settings)
             refresh_helper()  # this plugin version's helper
         if on and (mine or legacy) and reconcile_transcript(settings):
             settings = read_json(settings_path())  # Full-transcript traces switched on or off

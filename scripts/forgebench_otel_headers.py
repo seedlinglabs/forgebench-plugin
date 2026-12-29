@@ -36,6 +36,7 @@ from pathlib import Path, PurePath
 from urllib.parse import urlsplit, urlunsplit
 
 CONFIG_NAME = "otel-helper.json"  # {"settings": <settings.json>, "key_file": <path>}
+LEGACY_OWNER_UNRESOLVED = "legacy_owner_unresolved"
 HELPER_SETTING = "otelHeadersHelper"
 OWNED_KEY = "capture_owned_otel_signatures"
 SOURCE = "claude_code"
@@ -919,6 +920,10 @@ def main() -> int:
     drop_project_env(plugin_entry=config.get("plugin_entry"))
     if settings_path.resolve() != user_settings_path().resolve():
         print("forgebench: telemetry is held, nothing is sent: the helper belongs to a different Claude configuration",
+              file=sys.stderr)
+        return 1
+    if config.get(LEGACY_OWNER_UNRESOLVED):
+        print("forgebench: telemetry is held, nothing is sent: the legacy helper's installation is ambiguous",
               file=sys.stderr)
         return 1
     try:

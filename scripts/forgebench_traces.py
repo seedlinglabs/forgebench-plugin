@@ -365,31 +365,15 @@ def log(message: str) -> None:
 # --------------------------------------------------------------------------- gate
 
 
-ON, SAVED_OFF, STALE_OFF = "on", "saved-off", "stale-off"  # option states
+ON, SAVED_OFF, STALE_OFF = otel.ON, otel.SAVED_OFF, otel.STALE_OFF
 
 
 def option_state(name: str, settings: dict) -> str:
-    """A Boolean plugin option of this edition as of now, read from its own entry
-    (``pluginConfigs["forgebench@<the marketplace it was installed from>"]``,
-    ``otel.own_option_flag``; with no value there, a saved off in any entry that is not a known
-    other edition's): another edition's saved values never close, purge or move anything here.
-    SAVED_OFF: saved off (that wins: the user's choice as of now). Else this process's
-    ``CLAUDE_PLUGIN_OPTION_<NAME>`` (its value when the session started), else a saved on, else
-    the edition default: ON, or STALE_OFF (no saved "off" says so; only this process's
-    environment or the default)."""
-    saved = otel.own_option_flag(settings, name)
-    if saved is False:
-        return SAVED_OFF
-    value = os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name.upper()}", "")
-    if not launcher.is_unset(value):
-        return ON if otel.switch_word_on(value) else STALE_OFF  # as the repository drop reads it
-    if saved is True:
-        return ON
-    return ON if otel.switch_word_on(launcher.manifest_default(name) or "false") else STALE_OFF
+    return otel.switch_state(name, otel.installation(settings)[1])
 
 
-def option_on(name: str, settings: dict) -> bool:
-    return option_state(name, settings) == ON
+def trace_switch_states(options: dict[str, str]) -> tuple[str, str]:
+    return otel.switch_state("telemetry", options), otel.switch_state(otel.TRANSCRIPT_OPTION, options)
 
 
 def read_settings() -> dict | None:
@@ -441,11 +425,13 @@ def own_exporter(env: dict, settings: dict | None = None) -> bool:
     (``otel.export_control``: recorded at setup, the CLI's profile or the administrator's pin) is
     compared too; this edition's URL is the pinned control plane when only the default is set
     (``launcher.with_pinned_control``)."""
-    if settings is not None and otel.our_helper(settings):
+    if settings is not None:
         try:
-            if not otel.exporter_helper_matches(settings):
-                return False
+            matches = (otel.exporter_helper_matches(settings) if otel.our_helper(settings)
+                       else otel.static_exporter_matches(settings))
         except otel.Refused:
+            return False
+        if not matches:
             return False
     configured = launcher.with_pinned_control(otel.configured_url() or "")
     own = launcher.sync_url(configured, os.environ.get(launcher.MCP_URL_ENV, ""))
@@ -534,17 +520,17 @@ def gate(environ: dict | None = None, settings: dict | None = None) -> tuple[tup
         log("traces skipped: the settings file cannot be read right now; nothing changed")
         return None, UNKNOWN
     try:
-        otel.installation(settings)
+        _, options = otel.installation(settings)
     except otel.Refused:
         log(HELD)
         return None, UNKNOWN
     if foreign_exporter(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return None, FOREIGN
     if owner_held(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return None, UNKNOWN
-    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    states = trace_switch_states(options)
     if SAVED_OFF in states:
         return None, MACHINE
     if otel.managed_telemetry():
@@ -847,7 +833,7 @@ def _fold_edition_off(data: dict, clock: float) -> None:
     _set_closed(data, clock if at is None else min(at, clock), clock)
 
 
-def note_unowned_off(settings: dict, now: float | None = None) -> None:
+def note_unowned_off(options: dict[str, str], now: float | None = None) -> None:
     """The gate stopped before its saved-off check: the exporter is another edition's
     (FOREIGN) or whose it is can't be told (``owner_held``). Nothing of the machine's is moved
     or deleted then, but an option saved off in this edition's own entry is still the user's
@@ -859,7 +845,7 @@ def note_unowned_off(settings: dict, now: float | None = None) -> None:
     Never raises (it runs in the synchronous hook): a failure is logged."""
     if not traces_dir().exists():
         return
-    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    states = trace_switch_states(options)
     if SAVED_OFF not in states:
         return
     now = time.time() if now is None else now
@@ -1068,7 +1054,7 @@ def compaction_starts(hook: Any, transcript: Path) -> dict[str, float | None]:
     the compaction: what it summarises is not here), or when its boundary names a
     ``logicalParentUuid`` (the last row it summarises) that is not in this file. A boundary
     without one (older Claude Code builds) is not checked for it."""
-    rows = hook.read_subagent_jsonl(transcript) or []
+    rows = hook.read_subagent_jsonl(transcript, required=True) or []
     out: dict[str, float | None] = {}
     earliest: float | None = math.inf
     seen: set = set()
@@ -2123,16 +2109,16 @@ def cheap_state() -> str:
     if settings is None:
         return UNKNOWN
     try:
-        otel.installation(settings)
+        _, options = otel.installation(settings)
     except otel.Refused:
         return UNKNOWN
     if foreign_exporter(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return FOREIGN
     if owner_held(settings):
-        note_unowned_off(settings)
+        note_unowned_off(options)
         return UNKNOWN  # held: nothing deleted, no watermark moves
-    states = (option_state("telemetry", settings), option_state(otel.TRANSCRIPT_OPTION, settings))
+    states = trace_switch_states(options)
     return SAVED_OFF if SAVED_OFF in states else STALE_OFF if STALE_OFF in states else ON
 
 

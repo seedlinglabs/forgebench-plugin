@@ -946,6 +946,75 @@ def test_deferred_session_end_survives_transient_io(home, monkeypatch, stage):
     assert len({batch.read_bytes() for batch in batches}) == 1  # a retry after stashing sends the same spans
 
 
+@pytest.mark.parametrize("stage", ["transcript", "consent-read", "history-read", "state-load", "state-write", "state-replace"])
+def test_deferred_end_retries_real_parser_io(home, monkeypatch, stage):
+    import builtins
+
+    target = ("https://plane.test/v1/traces", "k", "d")
+    session = "session-simple"
+    transcript = simple_transcript(home)
+    write_settings(home, "https://plane.test")
+    hook = traces.load_hook()
+    hook.STATE_FILE.write_text("{}")
+    traces.defer_session_end(session, transcript)
+    marker, = traces.deferred_dir().glob("*.json")
+    monkeypatch.setattr(traces, "still_on", lambda: True)
+
+    def fail_if(original, path_check, error):
+        def call(path, *args, **kwargs):
+            if path_check(path, *args):
+                raise OSError(error, "test parser storage failure")
+            return original(path, *args, **kwargs)
+
+        return call
+
+    with monkeypatch.context() as failing:
+        if stage == "transcript":
+            failing.setattr(builtins, "open", fail_if(
+                builtins.open, lambda path, *args: path == transcript and args == ("rb",), errno.EIO))
+        elif stage in ("consent-read", "history-read"):
+            read_text = Path.read_text
+            main_reads = 0
+
+            def read_main(path, *args, **kwargs):
+                nonlocal main_reads
+                if path == transcript:
+                    main_reads += 1
+                    if main_reads == (1 if stage == "consent-read" else 2):
+                        raise OSError(errno.EIO, "test transcript text read failure")
+                return read_text(path, *args, **kwargs)
+
+            failing.setattr(Path, "read_text", read_main)
+        elif stage == "state-load":
+            failing.setattr(Path, "read_text", fail_if(
+                Path.read_text, lambda path, *_: path == hook.STATE_FILE, errno.EIO))
+        elif stage == "state-write":
+            failing.setattr(Path, "write_text", fail_if(
+                Path.write_text, lambda path, *_: path == hook.STATE_FILE.with_suffix(".tmp"), errno.ENOSPC))
+        else:
+            failing.setattr(os, "replace", fail_if(
+                os.replace, lambda _, target: target == hook.STATE_FILE, errno.ENOSPC))
+        traces.replay_deferred_ends(hook, target)
+        assert marker.exists()
+        if stage == "state-load":
+            after_expiry = marker.stat().st_mtime + traces.OUTBOX_MAX_AGE + 1
+            traces.replay_deferred_ends(hook, target, now=after_expiry)
+            assert not marker.exists()
+            traces.defer_session_end(session, transcript)
+
+    assert json.loads(hook.STATE_FILE.read_text()) == {}
+    directory = traces.outbox_dir(*target[:2])
+    prior = [p.read_bytes() for p in traces._batch_files(directory)]
+    assert len(prior) == (1 if stage in ("state-write", "state-replace") else 0)
+    traces.replay_deferred_ends(hook, target)
+    assert not marker.exists()
+    state, = json.loads(hook.STATE_FILE.read_text()).values()
+    assert state["offset"] == transcript.stat().st_size
+    batches = traces._batch_files(directory)
+    assert len(batches) == len(prior) + 1
+    assert len({p.read_bytes() for p in batches}) == 1
+
+
 def test_a_deferred_session_end_expires_even_if_storage_still_fails(home, monkeypatch):
     traces.defer_session_end("s", home / "transcript.jsonl")
     marker, = traces.deferred_dir().glob("*.json")
@@ -2219,6 +2288,36 @@ def test_a_copy_installed_from_a_renamed_marketplace_reads_its_own_entry(home, s
     assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
 
 
+@pytest.mark.parametrize("marketplace", ["forgebench", "acme-tools"])
+def test_managed_transcript_off_closes_owned_gate(home, server, monkeypatch, marketplace):
+    _install(monkeypatch, marketplace)
+    entry = f"forgebench@{marketplace}"
+    write_settings(home, server.url, pluginConfigs={entry: {"options": {"transcript_traces": True}}})
+    traces.otel.write_json(home / "managed" / "managed-settings.json", {
+        "pluginConfigs": {entry: {"options": {"transcript_traces": False}}},
+    })
+    assert traces.cheap_state() == traces.SAVED_OFF
+    assert traces.gate()[1] == traces.MACHINE
+    assert not traces.otel.transcript_traces(traces.read_settings())
+
+
+@pytest.mark.parametrize("marketplace", ["forgebench", "forgebench-dev"])
+def test_shared_static_control_leaves_transcript_capture_held(home, server, monkeypatch, marketplace):
+    _install(monkeypatch, marketplace, edition=marketplace)
+    configs = {
+        "forgebench@forgebench": {"options": {"forgebench_url": server.url, "transcript_traces": False}},
+        "forgebench@forgebench-dev": {"options": {"forgebench_url": server.url, "transcript_traces": True}},
+    }
+    value = write_settings(home, server.url, pluginConfigs=configs)
+    traces.otel.record(value["env"])
+    batch = traces.stash(traces.outbox_dir(server.endpoint, "sk_good"), b"{}")
+    assert not traces.otel.transcript_ours(value)
+    assert traces.gate()[1] in (traces.FOREIGN, traces.UNKNOWN)
+    assert traces.cheap_state() in (traces.FOREIGN, traces.UNKNOWN)
+    assert traces.run(payload(simple_transcript(home))) == 0
+    assert batch.exists() and not server.requests
+
+
 def test_two_prod_installs_each_read_their_own_entry(home, server, monkeypatch):
     """Opus M1 (A2): ``forgebench@forgebench`` on and ``forgebench@forgebench-cli`` off: the copy
     installed from ``forgebench-cli`` is off; the one from ``forgebench`` reads its own on."""
@@ -2245,7 +2344,7 @@ def test_without_its_own_entry_a_saved_off_elsewhere_closes_unless_another_editi
     assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
     _install(monkeypatch, None, edition="forgebench-dev")  # the dev edition: prod's off is another edition's
     write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
-    assert traces.otel.own_option_flag(traces.read_settings(), "transcript_traces") is None
+    assert "transcript_traces" not in traces.otel.installation(traces.read_settings())[1]
 
 
 # --------------------------------------------------------------------------- final round (review 6 lows)
