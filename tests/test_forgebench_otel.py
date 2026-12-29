@@ -1754,7 +1754,9 @@ def test_foreign_static_exporter_keeps_its_transcript_mode(home, server, monkeyp
     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TELEMETRY", raising=False)
     env = otel.apply_env({}, server.url, "sk_good", None, "test", True, transcript=True)
     local = {"env": env, "pluginConfigs": {
-        "forgebench@forgebench": {"options": {"telemetry": True, "transcript_traces": False}},
+        "forgebench@forgebench": {"options": {
+            "telemetry": True, "transcript_traces": False, "forgebench_url": "https://other.example.test",
+        }},
         "forgebench@forgebench-dev": {"options": {
             "telemetry": True, "transcript_traces": True, "forgebench_url": server.url,
         }},

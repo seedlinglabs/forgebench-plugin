@@ -1048,14 +1048,25 @@ def static_exporter_matches(settings: dict) -> bool:
     """A static exporter has no installation record. With multiple installations its
     control address must identify this installation before it may send or be changed."""
     try:
-        entries = rules.plugin_entries(settings, managed_paths())
+        paths = managed_paths()
+        entries = rules.plugin_entries(settings, paths)
         if len(entries) < 2:
             return True
         control = export_control(settings)
-        entry, _ = installation(settings)
-        return (rules.same(control, resolve_url(None))
-                and not any(name != entry and rules.same(control, options.get("forgebench_url"))
-                            for name, options in entries.items()))
+        entry, options = installation(settings)
+        saved = options.get("forgebench_url")
+        if not saved or not rules.same(control, resolve_url(saved)) or not rules.same(control, resolve_url(None)):
+            return False
+        for name, other_options in entries.items():
+            if name == entry:
+                continue
+            other = other_options.get("forgebench_url")
+            if not other:
+                return False
+            url = launcher.sync_url(launcher.with_pinned_control(other), os.environ.get(launcher.MCP_URL_ENV, ""))
+            if not url or rules.same(control, rules.control_of(url, paths)):
+                return False
+        return True
     except (rules.Held, Refused):
         return False
 

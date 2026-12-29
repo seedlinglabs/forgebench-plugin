@@ -21,6 +21,8 @@ holds it. To recover, remove that helper's `otelHeadersHelper` setting and the
 ForgeBench telemetry variables it configured under `env` in that profile's
 `settings.json`. Keep unrelated settings and plugin options, restart Claude Code,
 and enable Telemetry in the intended installation to record a fresh sign-in.
+For a legacy static exporter, a profile with multiple installations needs distinct,
+explicit control URLs before a hook can identify the owner and act on that exporter.
 
 The server-side design, threat model and an end-to-end test runbook are in
 [`docs/HOSTED-MCP.md`](../../docs/HOSTED-MCP.md).

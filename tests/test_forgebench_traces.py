@@ -2283,8 +2283,11 @@ def test_a_copy_installed_from_a_renamed_marketplace_reads_its_own_entry(home, s
     assert traces.otel.own_plugin_entry() == "forgebench@acme-tools"
     write_settings(home, server.url, pluginConfigs={"forgebench@acme-tools": {"options": {"transcript_traces": False}}})
     assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
-    write_settings(home, server.url, pluginConfigs={"forgebench@acme-tools": {"options": {"transcript_traces": True}},
-                                                    "forgebench@forgebench-dev": {"options": {"transcript_traces": False}}})
+    write_settings(home, server.url, pluginConfigs={
+        "forgebench@acme-tools": {"options": {"transcript_traces": True, "forgebench_url": server.url}},
+        "forgebench@forgebench-dev": {"options": {"transcript_traces": False,
+                                                "forgebench_url": "https://dev.example.test"}},
+    })
     assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
 
 
@@ -2318,6 +2321,28 @@ def test_shared_static_control_leaves_transcript_capture_held(home, server, monk
     assert batch.exists() and not server.requests
 
 
+@pytest.mark.parametrize("other_url", [None, "invalid"])
+@pytest.mark.parametrize("ours_saved", [False, True])
+def test_static_exporter_with_unknown_other_control_leaves_queued_traces(home, server, monkeypatch, other_url,
+                                                                      ours_saved):
+    _install(monkeypatch, "forgebench")
+    own = {"transcript_traces": False}
+    other = {"transcript_traces": True}
+    if ours_saved:
+        own["forgebench_url"] = server.url
+    if other_url:
+        other["forgebench_url"] = other_url
+    settings = write_settings(home, server.url, pluginConfigs={
+        "forgebench@forgebench": {"options": own},
+        "forgebench@forgebench-dev": {"options": other},
+    })
+    traces.otel.record(settings["env"])
+    batch = traces.stash(traces.outbox_dir(server.endpoint, "sk_good"), b"{}")
+    assert traces.run(payload(simple_transcript(home))) == 0
+    assert batch.exists() and not server.requests
+    assert traces.gate()[1] in (traces.FOREIGN, traces.UNKNOWN)
+
+
 def test_two_prod_installs_each_read_their_own_entry(home, server, monkeypatch):
     """Opus M1 (A2): ``forgebench@forgebench`` on and ``forgebench@forgebench-cli`` off: the copy
     installed from ``forgebench-cli`` is off; the one from ``forgebench`` reads its own on."""
@@ -2325,9 +2350,11 @@ def test_two_prod_installs_each_read_their_own_entry(home, server, monkeypatch):
                "forgebench@forgebench-cli": {"options": {"transcript_traces": False}}}
     write_settings(home, server.url, pluginConfigs=configs)
     _install(monkeypatch, "forgebench-cli")
-    assert traces.cheap_state() == traces.SAVED_OFF and traces.gate()[1] == traces.MACHINE
+    assert traces.option_state("transcript_traces", traces.read_settings()) == traces.SAVED_OFF
+    assert traces.gate()[1] == traces.FOREIGN  # the static exporter has no installation identity
     _install(monkeypatch, "forgebench")
-    assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
+    assert traces.option_state("transcript_traces", traces.read_settings()) == traces.ON
+    assert traces.gate()[1] == traces.FOREIGN
 
 
 def test_without_its_own_entry_a_saved_off_elsewhere_closes_unless_another_edition_saved_it(home, server, monkeypatch):
@@ -2341,7 +2368,8 @@ def test_without_its_own_entry_a_saved_off_elsewhere_closes_unless_another_editi
     write_settings(home, server.url, pluginConfigs={
         "forgebench@forgebench-dev": {"options": {"transcript_traces": False}},
         "forgebench@forgebench-staging": {"options": {"transcript_traces": False}}})
-    assert traces.cheap_state() == traces.ON and traces.gate()[1] == traces.OPEN
+    assert traces.option_state("transcript_traces", traces.read_settings()) == traces.ON
+    assert traces.gate()[1] == traces.FOREIGN  # neither other entry can identify the static exporter
     _install(monkeypatch, None, edition="forgebench-dev")  # the dev edition: prod's off is another edition's
     write_settings(home, server.url, pluginConfigs={"forgebench@forgebench": {"options": {"transcript_traces": False}}})
     assert "transcript_traces" not in traces.otel.installation(traces.read_settings())[1]
